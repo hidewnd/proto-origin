@@ -1,0 +1,10 @@
+# 连接已有数据库，不创建数据库容器。驱动必须为 pgsql、mysql 或 mongodb。
+services:
+  relay:
+    environment:
+      PROTOORIGIN_DB_DRIVER: ${PROTOORIGIN_DB_DRIVER:?choose pgsql, mysql or mongodb}
+      PROTOORIGIN_DB_URL_FILE: /run/secrets/db_url
+    secrets: [bootstrap, db_url]
+secrets:
+  db_url:
+    file: ${PROTOORIGIN_SECRET_DIR:-./runtime/secrets}/db_url

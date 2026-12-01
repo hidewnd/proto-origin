@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleName</key><string>ProtoOrigin</string>
+<key>CFBundleDisplayName</key><string>协议源石 ProtoOrigin</string>
+<key>CFBundleIdentifier</key><string>com.protoorigin.desktop</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.2.2</string>
+<key>CFBundleExecutable</key><string>ProtoOrigin</string>
+<key>CFBundleIconFile</key><string>ProtoOrigin.icns</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>NSLocalNetworkUsageDescription</key><string>连接你选择的个人中继，在自己的设备之间配对和同步加密密钥库。</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+<key>NSQuitAlwaysKeepsWindows</key><false/>
+</dict></plist>

@@ -1,0 +1,36 @@
+# macOS 和本地开发工具
+.DS_Store
+/.codegraph/
+/.worktrees/
+/.idea/
+/.vscode/
+/.tmp/
+
+# Rust 编译、Tauri 生成文件和发布包
+/src-tauri/target/
+/src-tauri/gen/schemas/
+/dist/
+
+# Python 中继与运维脚本
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# 本地部署凭据、运行数据与备份
+.env
+.env.*
+!.env.example
+/deploy/runtime/
+/deploy/runtime-*/
+/deploy/recovered/
+/snapshots/
+中继首绑凭据.txt
+*.key
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.pobackup

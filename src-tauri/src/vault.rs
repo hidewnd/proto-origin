@@ -1,0 +1,523 @@
+use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use rand::{rngs::OsRng, RngCore};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+#[path = "vault/backup.rs"]
+mod backup;
+#[path = "vault/crypto.rs"]
+mod crypto;
+#[path = "vault/records.rs"]
+mod records;
+#[path = "vault/templates.rs"]
+mod templates;
+pub use backup::Restore;
+pub use crypto::{seal_with, unseal_with};
+use crypto::{PasswordWrap, RecoveryWrap};
+pub use templates::item_templates;
+
+pub struct Vault {
+    pub conn: Connection,
+    pub id: String,
+    pub instance: String,
+    pub key: Zeroizing<[u8; 32]>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Field {
+    pub id: String,
+    pub label: String,
+    pub mode: String,
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub present: Option<bool>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Item {
+    #[serde(default)]
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub expires: Option<i64>,
+    #[serde(default)]
+    pub trashed: bool,
+    pub fields: Vec<Field>,
+}
+
+impl Item {
+    pub fn available(&self, now: i64) -> bool {
+        !self.trashed && self.expires.is_none_or(|at| now < at)
+    }
+    pub fn field_ids(&self) -> Vec<String> {
+        ["name", "alias", "category", "notes", "expires"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(self.fields.iter().map(|f| f.id.clone()))
+            .collect()
+    }
+    pub fn masked(mut self) -> Self {
+        let present: Vec<_> = self
+            .fields
+            .iter()
+            .map(|f| self.projected_value(f).is_some())
+            .collect();
+        for (field, present) in self.fields.iter_mut().zip(present) {
+            field.present = Some(present);
+            if !present {
+                field.value = None;
+            }
+            if field.mode == "secret" {
+                field.value = None;
+            }
+        }
+        self
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Category {
+    id: String,
+    name: String,
+    #[serde(default)]
+    deleted: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum Record {
+    Item(Item),
+    Category(Category),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RemoteRecord {
+    pub id: String,
+    pub body: String,
+    pub version: i64,
+    pub source: String,
+}
+
+pub struct Creation {
+    id: String,
+    key: Zeroizing<[u8; 32]>,
+    recovery: Zeroizing<String>,
+    password_wrap: PasswordWrap,
+    recovery_wrap: RecoveryWrap,
+}
+
+pub(crate) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+fn uuid() -> String {
+    Uuid::new_v4().to_string()
+}
+fn valid_id(id: &str) -> Result<()> {
+    Uuid::parse_str(id).context("无效标识")?;
+    Ok(())
+}
+pub(crate) fn db_path(root: &Path, instance: &str) -> Result<PathBuf> {
+    valid_id(instance)?;
+    Ok(root.join("vaults").join(format!("{instance}.sqlite")))
+}
+fn meta(conn: &Connection, key: &str) -> Result<String> {
+    conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+        .with_context(|| format!("密钥库缺少 {key}"))
+}
+pub(crate) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key,value])?;
+    Ok(())
+}
+fn init(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,body TEXT NOT NULL,version INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS pending(seq INTEGER PRIMARY KEY AUTOINCREMENT,op TEXT UNIQUE NOT NULL,record_id TEXT NOT NULL,body TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS pending_record ON pending(record_id);
+        CREATE TABLE IF NOT EXISTS conflicts(id TEXT PRIMARY KEY,body TEXT NOT NULL,version INTEGER NOT NULL,source TEXT NOT NULL);")?;
+    crate::grants::init(conn)?;
+    Ok(())
+}
+
+impl Creation {
+    pub fn recovery(&self) -> &str {
+        &self.recovery
+    }
+    pub fn finish(self, root: &Path, recovery: &str) -> Result<Vault> {
+        if recovery != self.recovery.as_str() {
+            bail!("恢复密钥核对不匹配");
+        }
+        Vault::install(
+            root,
+            &self.id,
+            self.key,
+            &self.password_wrap,
+            &self.recovery_wrap,
+            &[],
+        )
+    }
+}
+
+impl Vault {
+    pub fn prepare(password: &str) -> Result<Creation> {
+        if password.is_empty() {
+            bail!("主密码不能为空");
+        }
+        let id = uuid();
+        let mut key = Zeroizing::new([0; 32]);
+        OsRng.fill_bytes(key.as_mut());
+        let mut recovery_key = Zeroizing::new([0; 32]);
+        OsRng.fill_bytes(recovery_key.as_mut());
+        let recovery = Zeroizing::new(B64.encode(recovery_key.as_ref()));
+        let password_wrap = crypto::wrap_password(password, &id, &key)?;
+        let recovery_wrap = crypto::wrap_recovery(&recovery_key, &id, &key)?;
+        Ok(Creation {
+            id,
+            key,
+            recovery,
+            password_wrap,
+            recovery_wrap,
+        })
+    }
+    pub fn catalog(root: &Path) -> Result<Vec<Value>> {
+        let dir = root.join("vaults");
+        if !dir.exists() {
+            return Ok(vec![]);
+        }
+        let mut result = vec![];
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("sqlite") {
+                continue;
+            }
+            let Some(instance) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if valid_id(instance).is_err() {
+                continue;
+            }
+            let conn =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let created = fs::metadata(&path)?.created().ok();
+            result.push((created, instance.to_owned(), meta(&conn, "id")?));
+        }
+        // 先建的本地副本排在前面，新增或恢复库不会因随机 UUID 改变已有库的序号。
+        // 缺少创建时间的文件系统或时间相同的文件，仍按实例标识确定顺序。
+        result.sort_unstable();
+        Ok(result
+            .into_iter()
+            .map(|(_, instance, id)| json!({"instance": instance, "id": id}))
+            .collect())
+    }
+    fn install(
+        root: &Path,
+        id: &str,
+        key: Zeroizing<[u8; 32]>,
+        password: &PasswordWrap,
+        recovery: &RecoveryWrap,
+        records: &[RemoteRecord],
+    ) -> Result<Self> {
+        valid_id(id)?;
+        let instance = uuid();
+        let path = db_path(root, &instance)?;
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let staging = dir.join(format!(".{instance}.partial"));
+        // 安装期间只落密文；关闭 SQLite 后才发布目录项，失败半成品不会列入库列表。
+        let result = (|| -> Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(&staging)?;
+            let mut conn = Connection::open(&staging)?;
+            init(&conn)?;
+            let tx = conn.transaction()?;
+            set_meta(&tx, "id", id)?;
+            set_meta(&tx, "format", "1")?;
+            set_meta(&tx, "password_wrap", &serde_json::to_string(password)?)?;
+            set_meta(&tx, "recovery_wrap", &serde_json::to_string(recovery)?)?;
+            set_meta(
+                &tx,
+                "key_check",
+                &seal_with(&key, id, "key-check", b"ProtoOrigin vault key v1")?,
+            )?;
+            for record in records {
+                tx.execute(
+                    "INSERT INTO records(id,body,version) VALUES(?1,?2,?3)",
+                    params![record.id, record.body, record.version],
+                )?;
+            }
+            tx.commit()?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            drop(conn);
+            fs::rename(&staging, &path)?;
+            fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&staging);
+            let _ = fs::remove_file(format!("{}-wal", staging.display()));
+            let _ = fs::remove_file(format!("{}-shm", staging.display()));
+        }
+        result?;
+        Self::open_key(root, &instance, *key)
+    }
+    pub fn open(root: &Path, instance: &str, password: &str) -> Result<Self> {
+        let path = db_path(root, instance)?;
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let id = meta(&conn, "id")?;
+        let wrap: PasswordWrap = serde_json::from_str(&meta(&conn, "password_wrap")?)?;
+        let key = crypto::unwrap_password(password, &id, &wrap)?;
+        drop(conn);
+        Self::open_key(root, instance, *key)
+    }
+    pub fn open_key(root: &Path, instance: &str, key: [u8; 32]) -> Result<Self> {
+        let path = db_path(root, instance)?;
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let id = meta(&conn, "id")?;
+        valid_id(&id)?;
+        if meta(&conn, "format")? != "1" {
+            bail!("不支持的密钥库格式");
+        }
+        let key = Zeroizing::new(key);
+        if unseal_with(&key, &id, "key-check", &meta(&conn, "key_check")?)?.as_slice()
+            != b"ProtoOrigin vault key v1"
+        {
+            bail!("无法解锁密钥库");
+        }
+        init(&conn)?;
+        Ok(Self {
+            conn,
+            id,
+            instance: instance.to_owned(),
+            key,
+        })
+    }
+    pub fn seal(&self, context: &str, bytes: &[u8]) -> Result<String> {
+        seal_with(&self.key, &self.id, context, bytes)
+    }
+    pub fn unseal(&self, context: &str, body: &str) -> Result<Zeroizing<Vec<u8>>> {
+        unseal_with(&self.key, &self.id, context, body)
+    }
+    pub fn decode_record(&self, id: &str, body: &str) -> Result<Value> {
+        let record = self.decode(id, body)?;
+        Ok(serde_json::to_value(record)?)
+    }
+    fn decode(&self, id: &str, body: &str) -> Result<Record> {
+        valid_id(id)?;
+        let bytes = self.unseal(&format!("record/{id}"), body)?;
+        let mut record: Record = serde_json::from_slice(&bytes)?;
+        match &mut record {
+            Record::Item(item) => {
+                if item.id != id {
+                    bail!("记录标识不匹配");
+                }
+                validate_item(item)?;
+                // 旧版将预设视为自定义字段，读回时仍按已知角色保护卡号、私钥等密值。
+                if item.kind == "custom" {
+                    for field in &mut item.fields {
+                        field.protect_template_secret();
+                    }
+                }
+            }
+            Record::Category(category) => {
+                if category.id != id || category.name.trim().is_empty() {
+                    bail!("分类无效");
+                }
+            }
+        }
+        Ok(record)
+    }
+    pub fn item(&self, id: &str) -> Result<Item> {
+        let body: String = self
+            .conn
+            .query_row("SELECT body FROM records WHERE id=?1", [id], |r| r.get(0))
+            .context("条目不存在")?;
+        match self.decode(id, &body)? {
+            Record::Item(item) => Ok(item),
+            _ => bail!("条目不存在"),
+        }
+    }
+    pub fn field(&self, id: &str, field: &str) -> Result<Option<String>> {
+        let item = self.item(id)?;
+        Ok(match field {
+            "name" => Some(item.name),
+            "alias" => item.alias,
+            "notes" => item.notes,
+            "expires" => item.expires.map(|v| v.to_string()),
+            "category" => match item.category {
+                None => None,
+                Some(id) => self
+                    .categories()?
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.name),
+            },
+            _ => {
+                let field = item
+                    .fields
+                    .iter()
+                    .find(|f| f.id == field)
+                    .ok_or_else(|| anyhow!("字段不存在"))?;
+                item.projected_value(field).map(str::to_owned)
+            }
+        })
+    }
+    fn all_records(&self) -> Result<Vec<(String, String, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,body,version FROM records ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+    fn categories(&self) -> Result<Vec<Category>> {
+        let mut categories = vec![];
+        for (id, body, _) in self.all_records()? {
+            if let Record::Category(category) = self.decode(&id, &body)? {
+                if !category.deleted {
+                    categories.push(category);
+                }
+            }
+        }
+        Ok(categories)
+    }
+    pub fn pair_material(&self) -> Result<Value> {
+        Ok(
+            json!({"id":self.id,"key":B64.encode(self.key.as_ref()),"recovery_wrap":serde_json::from_str::<Value>(&meta(&self.conn,"recovery_wrap")?)?}),
+        )
+    }
+    pub fn join(root: &Path, material: Value, password: &str) -> Result<Self> {
+        if password.is_empty() {
+            bail!("主密码不能为空");
+        }
+        let id = material["id"].as_str().context("缺少库标识")?;
+        valid_id(id)?;
+        let raw = Zeroizing::new(B64.decode(material["key"].as_str().context("缺少库密钥")?)?);
+        let key: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("库密钥长度无效"))?;
+        let key = Zeroizing::new(key);
+        let recovery: RecoveryWrap = serde_json::from_value(material["recovery_wrap"].clone())?;
+        let wrap = crypto::wrap_password(password, id, &key)?;
+        Self::install(root, id, key, &wrap, &recovery, &[])
+    }
+}
+
+fn fixed_fields(kind: &str) -> Result<Vec<(&'static str, &'static str, &'static str)>> {
+    templates::fixed(kind)
+}
+fn validate_item(item: &Item) -> Result<()> {
+    valid_id(&item.id)?;
+    if item.name.trim().is_empty() {
+        bail!("名称不能为空");
+    }
+    if let Some(category) = &item.category {
+        valid_id(category)?;
+    }
+    let fixed = fixed_fields(&item.kind)?;
+    if item.kind != "custom" && item.fields.len() != fixed.len() {
+        bail!("固定字段列表不完整");
+    }
+    let mut ids = HashSet::new();
+    for f in &item.fields {
+        if !ids.insert(&f.id) {
+            bail!("字段标识重复");
+        }
+        if !["text", "multiline", "secret"].contains(&f.mode.as_str()) {
+            bail!("字段显示类型无效");
+        }
+        if item.kind == "custom" {
+            valid_id(&f.id)?;
+            if f.label.trim().is_empty() {
+                bail!("字段名称不能为空");
+            }
+        } else if !fixed
+            .iter()
+            .any(|(id, _, mode)| *id == f.id && *mode == f.mode)
+        {
+            bail!("固定字段或显示类型无效");
+        }
+    }
+    if item.kind == "custom" {
+        // 0.1.0 的 custom 允许 Some("")，但不允许缺失值；读取旧记录时保留此契约。
+        if item.fields.is_empty() || item.fields.iter().any(|field| field.value.is_none()) {
+            bail!("请填写此类型所需字段");
+        }
+    } else {
+        item.validate_template_required()?;
+    }
+    Ok(())
+}
+
+fn write_record(
+    tx: &Transaction,
+    key: &[u8; 32],
+    vault_id: &str,
+    id: &str,
+    record: &Record,
+) -> Result<()> {
+    let bytes = Zeroizing::new(serde_json::to_vec(record)?);
+    let body = seal_with(key, vault_id, &format!("record/{id}"), &bytes)?;
+    tx.execute("INSERT INTO records(id,body,version) VALUES(?1,?2,0) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![id,body])?;
+    if tx
+        .query_row("SELECT value FROM meta WHERE key='relay_url'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .is_some()
+    {
+        tx.execute(
+            "INSERT INTO pending(op,record_id,body) VALUES(?1,?2,?3)",
+            params![uuid(), id, body],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "vault/tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "vault/template_tests.rs"]
+mod template_tests;

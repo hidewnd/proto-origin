@@ -1,0 +1,1224 @@
+[
+  {
+    "id": "login",
+    "label": [
+      "账号密码",
+      "Login"
+    ],
+    "group": "account",
+    "icon": "login",
+    "description": [
+      "保存登录资料，密码默认遮盖。",
+      "Store login details. Passwords are hidden by default."
+    ],
+    "nameExample": [
+      "个人邮箱",
+      "Personal email"
+    ],
+    "keywords": "登录 账户 账号 邮箱 用户名 密码 账户密码 password account credential sign in",
+    "fields": [
+      {
+        "key": "username",
+        "label": [
+          "登录名",
+          "Username"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "name@example.com",
+          "name@example.com"
+        ]
+      },
+      {
+        "key": "password",
+        "label": [
+          "密码",
+          "Password"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "输入账号密码",
+          "Enter the account password"
+        ],
+        "lines": 1,
+        "mono": true
+      },
+      {
+        "key": "website",
+        "label": [
+          "站点地址",
+          "Website"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "https://example.com",
+          "https://example.com"
+        ]
+      }
+    ],
+    "required": [
+      [
+        "username"
+      ],
+      [
+        "password"
+      ]
+    ]
+  },
+  {
+    "id": "totp",
+    "label": [
+      "两步验证种子",
+      "2FA seed"
+    ],
+    "group": "account",
+    "icon": "totp",
+    "description": [
+      "保存网站提供的 TOTP 种子或配置链接，供恢复验证器时使用。",
+      "Keep a TOTP seed or setup link for restoring your authenticator."
+    ],
+    "nameExample": [
+      "邮箱两步验证",
+      "Email two-factor setup"
+    ],
+    "keywords": "两步验证 双因素 双重验证 OTP TOTP 2FA MFA 验证器 种子 动态验证码 authenticator setup secret",
+    "fields": [
+      {
+        "key": "seed",
+        "label": [
+          "TOTP 种子",
+          "TOTP seed"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "JBSWY3DPEHPK3PXP 或 otpauth://…",
+          "JBSWY3DPEHPK3PXP or otpauth://…"
+        ],
+        "slot": "001",
+        "lines": 2,
+        "mono": true
+      },
+      {
+        "key": "account",
+        "label": [
+          "账号",
+          "Account"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "name@example.com",
+          "name@example.com"
+        ],
+        "slot": "002"
+      },
+      {
+        "key": "issuer",
+        "label": [
+          "服务名称",
+          "Service"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "示例邮箱",
+          "Example Mail"
+        ],
+        "slot": "003"
+      }
+    ],
+    "required": [
+      [
+        "seed"
+      ]
+    ],
+    "tag": "70a1"
+  },
+  {
+    "id": "recovery",
+    "label": [
+      "恢复代码",
+      "Recovery codes"
+    ],
+    "group": "account",
+    "icon": "recovery",
+    "description": [
+      "保存恢复码列表或恢复密钥，默认遮盖。",
+      "Store recovery codes or a recovery key, hidden by default."
+    ],
+    "nameExample": [
+      "代码托管恢复码",
+      "Code hosting recovery codes"
+    ],
+    "keywords": "备份码 救援码 应急码 恢复密钥 恢复码 recovery key backup code emergency",
+    "fields": [
+      {
+        "key": "codes",
+        "label": [
+          "恢复码或恢复密钥",
+          "Recovery codes or key"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "每行一个恢复码，或粘贴完整恢复密钥",
+          "One recovery code per line, or the complete recovery key"
+        ],
+        "slot": "001",
+        "lines": 6,
+        "mono": true
+      },
+      {
+        "key": "account",
+        "label": [
+          "关联账号",
+          "Related account"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "name@example.com",
+          "name@example.com"
+        ],
+        "slot": "002"
+      },
+      {
+        "key": "service",
+        "label": [
+          "服务名称",
+          "Service"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "示例代码托管",
+          "Example code hosting"
+        ],
+        "slot": "003"
+      }
+    ],
+    "required": [
+      [
+        "codes"
+      ]
+    ],
+    "tag": "70a2"
+  },
+  {
+    "id": "token",
+    "label": [
+      "API Token",
+      "API Token"
+    ],
+    "group": "developer",
+    "icon": "token",
+    "description": [
+      "保存 API 密钥或访问令牌，秘密值默认遮盖。",
+      "Store an API key or access token, hidden by default."
+    ],
+    "nameExample": [
+      "开发环境 API",
+      "Development API"
+    ],
+    "keywords": "API Key API 密钥 访问令牌 access token PAT bearer personal access token developer",
+    "fields": [
+      {
+        "key": "token",
+        "label": [
+          "Token",
+          "Token"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "粘贴完整 Token",
+          "Paste the complete token"
+        ],
+        "lines": 3,
+        "mono": true
+      },
+      {
+        "key": "service",
+        "label": [
+          "服务名称",
+          "Service"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "示例云服务",
+          "Example Cloud"
+        ]
+      },
+      {
+        "key": "url",
+        "label": [
+          "服务地址",
+          "Service URL"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "https://api.example.com",
+          "https://api.example.com"
+        ]
+      }
+    ],
+    "required": [
+      [
+        "token"
+      ]
+    ]
+  },
+  {
+    "id": "app",
+    "label": [
+      "应用授权",
+      "Application credentials"
+    ],
+    "group": "developer",
+    "icon": "app",
+    "description": [
+      "保存应用标识和秘密值，Client Secret 默认遮盖。",
+      "Store application identifiers. Client Secret is hidden by default."
+    ],
+    "nameExample": [
+      "自动化应用",
+      "Automation app"
+    ],
+    "keywords": "OAuth OAuth2 OIDC client secret client id 应用授权 客户端凭据 产品授权",
+    "fields": [
+      {
+        "key": "client_id",
+        "label": [
+          "Client ID",
+          "Client ID"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "应用客户端标识",
+          "Application client identifier"
+        ]
+      },
+      {
+        "key": "client_secret",
+        "label": [
+          "Client Secret",
+          "Client Secret"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "应用客户端密钥",
+          "Application client secret"
+        ],
+        "lines": 2,
+        "mono": true
+      },
+      {
+        "key": "product_id",
+        "label": [
+          "Product ID",
+          "Product ID"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "产品或项目标识",
+          "Product or project identifier"
+        ]
+      },
+      {
+        "key": "issuer",
+        "label": [
+          "颁发方",
+          "Issuer"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "示例身份平台",
+          "Example identity provider"
+        ]
+      }
+    ],
+    "required": [
+      [
+        "client_id",
+        "client_secret",
+        "product_id"
+      ]
+    ]
+  },
+  {
+    "id": "rsa",
+    "label": [
+      "SSH / RSA 密钥",
+      "SSH / RSA key"
+    ],
+    "group": "developer",
+    "icon": "rsa",
+    "description": [
+      "公钥和私钥至少填写一项。",
+      "Provide a public key, a private key, or both."
+    ],
+    "nameExample": [
+      "开发服务器",
+      "Development server"
+    ],
+    "keywords": "SSH RSA Ed25519 PEM OpenSSH keypair key pair private public passphrase 公钥 私钥",
+    "fields": [
+      {
+        "key": "public_key",
+        "label": [
+          "公钥",
+          "Public key"
+        ],
+        "mode": "multiline",
+        "placeholder": [
+          "粘贴公钥，例如 ssh-ed25519 …",
+          "Paste a public key, e.g. ssh-ed25519 …"
+        ],
+        "lines": 7,
+        "mono": true
+      },
+      {
+        "key": "private_key",
+        "label": [
+          "私钥",
+          "Private key"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "粘贴私钥，保留原有换行",
+          "Paste your private key, including line breaks"
+        ],
+        "lines": 9,
+        "mono": true
+      },
+      {
+        "key": "passphrase",
+        "label": [
+          "私钥口令",
+          "Passphrase"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "如果密钥设有口令，请在此输入",
+          "Enter the key passphrase, if set"
+        ],
+        "lines": 1,
+        "mono": true
+      }
+    ],
+    "required": [
+      [
+        "public_key",
+        "private_key"
+      ]
+    ]
+  },
+  {
+    "id": "database",
+    "label": [
+      "数据库",
+      "Database"
+    ],
+    "group": "developer",
+    "icon": "database",
+    "description": [
+      "保存连接资料，密码和连接串默认遮盖。",
+      "Store connection details. Password and connection string are hidden by default."
+    ],
+    "nameExample": [
+      "开发数据库",
+      "Development database"
+    ],
+    "keywords": "数据库 连接串 连接字符串 DSN PostgreSQL MySQL MongoDB Redis database connection",
+    "fields": [
+      {
+        "key": "engine",
+        "label": [
+          "数据库类型",
+          "Database engine"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "PostgreSQL / MySQL",
+          "PostgreSQL / MySQL"
+        ],
+        "slot": "001"
+      },
+      {
+        "key": "host",
+        "label": [
+          "主机",
+          "Host"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "db.example.com",
+          "db.example.com"
+        ],
+        "slot": "002"
+      },
+      {
+        "key": "port",
+        "label": [
+          "端口",
+          "Port"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "5432",
+          "5432"
+        ],
+        "slot": "003"
+      },
+      {
+        "key": "database",
+        "label": [
+          "数据库名",
+          "Database name"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "app_dev",
+          "app_dev"
+        ],
+        "slot": "004"
+      },
+      {
+        "key": "username",
+        "label": [
+          "用户名",
+          "Username"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "app_user",
+          "app_user"
+        ],
+        "slot": "005"
+      },
+      {
+        "key": "password",
+        "label": [
+          "密码",
+          "Password"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "数据库密码",
+          "Database password"
+        ],
+        "slot": "006",
+        "lines": 1,
+        "mono": true
+      },
+      {
+        "key": "connection",
+        "label": [
+          "连接串",
+          "Connection string"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "postgresql://user:password@host:5432/db",
+          "postgresql://user:password@host:5432/db"
+        ],
+        "slot": "007",
+        "lines": 3,
+        "mono": true
+      }
+    ],
+    "required": [
+      [
+        "host",
+        "connection"
+      ]
+    ],
+    "tag": "70a3"
+  },
+  {
+    "id": "server",
+    "label": [
+      "服务器",
+      "Server"
+    ],
+    "group": "developer",
+    "icon": "server",
+    "description": [
+      "保存主机地址和登录资料，密码默认遮盖。",
+      "Store a host and its login details. Passwords are hidden by default."
+    ],
+    "nameExample": [
+      "测试服务器",
+      "Staging server"
+    ],
+    "keywords": "主机 运维 服务器 远程主机 host server remote port",
+    "fields": [
+      {
+        "key": "host",
+        "label": [
+          "主机地址",
+          "Host"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "server.example.com",
+          "server.example.com"
+        ],
+        "slot": "001"
+      },
+      {
+        "key": "protocol",
+        "label": [
+          "协议",
+          "Protocol"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "SSH / RDP",
+          "SSH / RDP"
+        ],
+        "slot": "002"
+      },
+      {
+        "key": "port",
+        "label": [
+          "端口",
+          "Port"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "22",
+          "22"
+        ],
+        "slot": "003"
+      },
+      {
+        "key": "username",
+        "label": [
+          "用户名",
+          "Username"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "deploy",
+          "deploy"
+        ],
+        "slot": "004"
+      },
+      {
+        "key": "password",
+        "label": [
+          "密码",
+          "Password"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "服务器登录密码",
+          "Server login password"
+        ],
+        "slot": "005",
+        "lines": 1,
+        "mono": true
+      },
+      {
+        "key": "key",
+        "label": [
+          "关联密钥说明",
+          "Key reference"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "个人 SSH 密钥",
+          "Personal SSH key"
+        ],
+        "slot": "006"
+      }
+    ],
+    "required": [
+      [
+        "host"
+      ]
+    ],
+    "tag": "70a4"
+  },
+  {
+    "id": "wifi",
+    "label": [
+      "Wi-Fi 网络",
+      "Wi-Fi network"
+    ],
+    "group": "developer",
+    "icon": "wifi",
+    "description": [
+      "保存网络名称与密码，密码默认遮盖。",
+      "Store the network name and password. Password is hidden by default."
+    ],
+    "nameExample": [
+      "家中无线网络",
+      "Home Wi-Fi"
+    ],
+    "keywords": "wifi WLAN Wi-Fi 无线网 路由器 无线网络 SSID 网络密码 router wireless",
+    "fields": [
+      {
+        "key": "ssid",
+        "label": [
+          "网络名称（SSID）",
+          "Network name (SSID)"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "Home Wi-Fi",
+          "Home Wi-Fi"
+        ],
+        "slot": "001"
+      },
+      {
+        "key": "security",
+        "label": [
+          "安全类型",
+          "Security"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "WPA3-Personal",
+          "WPA3-Personal"
+        ],
+        "slot": "002"
+      },
+      {
+        "key": "password",
+        "label": [
+          "密码",
+          "Password"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "无线网络密码",
+          "Wi-Fi password"
+        ],
+        "slot": "003",
+        "lines": 1,
+        "mono": true
+      }
+    ],
+    "required": [
+      [
+        "ssid"
+      ]
+    ],
+    "tag": "70a5"
+  },
+  {
+    "id": "certificate",
+    "label": [
+      "TLS 证书",
+      "TLS certificate"
+    ],
+    "group": "developer",
+    "icon": "certificate",
+    "description": [
+      "公用证书与私钥分开保存，私钥和口令默认遮盖。",
+      "Keep the public certificate separate from its private key and passphrase."
+    ],
+    "nameExample": [
+      "开发站点证书",
+      "Development site certificate"
+    ],
+    "keywords": "TLS SSL X509 X.509 PEM 证书 证书链 私钥 certificate key pair",
+    "fields": [
+      {
+        "key": "certificate",
+        "label": [
+          "证书内容",
+          "Certificate"
+        ],
+        "mode": "multiline",
+        "placeholder": [
+          "-----BEGIN CERTIFICATE-----\n粘贴 PEM 证书",
+          "-----BEGIN CERTIFICATE-----\nPaste the PEM certificate"
+        ],
+        "slot": "001",
+        "lines": 7,
+        "mono": true
+      },
+      {
+        "key": "private_key",
+        "label": [
+          "关联私钥",
+          "Private key"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "-----BEGIN PRIVATE KEY-----\n粘贴关联私钥",
+          "-----BEGIN PRIVATE KEY-----\nPaste the related private key"
+        ],
+        "slot": "002",
+        "lines": 9,
+        "mono": true
+      },
+      {
+        "key": "passphrase",
+        "label": [
+          "容器口令",
+          "Container password"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "P12 / PFX 容器口令（如有）",
+          "P12 / PFX password, if any"
+        ],
+        "slot": "003",
+        "lines": 1,
+        "mono": true
+      },
+      {
+        "key": "purpose",
+        "label": [
+          "用途",
+          "Purpose"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "dev.example.com TLS",
+          "dev.example.com TLS"
+        ],
+        "slot": "004"
+      }
+    ],
+    "required": [
+      [
+        "certificate"
+      ]
+    ],
+    "tag": "70a6"
+  },
+  {
+    "id": "identity",
+    "label": [
+      "身份证件",
+      "Identity document"
+    ],
+    "group": "personal",
+    "icon": "identity",
+    "description": [
+      "保存证件资料，证件号码默认遮盖。",
+      "Store identity details. Document number is hidden by default."
+    ],
+    "nameExample": [
+      "个人护照",
+      "Personal passport"
+    ],
+    "keywords": "身份证件 护照 驾驶证 证件号码 身份资料 ID passport identity driver license",
+    "fields": [
+      {
+        "key": "document_type",
+        "label": [
+          "证件类型",
+          "Document type"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "护照 / 身份证",
+          "Passport / ID card"
+        ],
+        "slot": "001"
+      },
+      {
+        "key": "holder",
+        "label": [
+          "姓名",
+          "Full name"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "王小明",
+          "Alex Lee"
+        ],
+        "slot": "002"
+      },
+      {
+        "key": "number",
+        "label": [
+          "证件号码",
+          "Document number"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "输入完整证件号码",
+          "Enter the complete document number"
+        ],
+        "slot": "003",
+        "lines": 1,
+        "mono": true
+      },
+      {
+        "key": "region",
+        "label": [
+          "签发地区",
+          "Issuing region"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "中国",
+          "China"
+        ],
+        "slot": "004"
+      },
+      {
+        "key": "valid_until",
+        "label": [
+          "有效期",
+          "Valid until"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "2030-12-31",
+          "2030-12-31"
+        ],
+        "slot": "005"
+      }
+    ],
+    "required": [
+      [
+        "number"
+      ]
+    ],
+    "tag": "70a7"
+  },
+  {
+    "id": "card",
+    "label": [
+      "支付卡",
+      "Payment card"
+    ],
+    "group": "personal",
+    "icon": "card",
+    "description": [
+      "保存卡片资料，卡号和安全码默认遮盖。",
+      "Store card details. Card number and security code are hidden by default."
+    ],
+    "nameExample": [
+      "日常支付卡",
+      "Everyday payment card"
+    ],
+    "keywords": "信用卡 借记卡 银行卡 支付卡 卡号 安全码 credit card debit payment CVV",
+    "fields": [
+      {
+        "key": "holder",
+        "label": [
+          "持卡人",
+          "Cardholder"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "王小明",
+          "Alex Lee"
+        ],
+        "slot": "001"
+      },
+      {
+        "key": "number",
+        "label": [
+          "卡号",
+          "Card number"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "输入完整卡号",
+          "Enter the complete card number"
+        ],
+        "slot": "002",
+        "lines": 1,
+        "mono": true
+      },
+      {
+        "key": "expiry",
+        "label": [
+          "有效期",
+          "Expiry"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "12/30",
+          "12/30"
+        ],
+        "slot": "003"
+      },
+      {
+        "key": "cvv",
+        "label": [
+          "安全码",
+          "Security code"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "卡背面或正面的安全码",
+          "Security code on the card"
+        ],
+        "slot": "004",
+        "lines": 1,
+        "mono": true
+      },
+      {
+        "key": "issuer",
+        "label": [
+          "发卡行",
+          "Issuer"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "示例银行",
+          "Example Bank"
+        ],
+        "slot": "005"
+      }
+    ],
+    "required": [
+      [
+        "number"
+      ]
+    ],
+    "tag": "70a8"
+  },
+  {
+    "id": "bank",
+    "label": [
+      "银行账户",
+      "Bank account"
+    ],
+    "group": "personal",
+    "icon": "bank",
+    "description": [
+      "保存银行账户资料，账号默认遮盖。",
+      "Store bank account details. Account number is hidden by default."
+    ],
+    "nameExample": [
+      "个人储蓄账户",
+      "Personal savings account"
+    ],
+    "keywords": "银行账户 银行账号 银行帐户 存款 IBAN SWIFT BIC routing bank account",
+    "fields": [
+      {
+        "key": "bank",
+        "label": [
+          "银行名称",
+          "Bank"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "示例银行",
+          "Example Bank"
+        ],
+        "slot": "001"
+      },
+      {
+        "key": "holder",
+        "label": [
+          "户名",
+          "Account holder"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "王小明",
+          "Alex Lee"
+        ],
+        "slot": "002"
+      },
+      {
+        "key": "number",
+        "label": [
+          "账号",
+          "Account number"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "输入完整银行账号",
+          "Enter the complete account number"
+        ],
+        "slot": "003",
+        "lines": 1,
+        "mono": true
+      },
+      {
+        "key": "routing",
+        "label": [
+          "路由或地区标识",
+          "Routing or regional code"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "SWIFT / IBAN / 路由号",
+          "SWIFT / IBAN / routing number"
+        ],
+        "slot": "004"
+      },
+      {
+        "key": "branch",
+        "label": [
+          "开户支行",
+          "Branch"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "示例支行",
+          "Example branch"
+        ],
+        "slot": "005"
+      }
+    ],
+    "required": [
+      [
+        "number"
+      ]
+    ],
+    "tag": "70a9"
+  },
+  {
+    "id": "license",
+    "label": [
+      "软件授权",
+      "Software license"
+    ],
+    "group": "records",
+    "icon": "license",
+    "description": [
+      "保存软件授权资料，授权码默认遮盖。",
+      "Store software license details. License key is hidden by default."
+    ],
+    "nameExample": [
+      "编辑器个人授权",
+      "Personal editor license"
+    ],
+    "keywords": "软件许可 产品密钥 授权码 序列号 license licence serial number product key",
+    "fields": [
+      {
+        "key": "product",
+        "label": [
+          "产品名称",
+          "Product"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "示例编辑器",
+          "Example Editor"
+        ],
+        "slot": "001"
+      },
+      {
+        "key": "key",
+        "label": [
+          "授权码",
+          "License key"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "粘贴完整授权码",
+          "Paste the complete license key"
+        ],
+        "slot": "002",
+        "lines": 3,
+        "mono": true
+      },
+      {
+        "key": "email",
+        "label": [
+          "注册邮箱",
+          "Registered email"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "name@example.com",
+          "name@example.com"
+        ],
+        "slot": "003"
+      },
+      {
+        "key": "version",
+        "label": [
+          "版本",
+          "Version"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "2026 专业版",
+          "2026 Professional"
+        ],
+        "slot": "004"
+      },
+      {
+        "key": "purchased",
+        "label": [
+          "购买日期",
+          "Purchase date"
+        ],
+        "mode": "text",
+        "placeholder": [
+          "2026-12-01",
+          "2026-12-01"
+        ],
+        "slot": "005"
+      }
+    ],
+    "required": [
+      [
+        "key"
+      ]
+    ],
+    "tag": "70aa"
+  },
+  {
+    "id": "note",
+    "label": [
+      "安全笔记",
+      "Secure note"
+    ],
+    "group": "records",
+    "icon": "note",
+    "description": [
+      "自由保存敏感正文，内容默认遮盖。",
+      "Store sensitive free-form text, hidden by default."
+    ],
+    "nameExample": [
+      "离线恢复说明",
+      "Offline recovery instructions"
+    ],
+    "keywords": "安全笔记 私密文本 机密备注 加密笔记 secure note private memo text",
+    "fields": [
+      {
+        "key": "body",
+        "label": [
+          "安全正文",
+          "Secure content"
+        ],
+        "mode": "secret",
+        "placeholder": [
+          "在这里写下需要保密的内容",
+          "Write sensitive content here"
+        ],
+        "slot": "001",
+        "lines": 10,
+        "mono": true
+      }
+    ],
+    "required": [
+      [
+        "body"
+      ]
+    ],
+    "tag": "70ab"
+  },
+  {
+    "id": "custom",
+    "label": [
+      "自定义",
+      "Custom"
+    ],
+    "group": "records",
+    "icon": "custom",
+    "description": [
+      "自行添加字段，逐项选择是否默认遮盖。",
+      "Add your own fields and choose which values are hidden by default."
+    ],
+    "nameExample": [
+      "其他私密资料",
+      "Other private material"
+    ],
+    "keywords": "自定义条目 空白模板 自选字段 custom blank",
+    "fields": [],
+    "required": []
+  }
+]

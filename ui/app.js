@@ -1,0 +1,2042 @@
+import { renderConnections, clearConnections } from "./connections.js";
+import { TemplateLibrary, groups } from "./template-library.js";
+import { mountTerrains, redrawStaticTerrains, unmountTerrains } from "./terrain.js";
+import { initControls, closeSelectMenu } from "./controls.js";
+
+const app = document.querySelector("#app");
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+const themeModes = [
+  ["system", "跟随系统", "System"],
+  ["light", "浅色", "Light"],
+  ["dark", "深色", "Dark"],
+];
+let library,
+  editTemplate = null,
+  templateQuery = "";
+const isCreating = () => view === "vault" && editing != null && !editing.id;
+let sessionEpoch = 0;
+let syncFailed = false;
+let railExpanded = false;
+let expiryTimer;
+let status = { preferences: {} },
+  view = "welcome",
+  category = "all",
+  query = "",
+  items = [],
+  categories = [],
+  selected = null,
+  editing = null,
+  dirty = false,
+  recovery = "",
+  restore = null,
+  renderId = 0;
+
+// 锁定、导航导致的旧会话结果属于生命周期取消，不是用户操作失败。
+class LifecycleCanceled extends Error {}
+
+const invoke = async (action, args = {}) => {
+  const epoch = sessionEpoch;
+  try {
+    const result = await window.__TAURI__.core.invoke("dispatch", {
+      action,
+      args,
+    });
+    if (epoch !== sessionEpoch) throw new LifecycleCanceled();
+    return result;
+  } catch (cause) {
+    if (epoch !== sessionEpoch) throw new LifecycleCanceled();
+    throw cause;
+  }
+};
+
+const en = () =>
+  status.preferences.language === "en" ||
+  (status.preferences.language !== "zh" && navigator.language.startsWith("en"));
+const t = (zh, english) => (en() ? english : zh);
+const esc = (v) =>
+  String(v ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+const icon = (key, cls = "") =>
+  `<span class="glyph glyph-${key} ${cls}" style="--glyph:url('icons/${key}.png')" aria-hidden="true"></span>`;
+const spectrum = () =>
+  `<span class="ef-spectrum" aria-hidden="true"><i></i><i></i><i></i></span>`;
+const signalBars = (activeCount = 5) =>
+  `<span class="ef-signal-bars" aria-hidden="true">${Array.from({ length: 6 }, (_, i) => `<i class="${i < activeCount ? "on" : ""}"></i>`).join("")}</span>`;
+const efScript = (text) =>
+  `<span class="ef-script" title="${esc(text)}">${esc(text)}</span>`;
+function deviceStatusWidget() {
+  const clock = new Date().toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  return `<span class="ef-device-status">
+    <span class="ef-device-icon" aria-hidden="true">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+        <path d="M8 1.5L13.5 3.6V7.6C13.5 11.1 11.1 13.7 8 14.7C4.9 13.7 2.5 11.1 2.5 7.6V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+        <rect x="6.5" y="6.8" width="3" height="3.2" rx="0.5" fill="#ffd800"/>
+      </svg>
+    </span>
+    ${signalBars(5)}
+    <span class="ef-device-icon ef-device-icon--battery" aria-hidden="true">
+      <svg width="20" height="12" viewBox="0 0 22 12" fill="none">
+        <rect x="1" y="1.5" width="17" height="9" rx="1.5" stroke="currentColor" stroke-opacity="0.65" stroke-width="1.2"/>
+        <rect x="3" y="3.5" width="12" height="5" rx="0.6" fill="currentColor"/>
+        <rect x="19" y="4" width="2" height="4" rx="0.5" fill="currentColor" fill-opacity="0.55"/>
+      </svg>
+    </span>
+    <span class="ef-device-clock">${esc(clock)}</span>
+  </span>`;
+}
+
+function fieldName(field, template) {
+  const definition = library.definition(template, field);
+  return definition && (!template.tag || definition.label.includes(field.label))
+    ? t(...definition.label)
+    : field.label;
+}
+
+let toastTimer;
+function toast(message) {
+  const node = document.querySelector("#toast");
+  node.textContent = message;
+  node.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (node.style.display = "none"), 3500);
+}
+
+function error(e) {
+  if (e instanceof LifecycleCanceled) return;
+  toast(
+    status.unlocked
+      ? String(e)
+      : t("操作未完成，请重试。", "Could not complete the action. Try again."),
+  );
+}
+
+function normalizeThemeMode(mode) {
+  return themeModes.some(([value]) => value === mode) ? mode : "system";
+}
+
+function applyTheme(mode = status.preferences.theme) {
+  const effective = normalizeThemeMode(mode);
+  const dark =
+    effective === "dark" || (effective === "system" && systemDark.matches);
+  if (document.body.classList.contains("dark") !== dark) {
+    document.body.classList.toggle("dark", dark);
+    redrawStaticTerrains();
+  }
+  const sw = document.querySelector(".theme-switch");
+  if (sw) {
+    const index = themeModes.findIndex(([value]) => value === effective);
+    const [, zh, english] = themeModes[index];
+    sw.dataset.theme = effective;
+    sw.style.setProperty("--theme-index", String(index));
+    sw.querySelectorAll(".theme-option").forEach((btn, i) => {
+      const active = i === index;
+      btn.setAttribute("aria-checked", String(active));
+      btn.tabIndex = active ? 0 : -1;
+    });
+    const labelNode = document.querySelector("#theme-mode-label");
+    if (labelNode) labelNode.textContent = t(zh, english);
+  }
+}
+
+async function saveTheme(mode) {
+  try {
+    await invoke("preferences", { theme: mode });
+    status.preferences.theme = mode;
+  } finally {
+    // 写入失败时，界面也回到上一次已保存的主题。
+    applyTheme();
+  }
+}
+
+function prefs() {
+  document.documentElement.lang = en() ? "en" : "zh-CN";
+  document.body.classList.toggle("compact", status.preferences.density === "compact");
+  applyTheme();
+}
+
+function date(value) {
+  return value == null
+    ? t("未设置", "Not set")
+    : new Date(value * 1000).toLocaleString(en() ? "en-US" : "zh-CN");
+}
+
+function button(label, action, cls = "") {
+  return `<button type="button" class="${cls}" data-action="${action}">${label}</button>`;
+}
+
+function input(label, name, type = "text", value = "", extra = "") {
+  return `<label>${label}<input name="${name}" type="${type}" value="${esc(value)}" ${extra}></label>`;
+}
+
+async function run(fn) {
+  try {
+    await fn();
+  } catch (e) {
+    error(e);
+  }
+}
+
+function modal(title, body, buttons) {
+  const d = document.createElement("dialog");
+  d.innerHTML = `<h2>${title}</h2>${body}<p class="error" role="alert"></p><div class="actions"></div>`;
+  document.body.append(d);
+  for (const [label, cls, fn] of buttons) {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.className = cls;
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        if ((await fn(d)) !== false) {
+          d.close();
+          d.remove();
+        }
+      } catch (e) {
+        if (e instanceof LifecycleCanceled) return;
+        if (d.isConnected) d.querySelector(".error").textContent = String(e);
+      } finally {
+        b.disabled = false;
+      }
+    };
+    d.querySelector(".actions").append(b);
+  }
+  d.addEventListener("close", () => d.remove());
+  d.showModal();
+  return d;
+}
+
+async function leave(next) {
+  if (!dirty) {
+    await next();
+    return;
+  }
+  modal(
+    t("保存这次更改？", "Save your changes?"),
+    `<p class="muted">${t("离开后，未保存的输入将被清除。", "Unsaved changes will be cleared when you leave.")}</p>`,
+    [
+      [t("继续编辑", "Keep editing"), "ghost", () => {}],
+      [
+        t("放弃更改", "Discard"),
+        "danger",
+        async () => {
+          dirty = false;
+          editing = null;
+          await next();
+        },
+      ],
+      [
+        t("保存", "Save"),
+        "primary",
+        async () => {
+          await save();
+          await next();
+        },
+      ],
+    ],
+  );
+}
+
+function resetSensitive() {
+  closeContextMenu();
+  closeSelectMenu();
+  unmountTerrains();
+  clearTimeout(expiryTimer);
+  clearTimeout(searchTimer);
+  clearTimeout(toastTimer);
+  const toastNode = document.querySelector("#toast");
+  toastNode.textContent = "";
+  toastNode.style.display = "none";
+  sessionEpoch++;
+  renderId++;
+  clearConnections();
+  document.querySelectorAll("dialog").forEach((d) => d.remove());
+  editing = null;
+  editTemplate = null;
+  templateQuery = "";
+  selected = null;
+  dirty = false;
+  recovery = "";
+  restore = null;
+  query = "";
+  category = "all";
+  syncFailed = false;
+  items = [];
+  categories = [];
+  app.replaceChildren();
+}
+
+async function refresh() {
+  status = await invoke("status");
+  prefs();
+}
+
+async function load() {
+  const data = await invoke("list", { category, query });
+  items = data.items;
+  categories = data.categories;
+  scheduleExpiry();
+}
+
+async function home() {
+  clearConnections();
+  await refresh();
+  if (!library && status.unlocked)
+    library = new TemplateLibrary(await invoke("item_templates"));
+  if (status.unlocked) {
+    view = "vault";
+    await load();
+  } else view = status.vault_count ? "unlock" : "welcome";
+  render();
+}
+
+function startupNotice() {
+  if (!status.notice) return "";
+  const notices = {
+    "钥匙串未能解锁当前库，请输入主密码": t(
+      "钥匙串未能解锁当前库，请输入主密码。",
+      "Keychain could not unlock this vault. Enter your master password.",
+    ),
+    "本机设置文件损坏，请使用主密码解锁": t(
+      "本机设置文件损坏，已恢复默认设置。请使用主密码解锁。",
+      "Device settings could not be read and defaults were restored. Unlock with your master password.",
+    ),
+  };
+  return `<p class="notice" role="status">${esc(notices[status.notice] || t("请输入密码继续。", "Enter your password to continue."))}</p>`;
+}
+
+const vaultLabel = (index) => `${t("本地库", "Local vault")} ${index + 1}`;
+
+function originiumCoreSvg() {
+  return `<div class="ef-originium-core" aria-hidden="true">
+    <div class="ef-originium-halo"></div>
+    <svg viewBox="0 0 160 160" fill="none">
+      <!-- 外围协议传送约束环 -->
+      <circle cx="80" cy="80" r="74" stroke="currentColor" stroke-opacity="0.18" stroke-width="1"/>
+      <circle cx="80" cy="80" r="62" stroke="currentColor" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="3 5"/>
+      <path d="M 24 44 A 67 67 0 0 1 136 44" stroke="#ffd800" stroke-width="2.2" stroke-linecap="butt"/>
+      <path d="M 132 120 A 67 67 0 0 1 28 120" stroke="#48d2a0" stroke-opacity="0.7" stroke-width="1.5"/>
+      <!-- 协议十字方位刻度 -->
+      <line x1="80" y1="2" x2="80" y2="12" stroke="#ffd800" stroke-width="1.5"/>
+      <line x1="80" y1="148" x2="80" y2="158" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.5"/>
+      <line x1="2" y1="80" x2="12" y2="80" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.5"/>
+      <line x1="148" y1="80" x2="158" y2="80" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.5"/>
+      <!-- 悬浮源石晶屑 -->
+      <polygon points="34,58 38,62 34,66 30,62" fill="#ffd800" fill-opacity="0.85"/>
+      <polygon points="126,94 130,98 126,102 122,98" fill="#cbff40" fill-opacity="0.75"/>
+      <polygon points="118,46 121,49 118,52 115,49" fill="#48d2a0" fill-opacity="0.8"/>
+      <!-- 多切面协议源石结晶体 -->
+      <polygon points="80,26 108,60 100,114 80,134 60,114 52,60" fill="#14171d" stroke="#f4f4f0" stroke-opacity="0.55" stroke-width="1.2"/>
+      <polygon points="80,26 108,60 80,78" fill="#232833" stroke="#ffd800" stroke-opacity="0.6" stroke-width="0.9"/>
+      <polygon points="80,26 52,60 80,78" fill="#1a1e26" stroke="#f4f4f0" stroke-opacity="0.35" stroke-width="0.8"/>
+      <polygon points="52,60 60,114 80,78" fill="#111419"/>
+      <polygon points="108,60 100,114 80,78" fill="#1c2029"/>
+      <polygon points="80,78 100,114 80,134 60,114" fill="#0d0f13" stroke="#ffd800" stroke-opacity="0.45" stroke-width="0.9"/>
+      <!-- 源石内部能量折线脉络 -->
+      <polyline points="80,32 80,78 65,108" stroke="#ffd800" stroke-width="1.8" stroke-linejoin="round"/>
+      <polyline points="80,78 96,104 80,128" stroke="#cbff40" stroke-width="1.4" stroke-linejoin="round"/>
+      <polygon points="80,68 88,78 80,88 72,78" fill="#ffd800"/>
+    </svg>
+    <span class="ef-originium-code">${efScript("PO-01")} // ${efScript("ORIGINIUM")}</span>
+  </div>`;
+}
+
+function themeToggleButton(cls) {
+  return `<button type="button" class="theme-toggle ${cls}" data-action="toggle-theme" title="${t("切换浅色或深色主题", "Toggle light or dark theme")}">
+    <span class="theme-to-dark">${icon("theme-dark")}<span class="theme-shortcut-label">${t("黑夜模式", "Dark mode")}</span></span>
+    <span class="theme-to-light">${icon("theme-light")}<span class="theme-shortcut-label">${t("白天模式", "Light mode")}</span></span>
+  </button>`;
+}
+
+function authBackdrop() {
+  return `<div class="auth-backdrop" aria-hidden="true">
+    <canvas class="terrain-canvas" data-terrain="hero"></canvas>
+  </div>
+  <div class="auth-scrim" aria-hidden="true"></div>
+  <div class="auth-grid-overlay" aria-hidden="true"></div>
+  <svg class="auth-radar" viewBox="0 0 400 400" fill="none" aria-hidden="true">
+    <circle cx="200" cy="200" r="185" stroke="currentColor" stroke-width="1" stroke-dasharray="6 10"/>
+    <circle cx="200" cy="200" r="130" stroke="currentColor" stroke-width="1"/>
+    <circle cx="200" cy="200" r="72" stroke="#ffd800" stroke-width="1.5" stroke-dasharray="28 14"/>
+    <line x1="200" y1="0" x2="200" y2="400" stroke="currentColor" stroke-width="0.75" stroke-opacity="0.4"/>
+    <line x1="0" y1="200" x2="400" y2="200" stroke="currentColor" stroke-width="0.75" stroke-opacity="0.4"/>
+  </svg>
+  <svg class="auth-corner-tl" viewBox="0 0 240 48" fill="none" aria-hidden="true">
+    <path d="M0 1H188L204 17H240" stroke="currentColor" stroke-opacity="0.28"/>
+    <rect x="0" y="0" width="28" height="3" fill="#ffd800"/>
+    <rect x="34" y="0" width="8" height="3" fill="currentColor" fill-opacity="0.35"/>
+  </svg>
+  <svg class="auth-corner-br" viewBox="0 0 240 48" fill="none" aria-hidden="true">
+    <path d="M240 47H52L36 31H0" stroke="currentColor" stroke-opacity="0.28"/>
+    <rect x="212" y="45" width="28" height="3" fill="#ffd800"/>
+    <rect x="198" y="45" width="8" height="3" fill="currentColor" fill-opacity="0.35"/>
+  </svg>
+  <div class="ef-hud-rail ef-hud-rail--top" aria-hidden="true">
+    <span>${efScript("ENDFIELD INDUSTRIES")} // ${efScript("PROTOCOL-ORIGINIUM")}</span>
+    ${deviceStatusWidget()}
+  </div>
+  <div class="ef-hud-rail ef-hud-rail--bottom" aria-hidden="true">
+    <span></span>
+    <span class="ef-hatch-block"></span>
+  </div>
+  ${themeToggleButton("auth-theme-toggle")}`;
+}
+
+function auth(content) {
+  const entry = view === "unlock" || view === "welcome";
+  if (entry) {
+    const stateLabel =
+      view === "welcome"
+        ? t("协议源石待机 // 未建库", "PROTOCOL-ORIGINIUM // STANDBY")
+        : t("协议源石已封印 // 等待认证", "ORIGINIUM SEALED // AUTH REQUIRED");
+    app.innerHTML = `<main class="auth">
+      ${authBackdrop()}
+      <div class="auth-hud">
+        <section class="auth-narrative" aria-hidden="true">
+          <div class="ef-spine"></div>
+          <div class="auth-narrative-body">
+            ${originiumCoreSvg()}
+            <div class="auth-kicker"><span class="auth-kicker-dot"></span><span>${stateLabel}</span></div>
+            <h1 class="auth-display">// PROTOORIGIN</h1>
+            <div class="auth-display-sub">${spectrum()}<span>${t("协议源石 · 本地零知识安全凭证中枢", "PROTOCOL-ORIGINIUM · ZERO-KNOWLEDGE VAULT")}</span></div>
+          </div>
+        </section>
+        <section class="auth-pod auth-entry ef-brackets" aria-label="${t("终端认证", "Terminal authentication")}">
+          <div class="auth-pod-head">
+            <div class="auth-pod-brand">${icon("crystal")}<div><strong>ProtoOrigin</strong><span class="auth-pod-sub">${efScript("PROTOCOL-ORIGINIUM")}</span></div></div>
+          </div>
+          ${content}
+          <p id="auth-error" class="error" role="alert"></p>
+          ${button(t("更多选项", "More options"), "entry-options", "entry-more linkbutton")}
+        </section>
+      </div>
+    </main>`;
+    return;
+  }
+  app.innerHTML = `<main class="auth">
+    ${authBackdrop()}
+    <section class="auth-content ef-brackets ${view === "join" ? "auth-join" : ""}">
+      <div class="auth-entry-brand-row">
+        <span class="ef-tag"><span class="ef-tag-arrow">↘</span>PROTOORIGIN // TERMINAL</span>
+        <span class="ef-hatch-block ef-hatch-block--ink" aria-hidden="true"></span>
+      </div>
+      ${content}
+      <p id="auth-error" class="error" role="alert"></p>
+    </section>
+  </main>`;
+}
+
+function render() {
+  renderId++;
+  prefs();
+  if (view === "welcome") {
+    auth(
+      `<p class="muted">${t("当前设备尚未建立本地加密密钥库。", "No local encrypted vault initialized on this device.")}</p>` +
+        button(t("创建本地库", "Create local vault"), "create", "primary"),
+    );
+  } else if (view === "unlock") {
+    auth(`<form id="unlock-form" class="stack">
+      ${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="current-password" autofocus')}
+      ${status.notice ? `<p class="muted" role="status">${t("本次需要输入密码。", "Enter your password this time.")}</p>` : ""}
+      <button class="primary">${t("解锁协议库 ↗", "Unlock vault ↗")}</button></form>`);
+  } else if (view === "entry-options") {
+    auth(`<h1 tabindex="-1">${t("更多选项", "More options")}</h1>
+      ${
+        status.vault_count > 1
+          ? `<form id="entry-switch-form" class="entry-switch">
+        <label>${t("切换本地库", "Switch local vault")}<select name="vault">
+          ${Array.from({ length: status.vault_count }, (_, i) => `<option value="${i}" ${i === status.current_index ? "selected" : ""}>${vaultLabel(i)}${i === status.current_index ? t("（当前）", " (current)") : ""}</option>`).join("")}
+        </select></label><button class="secondary">${t("使用此库", "Use this vault")}</button></form>`
+          : ""
+      }
+      <div class="auth-actions">
+        ${button(`<span>${t("创建本地库", "Create local vault")}</span><span class="ef-tag-arrow">↗</span>`, "create")}
+        ${button(`<span>${t("从备份恢复", "Restore from backup")}</span><span class="ef-tag-arrow">↗</span>`, "restore")}
+        ${button(`<span>${t("加入已有库", "Join existing vault")}</span><span class="ef-tag-arrow">↗</span>`, "join")}
+      </div>
+      <div class="auth-options-foot">
+        <div class="entry-languages" role="group" aria-label="${t("语言", "Language")}">
+          <button type="button" lang="zh-CN" data-action="lang-zh" aria-pressed="${!en()}">简体中文</button>
+          <button type="button" lang="en" data-action="lang-en" aria-pressed="${en()}">English</button>
+        </div>
+        ${button(`← ${t("返回", "Back")}`, "back", "secondary auth-back-btn")}
+      </div>${startupNotice()}`);
+  } else if (view === "create") {
+    auth(
+      `<h1>${t("创建本地库", "Create a local vault")}</h1><p class="muted">${t("主密码仅用于这台设备。请使用独有且足够长的密码。", "This master password protects this device. Choose a unique, long password.")}</p><form id="create-form" class="stack">${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="new-password" minlength="8"')}${input(t("确认主密码", "Confirm password"), "confirm", "password", "", 'required autocomplete="new-password"')}<button class="primary">${t("生成恢复密钥 →", "Generate recovery key →")}</button>${button(t("取消", "Cancel"), "cancel-setup", "ghost")}</form>`,
+    );
+  } else if (view === "recovery") {
+    auth(
+      `<h1>${t("保存你的恢复密钥", "Save your recovery key")}</h1><p class="muted">${t("恢复密钥与完整备份配合使用。请离线保存，并与备份分开保管。此密钥不会再次显示。", "Keep this key offline and separate from backups. Recovery requires a complete backup. This key will not be shown again.")}</p><p class="recovery">${esc(recovery)}</p><form id="recovery-form" class="stack"><label>${t("完整回填恢复密钥", "Re-enter the complete recovery key")}<textarea name="recovery" required autocomplete="off" spellcheck="false"></textarea></label><button class="primary">${t("已妥善保存，完成建库", "Saved safely · Create vault")}</button>${button(t("取消建库", "Cancel creation"), "cancel-setup", "ghost")}</form>`,
+    );
+  } else if (view === "restore") {
+    auth(
+      `<h1>${t("找回你的密钥库", "Restore your vault")}</h1><p class="muted">${t("选择加密备份并校验。恢复会创建独立副本，现有库保持完整。", "Choose and verify an encrypted backup. Restore creates a separate copy.")}</p><form id="restore-form" class="stack"><label>${t("解密方式", "Unlock with")}<select name="mode"><option value="password">${t("备份导出时的主密码", "Password at backup time")}</option><option value="recovery">${t("恢复密钥", "Recovery key")}</option></select></label>${input(t("主密码或恢复密钥", "Password or recovery key"), "credential", "password", "", 'required autocomplete="off"')}<button class="primary">${t("选择文件并校验", "Choose file and verify")}</button>${button(t("返回", "Back"), "back", "ghost")}</form>`,
+    );
+  } else if (view === "restore-preview") {
+    auth(
+      `<h1>${t("备份已验证", "Backup verified")}</h1><div class="panel"><p class="field-label">${t("库标识", "Vault ID")}</p><p style="overflow-wrap:anywhere">${esc(restore.id)}</p><p class="muted">${t("有效条目", "Active items")}: ${restore.active} · ${t("回收站", "Trash")}: ${restore.trashed}<br>${t("导出于", "Exported")}: ${date(restore.exported_at)}</p></div><form id="restore-finish" class="stack">${restore.recovery ? input(t("新主密码", "New master password"), "new_password", "password", "", 'required minlength="8" autocomplete="new-password"') + input(t("确认新密码", "Confirm new password"), "confirm", "password", "", 'required autocomplete="new-password"') : ""}<button class="primary">${t("恢复到独立副本", "Restore as separate copy")}</button>${button(t("取消", "Cancel"), "back", "ghost")}</form>`,
+    );
+  } else if (view === "join" && !status.unlocked) {
+    auth(
+      `<h1>${t("加入已有库", "Join a vault")}</h1><div id="connection-page"></div>${button(t("返回", "Back"), "back", "ghost")}`,
+    );
+    advanced("join");
+  } else {
+    shell();
+    if (view === "vault") renderDetail();
+    else if (view === "settings") settings();
+    else if (view === "backup") backup();
+    else advanced(view);
+  }
+  bindForms();
+  mountTerrains(app);
+  if (view === "unlock") app.querySelector('[name="password"]')?.focus();
+  scheduleExpiry();
+}
+
+function syncFooter() {
+  const label = syncFailed
+    ? t("同步未完成", "Sync incomplete")
+    : t("已解锁", "Unlocked");
+  return `<span class="dock-indicator ${syncFailed ? "warning" : ""}" aria-hidden="true"></span><span class="dock-state-label">${label}</span>`;
+}
+
+function categoryTitle() {
+  if (category === "all") return t("全部条目", "All items");
+  if (category === "trash") return t("回收站", "Trash");
+  if (category === "uncategorized") return t("未分类", "Uncategorized");
+  return (
+    categories.find((entry) => entry.id === category)?.name ||
+    t("分类", "Category")
+  );
+}
+
+function categoryPill(id, title, glyph) {
+  const active = view === "vault" && category === id && !isCreating();
+  return `<button type="button" data-cat="${esc(id)}" class="cat-pill ${active ? "active" : ""}" ${active ? 'aria-current="page"' : ""}>${icon(glyph)}<span>${esc(title)}</span></button>`;
+}
+
+function vaultDock() {
+  const switchLabel = t("切换库", "Switch vault");
+  const lockLabel = t("锁定密钥库", "Lock vault");
+  const toggleLabel = railExpanded
+    ? t("收起导航轨", "Collapse rail")
+    : t("展开导航轨", "Expand rail");
+  const chooser =
+    status.vault_count > 1
+      ? `<div class="dock-vault-row">
+      <strong class="dock-current">${vaultLabel(status.current_index)}</strong>
+      <button type="button" id="vault-switch" class="dock-switch" aria-controls="vault-choices" aria-expanded="false" aria-label="${switchLabel}" title="${switchLabel}"><span>${t("切换", "Switch")}</span>${icon("down")}</button>
+    </div>
+    <ul id="vault-choices" class="dock-choices" aria-label="${t("本地库列表", "Local vaults")}" hidden>
+      ${Array.from({ length: status.vault_count }, (_, index) => {
+        const current = index === status.current_index;
+        const label = vaultLabel(index);
+        return `<li><button type="button" class="dock-choice" data-vault-number="${index + 1}" aria-label="${label}" title="${label}" ${current ? 'aria-current="true" disabled' : ""}>
+          <span class="dock-choice-name">${label}</span>${current ? '<span class="dock-check" aria-hidden="true">✓</span>' : ""}
+        </button></li>`;
+      }).join("")}
+    </ul>`
+      : "";
+  return `<footer class="vault-dock">${chooser}
+    <div class="dock-status-row">
+      <span id="vault-state" class="dock-state" role="status">${syncFooter()}</span>
+      <button type="button" class="dock-lock" data-action="lock" aria-label="${lockLabel}" title="${lockLabel}">${icon("lock")}<span>${t("锁定", "Lock")}</span></button>
+    </div>
+    <div class="dock-tools-row">
+      ${themeToggleButton("dock-theme")}
+      <button type="button" class="rail-toggle" data-action="toggle-rail" aria-expanded="${railExpanded}" aria-label="${toggleLabel}" title="${toggleLabel}">
+        ${icon("right")}<span class="rail-toggle-label">${railExpanded ? t("收起边栏", "Collapse") : t("展开", "Expand")}</span>
+      </button>
+    </div></footer>`;
+}
+
+function setVaultChoicesOpen(open) {
+  const trigger = app.querySelector("#vault-switch");
+  const choices = app.querySelector("#vault-choices");
+  if (!trigger || !choices) return;
+  choices.hidden = !open;
+  trigger.setAttribute("aria-expanded", String(open));
+  if (open)
+    choices
+      .querySelector('[aria-current="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  else trigger.focus();
+}
+
+function vaultTopbar() {
+  const customCat = !["all", "trash", "uncategorized"].includes(category);
+  const countText = String(items.length).padStart(2, "0");
+  return `<header class="vault-topbar">
+    <div class="topbar-main">
+      <div class="topbar-title-group">
+        ${spectrum()}
+        <div>
+          <span class="ef-tag"><span class="ef-tag-arrow">↘</span>${efScript("VAULT")} // ${esc(categoryTitle())}</span>
+        </div>
+        <span id="item-count" class="item-count" title="${t("条目计数", "Item count")}">${countText}</span>
+      </div>
+      <div class="topbar-right">
+        <div class="searchbox">${icon("search")}<input type="search" id="search" value="${esc(query)}" placeholder="${t("检索凭证...", "Filter items...")}" aria-label="${t("搜索当前分类", "Search this category")}"></div>
+        ${category !== "trash" ? button(icon("plus") + t("新建条目", "New item"), "new", "primary new-entry") : ""}
+      </div>
+    </div>
+    <div class="topbar-cats">
+      <nav class="cat-strip" aria-label="${t("密钥库分类", "Vault categories")}">
+        ${categoryPill("all", t("全部", "All"), "all")}
+        ${categoryPill("uncategorized", t("未分类", "Uncategorized"), "uncategorized")}
+        ${categories.map((c) => categoryPill(c.id, c.name, "folder")).join("")}
+        ${categoryPill("trash", t("回收站", "Trash"), "trash")}
+        <button type="button" class="cat-add" data-action="category-new" aria-label="${t("新增分类", "Add category")}" title="${t("新增分类", "Add category")}">${icon("plus")}</button>
+        ${customCat ? `<span class="cat-manage">${button(t("重命名", "Rename"), "category-rename", "ghost")}${button(t("删除", "Delete"), "category-delete", "ghost danger")}</span>` : ""}
+      </nav>
+    </div>
+  </header>`;
+}
+
+function gridPaneMarkup() {
+  if (!items.length) {
+    return `<div class="empty-showcase ef-brackets">
+      <div class="empty-visual">
+        <canvas class="terrain-canvas" data-terrain="orbital"></canvas>
+        <span class="empty-visual-tag">// PROTOCOL LATTICE · IDLE</span>
+      </div>
+      <div class="empty-copy">
+        <span class="ef-tag"><span class="ef-tag-arrow">↘</span>${query ? "NO MATCH" : "NO RECORDS"}</span>
+        <h3>${query ? t("没有匹配的凭据记录", "No matching records") : t("当前分类暂无凭据", "No items in this view")}</h3>
+        <p class="muted">${query ? t("请尝试调整检索关键词或切换其他分类。", "Try another keyword or switch category.") : t("所有敏感字段均以零知识加密保存于本机。点击下方按钮建立第一条档案。", "All credentials stay encrypted locally. Create your first entry to begin.")}</p>
+        ${category !== "trash" && !query ? button(icon("plus") + t("新建条目", "New item"), "new", "primary") : ""}
+      </div>
+    </div>`;
+  }
+  return `<div class="card-grid">
+    ${items
+      .map((item, idx) => {
+        const template = library.forItem(item);
+        const state = {
+          pending: t("待同步", "Pending"),
+          conflict: t("有冲突", "Conflict"),
+          synced: t("已同步", "Synced"),
+        }[item.sync];
+        const isExpired = expired(item);
+        const diamondClass =
+          item.sync === "conflict"
+            ? "danger"
+            : isExpired
+              ? "warn"
+              : item.sync === "synced"
+                ? "ok"
+                : "";
+        return `<button type="button" class="tactical-card" data-item="${esc(item.id)}" aria-pressed="false">
+          <div class="card-head">
+            <span class="item-icon">${icon(template.icon)}</span>
+            <span class="row" style="gap:7px">
+              <span class="ef-diamond ${diamondClass}" aria-hidden="true"></span>
+              <span class="card-index">${String(idx + 1).padStart(2, "0")}</span>
+            </span>
+          </div>
+          <div>
+            <span class="card-title">${esc(item.name)}</span>
+            <span class="card-type">${esc(t(...template.label))}</span>
+          </div>
+          <div class="card-foot">
+            <span class="expiry-state">${expiryBadge(item)}</span>
+            ${state ? `<span class="badge ${item.sync === "conflict" ? "danger" : item.sync === "synced" ? "ok" : ""}">${item.sync === "synced" ? "✓" : item.sync === "pending" ? "◷" : "!"} ${state}</span>` : `<span class="badge">${t("本机加密", "LOCAL")}</span>`}
+          </div>
+          <span class="tactical-card-glow" aria-hidden="true"></span>
+        </button>`;
+      })
+      .join("")}
+  </div>`;
+}
+
+function compactListPane() {
+  return `<section class="list-pane" aria-label="${t("条目索引", "Item index")}">
+    <div class="list-head">
+      <div class="row between">
+        <h2>${esc(categoryTitle())}</h2>
+        <span class="ef-tag">${String(items.length).padStart(2, "0")}</span>
+      </div>
+    </div>
+    <div class="items" id="items">${listMarkup()}</div>
+  </section>`;
+}
+
+function templateRows() {
+  const words = templateQuery
+    .toLocaleLowerCase()
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const filtered = library.entries.filter((entry) => {
+    const vocabulary = [
+      entry.id,
+      ...entry.label,
+      entry.keywords,
+      ...entry.fields.flatMap((f) => f.label),
+    ]
+      .join(" ")
+      .toLocaleLowerCase();
+    return words.every((word) => vocabulary.includes(word));
+  });
+  if (!filtered.length)
+    return `<p class="template-empty" role="status">${t("没有匹配的模板", "No matching templates")}</p>`;
+  return groups
+    .map(([group, zh, english]) => {
+      const matches = filtered.filter((entry) => entry.group === group);
+      if (!matches.length) return "";
+      return `<section class="template-group" aria-labelledby="group-${group}">
+      <h3 id="group-${group}">${t(zh, english)}</h3>
+      ${matches
+        .map(
+          (entry) =>
+            `<button type="button" data-template="${entry.id}" aria-pressed="${entry === editTemplate}">
+              ${icon(entry.icon)}<span>${esc(t(...entry.label))}</span>${icon("right", "trailing")}
+            </button>`,
+        )
+        .join("")}
+    </section>`;
+    })
+    .join("");
+}
+
+function templatePane() {
+  return `<section class="list-pane template-pane" aria-labelledby="template-title">
+    <div class="list-head">
+      <div class="row between"><h2 id="template-title">${t("条目蓝图", "Blueprints")}</h2><span class="ef-tag">AIC // TPL</span></div>
+      <div class="searchbox">${icon("search")}<input type="search" id="template-search" value="${esc(templateQuery)}" autocomplete="off" placeholder="${t("搜索模板", "Search templates")}" aria-label="${t("搜索模板", "Search templates")}"></div>
+    </div><div id="template-list" class="template-list">${templateRows()}</div></section>`;
+}
+
+function shell() {
+  const railItems = [
+    ["vault", "all", t("密钥库", "Vault"), "01"],
+    ["sync", "sync", t("设备与同步", "Devices & sync"), "02"],
+    ["mcp", "mcp", t("MCP 授权", "MCP access"), "03"],
+    ["backup", "backup", t("备份与恢复", "Backups"), "04"],
+    ["settings", "settings", t("本机设置", "Settings"), "05"],
+  ];
+  const stageMode = isCreating()
+    ? "vault-stage--create"
+    : selected || editing
+      ? "vault-stage--split"
+      : "vault-stage--grid";
+
+  const workspaceHtml =
+    view === "vault"
+      ? `<section class="workspace">
+          <canvas class="workspace-bg-canvas" data-terrain="helix" aria-hidden="true"></canvas>
+          ${isCreating() ? "" : vaultTopbar()}
+          <div class="vault-stage ${stageMode}">
+            ${
+              isCreating()
+                ? `${templatePane()}<section class="detail-pane" id="detail" aria-label="${t("新建条目", "New item")}"></section>`
+                : selected || editing
+                  ? `${compactListPane()}<section class="detail-pane" id="detail" aria-label="${t("条目详情", "Item details")}"></section>`
+                  : `<section class="grid-pane" id="grid-pane" aria-label="${t("条目总览", "Item overview")}">${gridPaneMarkup()}</section>`
+            }
+          </div>
+        </section>`
+      : `<section class="page-pane"><canvas class="workspace-bg-canvas" data-terrain="helix" aria-hidden="true"></canvas><div class="page-scroll"><div class="page-content" id="page"></div></div></section>`;
+
+  app.innerHTML = `<main class="shell ${railExpanded ? "rail-expanded" : ""} ${isCreating() ? "creating" : ""}">
+    <aside class="tactical-rail" aria-label="${t("主功能导轨", "Main navigation rail")}">
+      <div class="rail-brand">
+        <div class="rail-emblem">${icon("crystal")}</div>
+        <div class="rail-brand-text">
+          <strong>ProtoOrigin</strong>
+          <small>${t("协议源石", "ENDFIELD VAULT")}</small>
+        </div>
+      </div>
+      <nav class="rail-nav" aria-label="${t("工作区导航", "Workspace navigation")}">
+        ${railItems
+          .map(([id, glyph, title, code]) => {
+            const active = view === id;
+            const attr = id === "vault" ? 'data-cat="all"' : `data-page="${id}"`;
+            return `<button type="button" ${attr} class="rail-btn ${active ? "active" : ""}" title="${esc(title)}" aria-label="${esc(title)}" ${active ? 'aria-current="page"' : ""}>
+              ${icon(glyph)}<span class="rail-nav-label">${esc(title)}</span><span class="rail-nav-code">${code}</span>
+            </button>`;
+          })
+          .join("")}
+      </nav>
+      ${vaultDock()}
+    </aside>
+    ${workspaceHtml}
+  </main>`;
+}
+
+function expired(item) {
+  return item.expires != null && item.expires * 1000 <= Date.now();
+}
+
+function expiryBadge(item) {
+  return expired(item)
+    ? `<span class="badge warn">! ${t("已过期", "Expired")}</span>`
+    : "";
+}
+
+function expirationText(item) {
+  return item.expires == null
+    ? t("未设置到期时间", "No expiration date")
+    : `${t("到期时间", "Expires")} ${date(item.expires)} ${expired(item) ? t("· 已过期", "· Expired") : ""}`;
+}
+
+function scheduleExpiry() {
+  clearTimeout(expiryTimer);
+  if (!status.unlocked || view !== "vault") return;
+  const now = Date.now();
+  const deadlines = [...items, ...(!editing && selected ? [selected] : [])]
+    .filter((item) => item.expires != null && item.expires * 1000 > now)
+    .map((item) => item.expires * 1000);
+  if (!deadlines.length) return;
+  // 只在最近到期时更新状态节点，不重建列表或编辑表单，也不续期自动锁定。
+  expiryTimer = setTimeout(
+    () => {
+      for (const node of document.querySelectorAll("[data-item]")) {
+        const item = items.find((item) => item.id === node.dataset.item);
+        if (item) {
+          const target = node.querySelector(".expiry-state");
+          if (target) target.innerHTML = expiryBadge(item);
+        }
+      }
+      if (!editing && selected) {
+        const node = document.querySelector("#detail-expiration");
+        if (node) node.textContent = expirationText(selected);
+      }
+      scheduleExpiry();
+    },
+    Math.min(Math.max(0, Math.min(...deadlines) - now), 2147483647),
+  );
+}
+
+function listMarkup() {
+  if (!items.length)
+    return `<p class="list-empty">${query ? t("没有匹配的条目", "No matching items") : t("这里还没有条目", "No items yet")}</p>`;
+  return items
+    .map((item) => {
+      const template = library.forItem(item);
+      const state = {
+        pending: t("待同步", "Pending"),
+        conflict: t("有冲突", "Conflict"),
+        synced: t("已同步", "Synced"),
+      }[item.sync];
+      return `<button type="button" class="item ${selected?.id === item.id ? "active" : ""}" data-item="${esc(item.id)}" aria-pressed="${selected?.id === item.id}">
+      <span class="item-icon">${icon(template.icon)}</span><span class="item-info">
+        <span class="item-name">${esc(item.name)}</span><span class="item-meta">${esc(t(...template.label))}
+        <span class="expiry-state">${expiryBadge(item)}</span>${state ? `<span class="sync-label ${item.sync === "conflict" ? "danger" : ""}">${item.sync === "synced" ? "✓" : item.sync === "pending" ? "◷" : "!"} ${state}</span>` : ""}</span></span></button>`;
+    })
+    .join("");
+}
+
+function renderDetail() {
+  scheduleExpiry();
+  const el = document.querySelector("#detail");
+  if (!el) return;
+  if (editing) {
+    editor(el);
+    return;
+  }
+  if (!selected) return;
+  const item = selected,
+    template = library.forItem(item);
+  const cat =
+    categories.find((c) => c.id === item.category)?.name ||
+    t("未分类", "Uncategorized");
+  const meta = [
+    ["name", t("名称", "Name"), item.name],
+    ["alias", t("别名", "Alias"), item.alias],
+    ["category", t("分类", "Category"), item.category ? cat : null],
+    [
+      "expires",
+      t("到期时间", "Expires"),
+      item.expires == null ? null : date(item.expires),
+    ],
+    ["notes", t("备注", "Notes"), item.notes],
+  ];
+  el.innerHTML = `<div class="inspect-layout"><div class="inspect-body">
+    <div class="breadcrumbs"><button type="button" data-action="return-to-list">← ${esc(categoryTitle())}</button><i>//</i><strong>${esc(t(...template.label))}</strong></div>
+    <div class="entry-hero">
+      <div class="hero-icon">${icon(template.icon)}</div>
+      <div style="flex:1;min-width:0"><h1 class="detail-title">${esc(item.name)}</h1><p>${item.alias ? esc(item.alias) + " · " : ""}<span id="detail-expiration">${expirationText(item)}</span></p></div>
+      ${spectrum()}
+    </div>
+    <div class="read-fields">${item.fields.map((field) => fieldCard(field, template)).join("")}</div>
+    <details class="extra-info read-extra"><summary>${icon("right")}${t("附加信息", "Additional information")}</summary>
+      ${meta.map(([id, label, value]) => `<div class="field-card"><div><span class="field-label">${label}</span><p class="field-value">${value ? esc(value) : "—"}</p></div>${value ? copyButton(id, label) : ""}</div>`).join("")}
+    </details></div>
+    <div class="editor-actions">${
+      item.trashed
+        ? button(t("恢复条目", "Restore item"), "restore-item", "primary")
+        : button(
+            icon("trash") + t("移入回收站", "Move to trash"),
+            "trash",
+            "danger ghost",
+          ) +
+          button(icon("edit") + t("编辑条目", "Edit item"), "edit", "primary")
+    }</div></div>`;
+}
+
+function copyButton(id, label) {
+  const title = esc(t("复制", "Copy") + " " + label);
+  return `<button type="button" class="icon-button" data-copy="${esc(id)}" aria-label="${title}" title="${title}">${icon("copy")}</button>`;
+}
+
+function fieldCard(f, template) {
+  const present = f.present ?? f.value != null,
+    title = fieldName(f, template);
+  const secret = f.mode === "secret" && present;
+  const reveal = esc(t("显示", "Reveal") + " " + title);
+  return `<div class="field-card"><div><span class="field-label">${esc(title)}</span>
+    <p class="field-value ${secret ? "masked-value" : ""}" id="value-${esc(f.id)}">${secret ? "••••••••••••" : f.value != null ? esc(f.value) : "—"}</p></div>
+    <div class="field-tools">${secret ? `<button type="button" class="icon-button" data-reveal="${esc(f.id)}" title="${reveal}" aria-label="${reveal}" aria-pressed="false">${icon("eye")}</button>` : ""}${present ? copyButton(f.id, title) : ""}</div></div>`;
+}
+
+function editor(el) {
+  const item = editing,
+    template = editTemplate;
+  const usedByRule = new Set(template.required.flat());
+  const always = new Set(
+    template.required.filter((g) => g.length === 1).flat(),
+  );
+  const fields = item.fields
+    .map((field, n) => {
+      const role = library.definition(template, field);
+      const custom = template.id === "custom" || !role;
+      const name = fieldName(field, template);
+      const id = "edit-field-" + n;
+      const hint = role?.placeholder ? esc(t(...role.placeholder)) : "";
+      const isSecret = field.mode === "secret";
+      const rows = role?.lines || (field.mode === "multiline" ? 4 : 1);
+      const multiline =
+        isSecret ||
+        field.mode === "multiline" ||
+        custom ||
+        /[\r\n]/.test(field.value ?? "");
+      const attrs = `id="${id}" name="field-${n}" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="${hint}" ${role && always.has(role.key) ? "required" : ""}`;
+      const css = [
+        role?.mono ? "mono" : "",
+        isSecret ? "concealed" : "",
+        rows === 1 ? "short" : "long",
+      ].join(" ");
+      const control = multiline
+        ? `<textarea ${attrs} class="${css}" rows="${Math.min(5, rows)}">\n${esc(field.value ?? "")}</textarea>`
+        : `<input type="text" ${attrs} class="${css}" value="${esc(field.value ?? "")}">`;
+      return `<div class="form-row field-editor ${custom ? "custom-row" : ""}" data-field-index="${n}">
+      ${
+        custom
+          ? `<div class="custom-field-settings"><label>${t("字段名称", "Field name")}<input name="label-${n}" value="${esc(field.label)}" autocomplete="off" required></label>
+        <label>${t("字段类型", "Field type")}<select name="mode-${n}">${[
+          ["secret", t("密值", "Secret")],
+          ["text", t("文本", "Text")],
+          ["multiline", t("多行文本", "Multiline")],
+        ]
+          .map(
+            ([mode, label]) =>
+              `<option value="${mode}" ${field.mode === mode ? "selected" : ""}>${label}</option>`,
+          )
+          .join("")}</select></label>
+        <button type="button" class="icon-button" data-remove-field="${n}" aria-label="${t("移除字段", "Remove field")}">${icon("trash")}</button></div>`
+          : ""
+      }
+      <label class="form-label" for="${id}">${esc(name || t("字段内容", "Field value"))}${role && always.has(role.key) ? '<b class="required" aria-hidden="true">*</b>' : role && !usedByRule.has(role.key) ? `<small>${t("可选", "Optional")}</small>` : ""}</label>
+      <div class="control-wrap ${isSecret ? "has-toggle" : ""}">${control}
+        ${isSecret ? `<button type="button" data-toggle-input="field-${n}" class="icon-button reveal-toggle" aria-pressed="false" aria-label="${esc(t("显示", "Reveal") + " " + name)}" title="${esc(t("显示", "Reveal") + " " + name)}">${icon("eye")}</button>` : ""}
+      </div></div>`;
+    })
+    .join("");
+  el.innerHTML = `<div class="editor-layout">
+    <div class="editor-scroll"><div class="editor-inner">
+    <div class="breadcrumbs"><button type="button" data-action="return-to-list">← ${esc(categoryTitle())}</button><i>//</i><strong>${item.id ? t("编辑条目", "Edit item") : t("新建条目", "New item")}</strong></div>
+    <div class="entry-hero">
+      <div class="hero-icon">${icon(template.icon)}</div>
+      <div style="flex:1;min-width:0"><h1>${esc(t(...template.label))}</h1><p>${esc(t(...template.description))}</p></div>
+      ${spectrum()}
+    </div>
+    <form id="edit-form" class="editor" autocomplete="off">
+      <div class="form-row name-row"><label class="form-label" for="edit-name">${t("名称", "Name")}<b class="required" aria-hidden="true">*</b></label><input id="edit-name" name="name" type="text" value="${esc(item.name)}" placeholder="${esc(t("例如：", "e.g. ") + t(...template.nameExample))}" required></div>
+      <div id="edit-fields">${fields}</div>
+      ${template.id === "custom" ? button(icon("plus") + t("添加字段", "Add field"), "add-field", "add-field") : ""}
+      <details class="extra-info" ${item.alias || item.category || item.notes || item.expires != null ? "open" : ""}><summary>${icon("right")}${t("附加信息", "Additional information")}</summary>
+        <div class="extra-fields">${input(t("别名", "Alias"), "alias", "text", item.alias || "")}
+          <label>${t("分类", "Category")}<select name="category"><option value="">${t("未分类", "Uncategorized")}</option>${categories.map((c) => `<option value="${esc(c.id)}" ${item.category === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>
+          ${input(t("到期时间（本机时区）", "Expiration (local time)"), "expires", "datetime-local", localDate(item.expires))}
+          <label class="wide">${t("备注", "Notes")}<textarea name="notes" rows="3">\n${esc(item.notes || "")}</textarea></label></div>
+      </details><p id="edit-error" class="error" role="alert"></p>
+    </form></div></div>
+    <div class="editor-actions"><span id="draft-state" role="status">${dirty ? t("更改尚未保存", "Unsaved changes") : ""}</span>
+      ${button(t("取消", "Cancel"), "cancel-edit", "secondary")}<button type="submit" class="primary" form="edit-form">${t("保存到本机", "Save locally")}</button>
+    </div></div>`;
+  bindForms();
+}
+
+function localDate(v) {
+  if (v == null) return "";
+  const d = new Date(v * 1000);
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 16);
+}
+
+function capture() {
+  const form = document.querySelector("#edit-form");
+  if (!form || !editing) return;
+  const data = new FormData(form);
+  editing.name = data.get("name");
+  editing.alias = data.get("alias") || null;
+  editing.category = data.get("category") || null;
+  const notes = data.get("notes");
+  if (notes !== (editing.notes ?? "").replace(/\r\n?/g, "\n"))
+    editing.notes = notes || null;
+  const expires = data.get("expires");
+  if (expires !== localDate(editing.expires)) {
+    editing.expires = expires
+      ? Math.floor(new Date(expires).getTime() / 1000)
+      : null;
+  }
+  editing.fields.forEach((field, n) => {
+    const value = data.get("field-" + n);
+    // textarea 读取时会把 CRLF 规范成 LF，只改标题时仍保留已持有的原文。
+    if (
+      value !== null &&
+      (value !== (field.value ?? "").replace(/\r\n?/g, "\n") ||
+        (editing.kind === "custom" && field.value == null))
+    ) {
+      field.value = editing.kind !== "custom" && value === "" ? null : value;
+    }
+    if (data.has("label-" + n)) {
+      field.label = data.get("label-" + n);
+      field.mode = data.get("mode-" + n);
+    }
+  });
+}
+
+async function save() {
+  const form = document.querySelector("#edit-form");
+  if (!form || !editing) return;
+  capture();
+  if (!form.reportValidity())
+    throw new Error(
+      t("请检查表单中标记的字段。", "Check the highlighted fields."),
+    );
+  for (const group of editTemplate.required) {
+    if (
+      !group.some((key) =>
+        editing.fields.some(
+          (f) =>
+            library.definition(editTemplate, f)?.key === key &&
+            (f.value ?? "").length > 0,
+        ),
+      )
+    ) {
+      const names = group.map((key) =>
+        t(...editTemplate.fields.find((f) => f.key === key).label),
+      );
+      const first = editing.fields.findIndex(
+        (f) => library.definition(editTemplate, f)?.key === group[0],
+      );
+      form.elements.namedItem("field-" + first)?.focus();
+      const message =
+        names.length === 1
+          ? t("请填写", "Enter ") + names[0]
+          : t("请至少填写一项：", "Provide at least one of ") +
+            names.join(t("、", ", "));
+      throw new Error(message);
+    }
+  }
+  const result = await invoke("save", { item: editing });
+  dirty = false;
+  editing = null;
+  editTemplate = null;
+  templateQuery = "";
+  selected = await invoke("detail", { id: result.id });
+  await load();
+  render();
+  toast(t("已保存到本机", "Saved locally"));
+}
+
+function startItem() {
+  sessionEpoch++;
+  templateQuery = "";
+  editTemplate = library.byId.get("login");
+  editing = library.draft(
+    editTemplate,
+    ["all", "trash", "uncategorized"].includes(category) ? null : category,
+  );
+  dirty = false;
+  render();
+  document.querySelector("#template-search")?.focus();
+}
+
+function switchTemplate(id) {
+  const next = library.byId.get(id);
+  if (!isCreating() || !next || editTemplate === next) return;
+  capture();
+  const changedFields =
+    editing.fields.some(
+      (f) =>
+        (f.value ?? "") !== "" ||
+        (editTemplate.id === "custom" &&
+          (f.label !== "" || f.mode !== "secret")),
+    ) ||
+    (editTemplate.id === "custom" && editing.fields.length !== 1);
+  const replace = () => {
+    const { name, category, notes, alias, expires } = editing;
+    editing = { ...library.draft(next, category), name, notes, alias, expires };
+    editTemplate = next;
+    document
+      .querySelectorAll("[data-template]")
+      .forEach((b) =>
+        b.setAttribute("aria-pressed", String(b.dataset.template === id)),
+      );
+    renderDetail();
+    document.querySelector("#edit-name")?.focus();
+  };
+  if (changedFields) {
+    modal(
+      t("切换条目模板？", "Switch item template?"),
+      `<p class="muted">${t("名称和附加信息会保留。切换后将清除当前模板的字段输入。", "The name and additional information will be kept. Values entered for this template will be cleared.")}</p>`,
+      [
+        [t("继续编辑", "Keep editing"), "ghost", () => {}],
+        [t("切换模板", "Switch template"), "primary", replace],
+      ],
+    );
+  } else replace();
+}
+
+function preferenceSelect(key, label, options) {
+  const choices = options.map(([value, text]) =>
+    `<option value="${value}" ${status.preferences[key] === value ? "selected" : ""}>${text}</option>`
+  );
+  return `<div class="setting-row"><label for="pref-${key}">${label}</label>
+    <select id="pref-${key}" data-pref="${key}">${choices.join("")}</select></div>`;
+}
+
+function settings() {
+  const currentTheme = normalizeThemeMode(status.preferences.theme);
+  const activeMode = themeModes.find(([v]) => v === currentTheme) || themeModes[0];
+  document.querySelector("#page").innerHTML =
+    `<header class="ef-page-head">
+      <div class="ef-page-head-main">
+        <div class="ef-spine"></div>
+        <div>
+          <span class="ef-tag"><span class="ef-tag-arrow">↘</span>SYSTEM // PREFERENCES</span>
+          <h1>${t("本机设置", "Device settings")}</h1>
+          <p class="muted">${t("显示偏好与解锁方式仅作用于这台设备。", "Appearance and unlock preferences apply to this device only.")}</p>
+        </div>
+      </div>
+      <div class="row">${spectrum()}${signalBars(5)}</div>
+    </header>
+    <div class="panel settings-panel">
+      <div class="settings-section-head">
+        <span class="settings-section-code">01</span>
+        <h3>${t("界面", "Appearance")}</h3>
+      </div>
+      ${preferenceSelect("language", t("语言", "Language"), [
+        ["system", t("跟随系统", "System")],
+        ["zh", "简体中文"],
+        ["en", "English"],
+      ])}
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-title" id="pref-theme-title">${t("主题", "Theme")}</span>
+          <span id="theme-mode-label" class="muted">${t(activeMode[1], activeMode[2])}</span>
+        </div>
+        <div class="theme-switch" role="radiogroup" aria-labelledby="pref-theme-title" data-theme="${currentTheme}" style="--theme-index:${themeModes.indexOf(activeMode)}">
+          <span class="theme-thumb" aria-hidden="true"></span>
+          ${themeModes
+            .map(([mode, zh, english]) => {
+              const label = t(zh, english);
+              const active = mode === currentTheme;
+              return `<button type="button" class="theme-option" role="radio" data-theme-mode="${mode}" aria-checked="${active}" aria-label="${esc(label)}" title="${esc(label)}" tabindex="${active ? 0 : -1}">${icon("theme-" + mode)}</button>`;
+            })
+            .join("")}
+        </div>
+      </div>
+      ${preferenceSelect("density", t("列表密度", "List density"), [
+        ["standard", t("标准", "Standard")],
+        ["compact", t("紧凑", "Compact")],
+      ])}
+      ${preferenceSelect("grant_minutes", t("新授权默认期限", "Default new grant duration"), [
+        [10, t("10 分钟", "10 minutes")],
+        [180, t("3 小时", "3 hours")],
+        [1440, t("24 小时", "24 hours")],
+        [0, t("无限制", "Unlimited")],
+      ])}
+    </div>
+    <div class="panel settings-panel">
+      <div class="settings-section-head">
+        <span class="settings-section-code">02</span>
+        <h3>${t("安全与解锁", "Security & unlock")}</h3>
+      </div>
+      <div class="setting-row"><label for="idle">${t("自动锁定", "Automatic lock")}<span class="muted">${t("无操作达到指定时间后锁库。同步和 AI 访问不续期。", "Locks after inactivity. Sync and AI access do not extend it.")}</span></label><select id="idle" data-pref="idle_minutes">${[1, 5, 10, 15, 30, 60].map((n) => `<option value="${n}" ${status.preferences.idle_minutes === n ? "selected" : ""}>${n} ${t("分钟", "minutes")}</option>`).join("")}</select></div>
+      <div class="setting-row"><label for="verify-start">${t("每次启动验证主密码", "Require password on startup")}<span class="muted">${t("关闭后使用 macOS 钥匙串。手动锁定或锁屏后仍须输入密码。", "Uses macOS Keychain when disabled. Manual and screen locking still require your password.")}</span></label><input id="verify-start" class="ef-switch" type="checkbox" role="switch" ${status.preferences.verify_start !== false ? "checked" : ""}></div>
+      <div class="setting-row"><div><strong style="font-size:13px">${t("本机主密码", "Local master password")}</strong><p class="muted">${t("修改不影响其他设备。旧备份仍使用导出时的密码。", "Other devices are unaffected. Existing backups retain their original password.")}</p></div>${button(t("修改密码", "Change password"), "change-password", "secondary")}</div>
+    </div>`;
+  applyTheme();
+}
+
+function backup() {
+  document.querySelector("#page").innerHTML =
+    `<header class="ef-page-head">
+      <div class="ef-page-head-main">
+        <div class="ef-spine"></div>
+        <div>
+          <span class="ef-tag"><span class="ef-tag-arrow">↘</span>BACKUP // SNAPSHOT</span>
+          <h1>${t("备份与恢复", "Backups & recovery")}</h1>
+          <p class="muted">${t("把可恢复的加密副本保存在你选择的位置。", "Keep a recoverable, encrypted copy in a location you choose.")}</p>
+        </div>
+      </div>
+      <div class="row">${spectrum()}${signalBars(5)}</div>
+    </header>
+    <div class="backup-banner">
+      <canvas class="terrain-canvas" data-terrain="banner"></canvas>
+      <div class="backup-banner-text">
+        <strong>// ENCRYPTED ARCHIVE PROTOCOL</strong>
+        <span>${t("完整快照包括分类、条目与回收站；设备绑定与 MCP 授权记录不包含在内。", "Snapshot includes categories, items & trash; device bindings and MCP grants excluded.")}</span>
+      </div>
+    </div>
+    <div class="panel"><div class="row between"><div><h2>${t("导出加密备份", "Export encrypted backup")}</h2><p class="muted">${t("包含当前库的分类、条目及回收站。设备绑定、MCP 授权和访问记录不会导出。", "Includes categories, items and trash. Device bindings, MCP grants and audit history are excluded.")}</p></div><span class="item-icon" aria-hidden="true">↥</span></div>${button(t("选择保存位置并导出", "Choose destination & export"), "export", "primary")}<p id="export-result" class="muted" role="status"></p></div><div class="panel"><h2>${t("从备份恢复", "Restore a backup")}</h2><p class="muted">${t("需要完整备份，以及导出时的主密码或匹配的恢复密钥。恢复创建独立副本，不覆盖现有库。", "Requires a complete backup and its original password or matching recovery key. Restore creates a separate copy.")}</p>${button(t("选择并校验备份", "Choose and verify backup"), "restore", "secondary")}</div><p class="notice" style="margin-top:20px">${t("恢复密钥不能单独还原条目。请将恢复材料与备份分开保管，并定期导出最新副本。", "A recovery key alone cannot restore items. Store it separately and export fresh backups regularly.")}</p>`;
+}
+
+async function advanced(page) {
+  const id = renderId;
+  const epoch = sessionEpoch;
+  const el = document.querySelector(
+    page === "join" ? "#connection-page" : "#page",
+  );
+  try {
+    await renderConnections(
+      {
+        el,
+        invoke,
+        t,
+        escape: esc,
+        fieldLabel: (item, field) => fieldName(field, library.forItem(item)),
+        toast: (message) => {
+          if (id === renderId && epoch === sessionEpoch) toast(message);
+        },
+        status,
+        refresh: async () => {
+          await home();
+        },
+      },
+      page,
+    );
+  } catch (e) {
+    if (e instanceof LifecycleCanceled) return;
+    if (id === renderId && el?.isConnected)
+      el.innerHTML = `<p class="error" role="alert">${esc(String(e))}</p>`;
+  }
+}
+
+const actions = {
+  "toggle-theme": () =>
+    saveTheme(document.body.classList.contains("dark") ? "light" : "dark"),
+  "toggle-rail": async () => {
+    railExpanded = !railExpanded;
+    const shellNode = app.querySelector(".shell");
+    const toggleBtn = app.querySelector(".rail-toggle");
+    if (shellNode) shellNode.classList.toggle("rail-expanded", railExpanded);
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", String(railExpanded));
+      const label = toggleBtn.querySelector(".rail-toggle-label");
+      if (label)
+        label.textContent = railExpanded
+          ? t("收起边栏", "Collapse")
+          : t("展开", "Expand");
+    }
+  },
+  "entry-options": async () => {
+    view = "entry-options";
+    render();
+    app.querySelector("h1")?.focus();
+  },
+  create: async () => {
+    await leave(async () => {
+      resetSensitive();
+      view = "create";
+      render();
+    });
+  },
+  restore: async () => {
+    await leave(async () => {
+      resetSensitive();
+      view = "restore";
+      render();
+    });
+  },
+  join: async () => {
+    clearConnections();
+    view = "join";
+    render();
+  },
+  back: async () => {
+    resetSensitive();
+    await home();
+  },
+  "cancel-setup": async () => {
+    await invoke("cancel_setup");
+    resetSensitive();
+    await home();
+  },
+  lock: async () => {
+    resetSensitive();
+    await invoke("lock");
+    await home();
+  },
+  new: async () => leave(startItem),
+  "return-to-list": async () =>
+    leave(() => {
+      sessionEpoch++;
+      editing = null;
+      editTemplate = null;
+      selected = null;
+      templateQuery = "";
+      dirty = false;
+      render();
+      document.querySelector("#search")?.focus();
+    }),
+  edit: async () => {
+    editing = library.editDraft(
+      await invoke("detail", { id: selected.id, edit: true }),
+    );
+    editTemplate = library.forItem(editing);
+    dirty = false;
+    renderDetail();
+  },
+  "cancel-edit": async () =>
+    leave(async () => {
+      editing = null;
+      editTemplate = null;
+      templateQuery = "";
+      dirty = false;
+      render();
+    }),
+  "add-field": async () => {
+    capture();
+    editing.fields.push({
+      id: crypto.randomUUID(),
+      label: "",
+      mode: "secret",
+      value: "",
+    });
+    dirty = true;
+    renderDetail();
+  },
+  "category-new": async () => leave(async () => categoryModal()),
+  "category-rename": async () =>
+    leave(async () => categoryModal(categories.find((c) => c.id === category))),
+  "category-delete": async () =>
+    leave(async () =>
+      modal(
+        t("删除分类？", "Delete category?"),
+        `<p class="muted">${t("该分类中的条目会移到「未分类」。条目内容会保留。", "Items in this category will move to Uncategorized.")}</p>`,
+        [
+          [t("取消", "Cancel"), "ghost", () => {}],
+          [
+            t("删除分类", "Delete category"),
+            "danger",
+            async () => {
+              await invoke("category_delete", { id: category });
+              category = "all";
+              await load();
+              selected = null;
+              render();
+            },
+          ],
+        ],
+      ),
+    ),
+  trash: async () => confirmTrashItem(selected.id, selected.name),
+  "restore-item": async () => {
+    await invoke("trash", { id: selected.id, trashed: false });
+    selected = null;
+    await load();
+    render();
+    toast(t("条目已恢复", "Item restored"));
+  },
+  export: async () => {
+    const result = await invoke("backup_export");
+    if (result)
+      document.querySelector("#export-result").textContent =
+        t("导出完成：", "Exported: ") +
+        date(result.exported_at) +
+        " · " +
+        result.path;
+  },
+  "change-password": async () =>
+    modal(
+      t("修改本机主密码", "Change local master password"),
+      `<form class="stack">${input(t("当前主密码", "Current password"), "old_password", "password", "", 'required autocomplete="current-password"')}${input(t("新主密码", "New password"), "new_password", "password", "", 'required minlength="8" autocomplete="new-password"')}${input(t("确认新密码", "Confirm new password"), "confirm", "password", "", 'required autocomplete="new-password"')}<p class="muted">${t("更换主密码不会吊销第三方凭据。怀疑凭据泄露时，请在颁发方更换。", "Changing this password does not revoke third-party credentials. Rotate those with their issuer if compromised.")}</p></form>`,
+      [
+        [t("取消", "Cancel"), "ghost", () => {}],
+        [
+          t("修改密码", "Change password"),
+          "primary",
+          async (d) => {
+            const f = d.querySelector("form");
+            if (!f.reportValidity()) return false;
+            await invoke(
+              "change_password",
+              Object.fromEntries(new FormData(f)),
+            );
+            toast(t("密码已修改", "Password updated"));
+          },
+        ],
+      ],
+    ),
+  "lang-zh": async () => {
+    await invoke("preferences", { language: "zh" });
+    await refresh();
+    render();
+  },
+  "lang-en": async () => {
+    await invoke("preferences", { language: "en" });
+    await refresh();
+    render();
+  },
+};
+
+function categoryModal(c) {
+  modal(
+    c ? t("重命名分类", "Rename category") : t("新增分类", "New category"),
+    input(
+      t("分类名称", "Category name"),
+      "name",
+      "text",
+      c?.name || "",
+      'required maxlength="100"',
+    ),
+    [
+      [t("取消", "Cancel"), "ghost", () => {}],
+      [
+        t("保存", "Save"),
+        "primary",
+        async (d) => {
+          const name = d.querySelector("input");
+          if (!name.reportValidity()) return false;
+          await invoke("category_save", {
+            ...(c ? { id: c.id } : {}),
+            name: name.value,
+          });
+          await load();
+          render();
+        },
+      ],
+    ],
+  );
+}
+
+app.addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  run(async () => {
+    if (b.dataset.action) {
+      await actions[b.dataset.action]?.();
+    } else if (b.dataset.themeMode) {
+      if (b.dataset.skipClick === "1") {
+        delete b.dataset.skipClick;
+        return;
+      }
+      await saveTheme(b.dataset.themeMode);
+    } else if (b.id === "vault-switch") {
+      setVaultChoicesOpen(b.getAttribute("aria-expanded") === "false");
+    } else if (b.dataset.vaultNumber) {
+      const index = Number(b.dataset.vaultNumber) - 1;
+      setVaultChoicesOpen(false);
+      await leave(async () => {
+        resetSensitive();
+        try {
+          await invoke("select", { index });
+        } finally {
+          await home();
+        }
+      });
+    } else if (b.dataset.template) {
+      switchTemplate(b.dataset.template);
+    } else if (b.dataset.cat) {
+      await leave(async () => {
+        sessionEpoch++;
+        clearConnections();
+        category = b.dataset.cat;
+        view = "vault";
+        selected = null;
+        editing = null;
+        query = "";
+        await load();
+        render();
+      });
+    } else if (b.dataset.page) {
+      await leave(async () => {
+        sessionEpoch++;
+        clearConnections();
+        view = b.dataset.page;
+        editing = null;
+        selected = null;
+        render();
+      });
+    } else if (b.dataset.item) {
+      await leave(async () => {
+        const wasGrid = !document.querySelector("#items");
+        sessionEpoch++;
+        editing = null;
+        selected = await invoke("detail", { id: b.dataset.item });
+        if (wasGrid) {
+          render();
+        } else {
+          renderDetail();
+          document.querySelector("#items").innerHTML = listMarkup();
+        }
+      });
+    } else if (b.dataset.copy) {
+      await invoke("copy", { id: selected.id, field: b.dataset.copy });
+      toast(
+        t(
+          "已复制；密值将在 30 秒后按需清理",
+          "Copied; secret clipboard clears after 30 seconds",
+        ),
+      );
+    } else if (b.dataset.reveal) {
+      const id = b.dataset.reveal,
+        node = document.getElementById("value-" + id);
+      if (b.dataset.shown) {
+        node.textContent = "••••••••••••";
+        delete b.dataset.shown;
+        setRevealButton(
+          b,
+          false,
+          fieldName(
+            selected.fields.find((f) => f.id === id),
+            library.forItem(selected),
+          ),
+        );
+      } else {
+        const current = selected.id;
+        const result = await invoke("reveal", { id: current, field: id });
+        if (current !== selected?.id || !node.isConnected) return;
+        node.textContent = result ?? "—";
+        b.dataset.shown = "true";
+        setRevealButton(
+          b,
+          true,
+          fieldName(
+            selected.fields.find((f) => f.id === id),
+            library.forItem(selected),
+          ),
+        );
+      }
+    } else if (b.dataset.removeField) {
+      capture();
+      editing.fields.splice(Number(b.dataset.removeField), 1);
+      dirty = true;
+      renderDetail();
+    } else if (b.dataset.toggleInput) {
+      const node = document.querySelector(`[name="${b.dataset.toggleInput}"]`);
+      const shown = b.getAttribute("aria-pressed") !== "true";
+      node.classList.toggle("concealed", !shown);
+      const n = Number(node.name.slice(6));
+      setRevealButton(b, shown, fieldName(editing.fields[n], editTemplate));
+    }
+  });
+});
+
+function setRevealButton(button, shown, label) {
+  const action = shown ? t("遮盖", "Hide") : t("显示", "Reveal");
+  button.setAttribute("aria-pressed", String(shown));
+  button.setAttribute("aria-label", action + " " + label);
+  button.title = action + " " + label;
+  button.innerHTML = icon(shown ? "eye-off" : "eye");
+}
+
+app.addEventListener("keydown", (event) => {
+  if (event.target.closest(".theme-switch")) {
+    const sw = event.target.closest(".theme-switch");
+    const opts = [...sw.querySelectorAll(".theme-option")];
+    const current = opts.indexOf(document.activeElement);
+    if (["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(event.key) && opts.length) {
+      event.preventDefault();
+      const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+      const next = opts[(Math.max(0, current) + step + opts.length) % opts.length];
+      next.focus();
+      run(() => saveTheme(next.dataset.themeMode));
+    }
+    return;
+  }
+  if (event.target.closest("#vault-switch, #vault-choices")) {
+    const list = app.querySelector("#vault-choices");
+    if (event.key === "Escape" && !list.hidden) {
+      event.preventDefault();
+      setVaultChoicesOpen(false);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (list.hidden) setVaultChoicesOpen(true);
+      const choices = [...list.querySelectorAll("button:enabled")];
+      const position = choices.indexOf(event.target);
+      const next =
+        event.key === "ArrowDown"
+          ? choices[position + 1] || choices[0]
+          : choices[position - 1] || choices[choices.length - 1];
+      next.focus();
+    }
+    return;
+  }
+  if (view === "entry-options" && event.key === "Escape") {
+    event.preventDefault();
+    run(actions.back);
+    return;
+  }
+  if (!isCreating()) return;
+  const input = event.target.id === "template-search";
+  const option = event.target.closest("[data-template]");
+  if (!input && !option) return;
+  const choices = [...app.querySelectorAll("[data-template]")];
+  if (input && event.key === "Escape" && templateQuery) {
+    event.preventDefault();
+    templateQuery = "";
+    event.target.value = "";
+    document.querySelector("#template-list").innerHTML = templateRows();
+    return;
+  }
+  if (input && event.key === "Enter" && choices.length) {
+    event.preventDefault();
+    if (choices[0].dataset.template === editTemplate.id)
+      document.querySelector("#edit-name")?.focus();
+    else switchTemplate(choices[0].dataset.template);
+    return;
+  }
+  if (
+    !choices.length ||
+    !["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key) ||
+    (input && ["Home", "End"].includes(event.key))
+  )
+    return;
+  event.preventDefault();
+  const pos = choices.indexOf(option);
+  let target;
+  if (event.key === "Home") target = 0;
+  else if (event.key === "End") target = choices.length - 1;
+  else if (event.key === "ArrowDown")
+    target = Math.min(pos + 1, choices.length - 1);
+  else target = pos === -1 ? choices.length - 1 : Math.max(0, pos - 1);
+  choices[target].focus();
+});
+
+let themeDrag = null;
+app.addEventListener("pointerdown", (e) => {
+  const sw = e.target.closest(".theme-switch");
+  if (!sw || e.button !== 0) return;
+  const rect = sw.getBoundingClientRect();
+  const modeAt = (clientX) => {
+    const ratio = Math.min(0.999, Math.max(0, (clientX - rect.left) / rect.width));
+    return themeModes[Math.floor(ratio * themeModes.length)][0];
+  };
+  themeDrag = {
+    sw,
+    startX: e.clientX,
+    moved: false,
+    mode: modeAt(e.clientX),
+    modeAt,
+  };
+});
+
+document.addEventListener("pointermove", (e) => {
+  if (!themeDrag) return;
+  if (Math.abs(e.clientX - themeDrag.startX) > 4) themeDrag.moved = true;
+  if (!themeDrag.moved) return;
+  const next = themeDrag.modeAt(e.clientX);
+  if (next !== themeDrag.mode) {
+    themeDrag.mode = next;
+    applyTheme(next);
+  }
+});
+
+document.addEventListener("pointerup", () => {
+  if (!themeDrag) return;
+  const { sw, moved, mode } = themeDrag;
+  themeDrag = null;
+  if (moved) {
+    sw.querySelectorAll(".theme-option").forEach((btn) => (btn.dataset.skipClick = "1"));
+    run(() => saveTheme(mode));
+  }
+});
+
+let searchTimer;
+app.addEventListener("input", (e) => {
+  if (e.target.closest("#edit-form")) {
+    dirty = true;
+    document.querySelector("#draft-state").textContent = t(
+      "更改尚未保存",
+      "Unsaved changes",
+    );
+    document.querySelector("#edit-error").textContent = "";
+  }
+  if (e.target.id === "template-search") {
+    templateQuery = e.target.value;
+    document.querySelector("#template-list").innerHTML = templateRows();
+  }
+  if (e.target.id === "search") {
+    query = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(
+      () =>
+        run(async () => {
+          await load();
+          const countNode = document.querySelector("#item-count");
+          if (countNode)
+            countNode.textContent = String(items.length).padStart(2, "0");
+          const gridNode = document.querySelector("#grid-pane");
+          if (gridNode) {
+            gridNode.innerHTML = gridPaneMarkup();
+            mountTerrains(gridNode);
+          }
+          const listNode = document.querySelector("#items");
+          if (listNode) listNode.innerHTML = listMarkup();
+        }),
+      150,
+    );
+  }
+});
+
+app.addEventListener("change", (e) =>
+  run(async () => {
+    const node = e.target;
+    if (node.dataset.pref) {
+      const k = node.dataset.pref;
+      await invoke("preferences", {
+        [k]: ["idle_minutes", "grant_minutes"].includes(k)
+          ? Number(node.value)
+          : node.value,
+      });
+      await refresh();
+      render();
+    } else if (node.name?.startsWith("mode-") && editing) {
+      capture();
+      dirty = true;
+      renderDetail();
+      app.querySelector(`[name="${node.name}"]`)?.focus();
+    } else if (node.id === "verify-start") {
+      const checked = node.checked;
+      node.checked = !checked;
+      if (checked) {
+        await invoke("auto_unlock", { enabled: false, password: "" });
+        await refresh();
+        settings();
+      } else
+        modal(
+          t("启用本机自动解锁", "Enable automatic unlock"),
+          `<p class="muted">${t("验证主密码后，自动解锁材料将保存到 macOS 钥匙串。手动锁定和锁屏仍优先。", "After verifying your password, unlock material is stored in macOS Keychain. Manual and screen locks still take precedence.")}</p>${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="current-password"')}`,
+          [
+            [t("取消", "Cancel"), "ghost", () => {}],
+            [
+              t("验证并启用", "Verify & enable"),
+              "primary",
+              async (d) => {
+                const p = d.querySelector("input");
+                if (!p.reportValidity()) return false;
+                await invoke("auto_unlock", {
+                  enabled: true,
+                  password: p.value,
+                });
+                await refresh();
+                settings();
+              },
+            ],
+          ],
+        );
+    }
+  }),
+);
+
+function bindForms() {
+  for (const form of app.querySelectorAll(
+    "#unlock-form,#entry-switch-form,#create-form,#recovery-form,#restore-form,#restore-finish,#edit-form",
+  ))
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(form));
+      const submit =
+        form.id === "edit-form"
+          ? app.querySelector('button[form="edit-form"]')
+          : form.querySelector("button:not([type=button])");
+      if (submit) submit.disabled = true;
+      try {
+        if (form.id === "unlock-form") {
+          await invoke("unlock", { password: data.password });
+          form.reset();
+          await home();
+        } else if (form.id === "entry-switch-form") {
+          const index = form.elements.vault.selectedIndex;
+          if (index !== status.current_index) await invoke("select", { index });
+          await home();
+        } else if (form.id === "create-form") {
+          const r = await invoke("create_prepare", data);
+          form.reset();
+          recovery = r.recovery;
+          view = "recovery";
+          render();
+        } else if (form.id === "recovery-form") {
+          await invoke("create_finish", data);
+          resetSensitive();
+          await home();
+        } else if (form.id === "restore-form") {
+          const recovery = data.mode === "recovery";
+          const result = await invoke("backup_preview", {
+            credential: data.credential,
+            recovery,
+          });
+          form.reset();
+          if (result) {
+            restore = { ...result, recovery };
+            view = "restore-preview";
+            render();
+          }
+        } else if (form.id === "restore-finish") {
+          await invoke("backup_restore", data);
+          resetSensitive();
+          await home();
+        } else if (form.id === "edit-form") await save();
+      } catch (e) {
+        if (e instanceof LifecycleCanceled) return;
+        const node = document.querySelector(
+          form.id === "edit-form" ? "#edit-error" : "#auth-error",
+        );
+        if (form.id === "unlock-form" && form.isConnected) {
+          form.reset();
+          form.elements.password.focus();
+          const reason = String(e);
+          if (reason.includes("请先解锁 macOS 屏幕"))
+            node.textContent = t(
+              "请先解锁 macOS 屏幕。",
+              "Unlock your Mac first.",
+            );
+          else if (reason.includes("无法解密或完整性校验失败"))
+            node.textContent = t(
+              "未能解锁，请核对密码后重试。",
+              "Could not unlock. Check your password and try again.",
+            );
+          else
+            node.textContent = t(
+              "无法打开本地数据。请重试，或从“更多选项”恢复备份。",
+              "Could not open local data. Try again or restore a backup from More options.",
+            );
+        } else if (form.id === "entry-switch-form" && form.isConnected) {
+          node.textContent = t(
+            "未能切换，请返回后重试。",
+            "Could not switch. Go back and try again.",
+          );
+        } else if (node && form.isConnected) node.textContent = String(e);
+        else error(e);
+      } finally {
+        if (submit?.isConnected) submit.disabled = false;
+      }
+    };
+}
+
+let lastActivity = 0;
+for (const type of ["pointerdown", "keydown", "input"])
+  document.addEventListener(type, () => {
+    const now = Date.now();
+    if (status.unlocked && now - lastActivity > 10000) {
+      lastActivity = now;
+      invoke("activity").catch(() => {});
+    }
+  });
+
+systemDark.addEventListener("change", prefs);
+
+async function start() {
+  initControls();
+  if (!window.__TAURI__) {
+    app.innerHTML = `<main class="auth">${authBackdrop()}<section class="auth-content ef-brackets"><h1>ProtoOrigin</h1><p class="muted">${t("请在 ProtoOrigin 桌面应用中打开。密钥库不会在普通网页中解锁。", "Open this interface in the ProtoOrigin desktop app.")}</p></section></main>`;
+    mountTerrains(app);
+    return;
+  }
+  await window.__TAURI__.event.listen("locked", () => {
+    resetSensitive();
+    status = { unlocked: false, preferences: status.preferences };
+    refresh()
+      .then(() => {
+        view = status.vault_count ? "unlock" : "welcome";
+        render();
+        return invoke("locked_view_ready");
+      })
+      .catch(error);
+  });
+  await window.__TAURI__.event.listen("sync-error", () => {
+    if (!status.unlocked || !app.querySelector(".shell")) return;
+    syncFailed = true;
+    const node = document.querySelector("#vault-state");
+    if (node) node.innerHTML = syncFooter();
+    toast(
+      t(
+        "同步暂时失败，本机内容已保留。请到「设备与同步」查看状态。",
+        "Sync failed temporarily. Local data is retained. Check Devices & sync for details.",
+      ),
+    );
+  });
+  await window.__TAURI__.event.listen("changed", () => {
+    syncFailed = false;
+    const node = document.querySelector("#vault-state");
+    if (node) node.innerHTML = syncFooter();
+    if (!status.unlocked || view !== "vault") return;
+    run(async () => {
+      await load();
+      if (view !== "vault") return;
+      if (isCreating()) return;
+      const countNode = document.querySelector("#item-count");
+      if (countNode)
+        countNode.textContent = String(items.length).padStart(2, "0");
+      const gridNode = document.querySelector("#grid-pane");
+      if (gridNode) {
+        gridNode.innerHTML = gridPaneMarkup();
+        mountTerrains(gridNode);
+      }
+      const list = document.querySelector("#items");
+      if (list) list.innerHTML = listMarkup();
+      // 后台更新只刷新可见内容；即使编辑表单尚未改动，也保留用户当前输入。
+      if (editing) return;
+      if (selected) {
+        const id = selected.id;
+        selected = items.some((item) => item.id === id)
+          ? await invoke("detail", { id })
+          : null;
+        if (!selected) render();
+        else renderDetail();
+      }
+    });
+  });
+  window.addEventListener("online", () => {
+    invoke("network_online").catch(error);
+  });
+  if (window.__TAURI__.window?.getCurrentWindow) {
+    const win = window.__TAURI__.window.getCurrentWindow();
+    await win.onCloseRequested(async (event) => {
+      if (dirty) {
+        event.preventDefault();
+        await leave(async () => {
+          resetSensitive();
+          await win.destroy();
+        });
+      }
+    });
+  }
+  await home();
+  if (!status.unlocked) await invoke("locked_view_ready");
+}
+
+function confirmTrashItem(itemId, itemName = "") {
+  modal(
+    t("移入回收站？", "Move to trash?"),
+    `<p class="muted">${itemName ? `<strong>${esc(itemName)}</strong> · ` : ""}${t("该条目的 MCP 授权会被移除。恢复后需要重新授权。", "MCP access for this item will be removed and must be granted again after restoration.")}</p>`,
+    [
+      [t("取消", "Cancel"), "ghost", () => {}],
+      [
+        t("移入回收站", "Move to trash"),
+        "danger",
+        async () => {
+          await invoke("trash", { id: itemId, trashed: true });
+          if (selected?.id === itemId) selected = null;
+          await load();
+          render();
+          toast(t("已移入回收站", "Moved to trash"));
+        },
+      ],
+    ],
+  );
+}
+
+function closeContextMenu() {
+  document.querySelector("#context-menu")?.remove();
+}
+
+function openContextMenu(item, x, y) {
+  closeContextMenu();
+  const menu = document.createElement("div");
+  menu.id = "context-menu";
+  menu.className = "context-menu";
+  menu.setAttribute("role", "menu");
+  const isTrashed = item.trashed || category === "trash";
+  menu.innerHTML = `<div class="context-menu-head"><span>${esc(item.name)}</span></div>
+    <button type="button" role="menuitem" data-ctx="open" data-id="${esc(item.id)}">${icon("right")}<span>${t("查看详情", "Inspect details")}</span></button>
+    ${
+      isTrashed
+        ? `<button type="button" role="menuitem" data-ctx="restore" data-id="${esc(item.id)}">${icon("backup")}<span>${t("恢复条目", "Restore item")}</span></button>`
+        : `<button type="button" role="menuitem" data-ctx="edit" data-id="${esc(item.id)}">${icon("edit")}<span>${t("编辑条目", "Edit item")}</span></button>
+           <div class="context-menu-sep" role="separator"></div>
+           <button type="button" role="menuitem" class="danger" data-ctx="trash" data-id="${esc(item.id)}">${icon("trash")}<span>${t("移入回收站", "Move to trash")}</span></button>`
+    }`;
+  document.body.append(menu);
+  const rect = menu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 10);
+  const top = Math.min(y, window.innerHeight - rect.height - 10);
+  menu.style.left = Math.max(8, left) + "px";
+  menu.style.top = Math.max(8, top) + "px";
+
+  menu.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-ctx]");
+    if (!btn) return;
+    const action = btn.dataset.ctx;
+    const id = btn.dataset.id;
+    closeContextMenu();
+    run(async () => {
+      if (action === "open") {
+        await leave(async () => {
+          sessionEpoch++;
+          editing = null;
+          selected = await invoke("detail", { id });
+          render();
+        });
+      } else if (action === "edit") {
+        await leave(async () => {
+          sessionEpoch++;
+          selected = await invoke("detail", { id });
+          editing = library.editDraft(await invoke("detail", { id, edit: true }));
+          editTemplate = library.forItem(editing);
+          dirty = false;
+          render();
+        });
+      } else if (action === "trash") {
+        await leave(async () => confirmTrashItem(id, item.name));
+      } else if (action === "restore") {
+        await invoke("trash", { id, trashed: false });
+        if (selected?.id === id) selected = null;
+        await load();
+        render();
+        toast(t("条目已恢复", "Item restored"));
+      }
+    });
+  });
+}
+
+app.addEventListener("contextmenu", (e) => {
+  const card = e.target.closest("[data-item]");
+  if (!card || !status.unlocked || view !== "vault") return;
+  const item = items.find((entry) => entry.id === card.dataset.item);
+  if (!item) return;
+  e.preventDefault();
+  openContextMenu(item, e.clientX, e.clientY);
+});
+
+document.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest("#context-menu")) closeContextMenu();
+});
+window.addEventListener("blur", closeContextMenu);
+app.addEventListener("scroll", closeContextMenu, true);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeContextMenu();
+});
+
+start().catch((e) => {
+  if (e instanceof LifecycleCanceled) return;
+  app.innerHTML = `<main class="auth">${authBackdrop()}<section class="auth-content ef-brackets"><h1>ProtoOrigin</h1><p class="error" role="alert">${t("暂时无法打开本地数据，请重试。", "Could not open local data. Try again.")}</p>${button(t("重试", "Retry"), "back", "primary")}</section></main>`;
+  mountTerrains(app);
+});

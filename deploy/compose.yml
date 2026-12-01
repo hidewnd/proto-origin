@@ -1,0 +1,35 @@
+name: protoorigin
+services:
+  relay:
+    image: ${PROTOORIGIN_IMAGE:-protoorigin-relay:local}
+    build:
+      context: ..
+      dockerfile: relay/Dockerfile
+    restart: unless-stopped
+    environment:
+      PROTOORIGIN_DB_DRIVER: sqlite
+      PROTOORIGIN_SQLITE_PATH: /data/relay.sqlite
+      PROTOORIGIN_BOOTSTRAP_FILE: /run/secrets/bootstrap
+    secrets: [bootstrap]
+    volumes: [relay_data:/data]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 15s
+  proxy:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    depends_on:
+      relay:
+        condition: service_healthy
+    ports: ["${HTTPS_PORT:-8743}:443"]
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${PROTOORIGIN_CERT_DIR:-./runtime/certs}:/etc/nginx/tls:ro
+secrets:
+  bootstrap:
+    file: ${PROTOORIGIN_SECRET_DIR:-./runtime/secrets}/bootstrap
+volumes:
+  relay_data:
