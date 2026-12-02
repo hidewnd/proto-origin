@@ -1,6 +1,32 @@
 #import <AppKit/AppKit.h>
 #import <Security/Security.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
+
+int32_t po_battery_percent(bool *charging) {
+    @autoreleasepool {
+        id snapshot = CFBridgingRelease(IOPSCopyPowerSourcesInfo());
+        if (!snapshot) return -2;
+        NSArray *sources = CFBridgingRelease(IOPSCopyPowerSourcesList((__bridge CFTypeRef)snapshot));
+        if (!sources) return -2;
+        for (id source in sources) {
+            NSDictionary *info = (__bridge NSDictionary *)IOPSGetPowerSourceDescription(
+                (__bridge CFTypeRef)snapshot, (__bridge CFTypeRef)source);
+            if (!info) return -2;
+            // 外接 UPS 也在系统电源列表中，状态栏只显示本机电池。
+            if (![info[@kIOPSTypeKey] isEqual:@kIOPSInternalBatteryType] ||
+                ![info[@kIOPSIsPresentKey] boolValue]) continue;
+            NSNumber *current = info[@kIOPSCurrentCapacityKey];
+            int64_t maximum = [info[@kIOPSMaxCapacityKey] longLongValue];
+            int64_t level = current.longLongValue;
+            if (!current || maximum <= 0 || level < 0 || level > maximum) return -2;
+            *charging = [info[@kIOPSIsChargingKey] boolValue];
+            return (int32_t)((level * 100 + maximum / 2) / maximum);
+        }
+        return -1;
+    }
+}
 
 static NSInteger ownedChange = -1;
 static void onMain(dispatch_block_t work) {

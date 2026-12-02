@@ -4,6 +4,7 @@ import { mountTerrains, redrawStaticTerrains, unmountTerrains } from "./terrain.
 import { initControls, closeSelectMenu } from "./controls.js";
 
 const app = document.querySelector("#app");
+const REPO_URL = "https://github.com/hidewnd/proto-origin";
 const systemDark = matchMedia("(prefers-color-scheme: dark)");
 const themeModes = [
   ["system", "跟随系统", "System"],
@@ -70,13 +71,9 @@ const signalBars = (activeCount = 5) =>
   `<span class="ef-signal-bars" aria-hidden="true">${Array.from({ length: 6 }, (_, i) => `<i class="${i < activeCount ? "on" : ""}"></i>`).join("")}</span>`;
 const efScript = (text) =>
   `<span class="ef-script" title="${esc(text)}">${esc(text)}</span>`;
-function deviceStatusWidget() {
-  const clock = new Date().toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-  return `<span class="ef-device-status">
+class DeviceStatus extends HTMLElement {
+  connectedCallback() {
+    this.innerHTML = `
     <span class="ef-device-icon" aria-hidden="true">
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
         <path d="M8 1.5L13.5 3.6V7.6C13.5 11.1 11.1 13.7 8 14.7C4.9 13.7 2.5 11.1 2.5 7.6V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
@@ -84,16 +81,65 @@ function deviceStatusWidget() {
       </svg>
     </span>
     ${signalBars(5)}
-    <span class="ef-device-icon ef-device-icon--battery" aria-hidden="true">
-      <svg width="20" height="12" viewBox="0 0 22 12" fill="none">
+    <span class="ef-device-icon ef-device-icon--battery" role="img" hidden>
+      <svg aria-hidden="true" width="20" height="12" viewBox="0 0 22 12" fill="none">
         <rect x="1" y="1.5" width="17" height="9" rx="1.5" stroke="currentColor" stroke-opacity="0.65" stroke-width="1.2"/>
-        <rect x="3" y="3.5" width="12" height="5" rx="0.6" fill="currentColor"/>
+        <rect data-level x="3" y="3.5" width="0" height="5" rx="0.6" fill="currentColor"/>
         <rect x="19" y="4" width="2" height="4" rx="0.5" fill="currentColor" fill-opacity="0.55"/>
       </svg>
+      <span data-percent></span>
     </span>
-    <span class="ef-device-clock">${esc(clock)}</span>
-  </span>`;
+    <time class="ef-device-clock"></time>`;
+    document.addEventListener("visibilitychange", this.refresh);
+    window.addEventListener("focus", this.refresh);
+    this.refresh();
+  }
+
+  disconnectedCallback() {
+    clearTimeout(this.timer);
+    document.removeEventListener("visibilitychange", this.refresh);
+    window.removeEventListener("focus", this.refresh);
+  }
+
+  refresh = async () => {
+    clearTimeout(this.timer);
+    if (document.hidden) return;
+    const now = new Date();
+    this.querySelector("time").textContent = now.toLocaleTimeString([], {
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    });
+    // 对齐系统时间，每个整分钟都刷新；休眠或校时后直接读取当前时间。
+    this.timer = setTimeout(this.refresh, 15000 - now.getTime() % 15000);
+    if (!window.__TAURI__ || this.reading) return;
+
+    this.reading = true;
+    const battery = this.querySelector(".ef-device-icon--battery");
+    let percent = null;
+    let charging = false;
+    try {
+      const power = await invoke("battery_status");
+      if (!power) {
+        battery.hidden = true;
+        return;
+      }
+      ({ percent, charging } = power);
+    } catch (cause) {
+      if (cause instanceof LifecycleCanceled) return;
+      // 读数暂不可用时清除旧电量，下一次刷新会重新读取。
+    } finally {
+      this.reading = false;
+    }
+    const value = percent === null ? "—" : `${percent}%`;
+    const label = percent === null ? t("电量暂不可用", "Battery level unavailable")
+      : t(`电量 ${value}`, `Battery ${value}`) + (charging ? t("，充电中", ", charging") : "");
+    battery.querySelector("[data-level]").setAttribute("width", String(13 * (percent ?? 0) / 100));
+    battery.querySelector("[data-percent]").textContent = charging ? `${value} ⚡︎` : value;
+    battery.title = label;
+    battery.setAttribute("aria-label", label);
+    battery.hidden = false;
+  };
 }
+customElements.define("device-status", DeviceStatus);
 
 function fieldName(field, template) {
   const definition = library.definition(template, field);
@@ -393,9 +439,9 @@ function authBackdrop() {
     <rect x="212" y="45" width="28" height="3" fill="#ffd800"/>
     <rect x="198" y="45" width="8" height="3" fill="currentColor" fill-opacity="0.35"/>
   </svg>
-  <div class="ef-hud-rail ef-hud-rail--top" aria-hidden="true">
-    <span>${efScript("ENDFIELD INDUSTRIES")} // ${efScript("PROTOCOL-ORIGINIUM")}</span>
-    ${deviceStatusWidget()}
+  <div class="ef-hud-rail ef-hud-rail--top">
+    <span aria-hidden="true">${efScript("ENDFIELD INDUSTRIES")} // ${efScript("PROTOCOL-ORIGINIUM")}</span>
+    <device-status class="ef-device-status"></device-status>
   </div>
   <div class="ef-hud-rail ef-hud-rail--bottom" aria-hidden="true">
     <span></span>
@@ -1248,7 +1294,11 @@ async function about() {
     <section class="panel about-project">
       <div class="about-brand"><span class="rail-emblem">${icon("crystal")}</span><div><h2>ProtoOrigin</h2><p>${t("协议源石 · 离线个人密钥管理器", "Offline personal vault")}</p></div></div>
       <p>${t("在本机加密保存凭据，通过个人中继同步设备，并按字段向 AI 客户端授权。", "Store credentials encrypted on this device, sync through a personal relay, and grant AI clients access to individual fields.")}</p>
-      <dl class="about-meta"><div><dt>${t("程序版本", "Version")}</dt><dd>${esc(status.version)}</dd></div><div><dt>${t("当前平台", "Platform")}</dt><dd>${onWindows() ? "Windows" : "macOS"}</dd></div></dl>
+      <dl class="about-meta">
+        <div><dt>${t("程序版本", "Version")}</dt><dd>${esc(status.version)}</dd></div>
+        <div><dt>${t("当前平台", "Platform")}</dt><dd>${onWindows() ? "Windows" : "macOS"}</dd></div>
+        <div class="about-meta-repo"><dt>${t("开源仓库", "Open-source repository")}</dt><dd class="about-repo"><a class="about-link" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${REPO_URL}</a><button type="button" class="icon-button about-copy" data-action="copy-repo" title="${t("复制仓库地址", "Copy repository URL")}" aria-label="${t("复制仓库地址", "Copy repository URL")}">${icon("copy")}</button></dd></div>
+      </dl>
     </section>
     <section class="panel"><h2>${t("操作日志", "Activity log")}</h2><p class="muted">${t("显示当前库在这台设备上最近的 200 条操作。", "Shows the 200 most recent operations for this vault on this device.")}</p><div id="operation-log" aria-live="polite">${t("正在读取…", "Loading…")}</div></section>`;
   const log = page.querySelector("#operation-log");
@@ -1330,6 +1380,10 @@ async function advanced(page) {
 }
 
 const actions = {
+  "copy-repo": async () => {
+    await navigator.clipboard.writeText(REPO_URL);
+    toast(t("已复制开源仓库地址", "Repository URL copied"));
+  },
   "toggle-theme": () =>
     saveTheme(document.body.classList.contains("dark") ? "light" : "dark"),
   "toggle-rail": async () => {

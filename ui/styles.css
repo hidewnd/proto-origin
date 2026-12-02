@@ -2494,9 +2494,16 @@ body.dark .panel {
 .about-brand { gap: 14px; }
 .about-brand h2 { font-size: 23px; margin: 0; }
 .about-brand p { margin: 3px 0 0; color: var(--muted); }
-.about-meta { gap: 48px; margin: 20px 0 0; padding-top: 15px; border-top: 1px solid var(--line); }
+.about-meta { gap: 24px 42px; flex-wrap: wrap; align-items: flex-start; margin: 20px 0 0; padding-top: 15px; border-top: 1px solid var(--line); }
 .about-meta dt, .operation-list time { color: var(--muted); font-size: 12px; }
 .about-meta dd { margin: 3px 0 0; font-weight: 600; }
+.about-meta-repo { min-width: 0; }
+.about-repo { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.about-link { color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--outline); overflow-wrap: anywhere; transition: color 140ms var(--ease), border-color 140ms var(--ease); }
+.about-link:hover { color: var(--marker); border-bottom-color: var(--marker); }
+body.dark .about-link:hover { color: var(--accent); border-bottom-color: var(--accent); }
+.about-copy { width: 24px; height: 24px; }
+.about-copy .glyph { width: 14px; height: 14px; }
 .operation-list { margin: 0; padding: 0; list-style: none; }
 .operation-list li { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 11px 0; border-top: 1px solid var(--line); }
 
@@ -2857,6 +2864,13 @@ body.dark .ef-hud-center {
 
 .ef-device-icon--battery {
   color: var(--ink);
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: auto;
+}
+
+.ef-device-icon--battery[hidden] {
+  display: none;
 }
 
 .ef-device-clock {

@@ -118,6 +118,9 @@ fn background_sync(
     });
 }
 fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Value> {
+    if action == "battery_status" {
+        return native::battery_status();
+    }
     let runtime = app.state::<Runtime>();
     let generation = {
         let mut state = guard(&runtime.engine)?;

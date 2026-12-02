@@ -1,8 +1,26 @@
 # 中继部署与运维
 
-要求 Docker Engine、Compose v2（支持 `--wait`）和 Python 3。所有命令从项目根目录运行。镜像构建上下文为项目根目录，Dockerfile 为 `relay/Dockerfile`。容器以 UID 10001 运行，中继只监听容器内 8080。只有 Nginx 向主机发布 HTTPS 8743；数据库没有主机端口。反代关闭访问日志，错误日志仅记 critical，不记录认证头、请求正文和配对内容。
+## 用发布镜像启动
 
-## 默认 SQLite
+镜像 [`hidewnd/protoorigin-relay:0.3.2`](https://hub.docker.com/r/hidewnd/protoorigin-relay/tags) 支持 Linux AMD64 和 ARM64。已有 HTTPS 反向代理的主机只需要 Docker。以下命令适用于代理运行在宿主机的情况。
+
+```sh
+docker run -d --name protoorigin-relay --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 -v protoorigin-relay-data:/data \
+  hidewnd/protoorigin-relay:0.3.2
+curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health
+docker cp protoorigin-relay:/data/relay.sqlite.bootstrap ./中继首绑凭据.txt
+```
+
+首次启动会创建 SQLite 数据库，并在同一个卷内生成只有容器用户可读写的单次首绑凭据。请在自己的私密目录执行复制命令，将凭据交给首台设备。首绑后可以删除凭据文件。重建容器时挂回同一个命名卷，设备绑定和密文会保留。已有部署可继续通过 `PROTOORIGIN_BOOTSTRAP_FILE` 挂载原有凭据；显式指定的文件必须存在。若空库旁已留有同名凭据文件，服务会拒绝覆盖，可核实归属后通过该环境变量显式指定它。
+
+将反代的 HTTPS 站点转发到 `http://127.0.0.1:8080`，桌面端填写有受信任证书的 HTTPS 地址。容器内端口为 8080，镜像自带数据库健康检查，以 UID 10001 运行。使用宿主机目录代替命名卷时，该目录须允许 UID 10001 写入。需要自带 HTTPS 代理时，使用下方 Compose 示例。
+
+## 通过 Compose 部署
+
+以下命令从项目根目录运行，要求 Docker Engine、支持 `--wait` 的 Compose 和 Python 3。镜像构建上下文为项目根目录，Dockerfile 为 `relay/Dockerfile`。只有 Nginx 向主机发布 HTTPS 8743；数据库没有主机端口。反代关闭访问日志，错误日志仅记 critical，不记录认证头、请求正文和配对内容。
+
+### 默认 SQLite
 
 ```sh
 python3 deploy/ops.py --runtime "$PWD/deploy/runtime" --project protoorigin init

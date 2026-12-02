@@ -16,6 +16,8 @@ import unittest
 import urllib.error
 import urllib.request
 import uuid
+from pathlib import Path
+from unittest.mock import patch
 
 from nacl.public import PrivateKey, SealedBox
 from nacl.signing import SigningKey
@@ -257,6 +259,30 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(self.relay.request('GET', '/v1/health'), (503, {'error': 'DATABASE_UNAVAILABLE'}))
         finally:
             self.store.health = original
+
+    def test_sqlite_read_during_uncommitted_write(self):
+        if self.store.driver != 'sqlite':
+            self.skipTest('SQLite WAL snapshot')
+        with self.store.connection() as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            writer.execute("DELETE FROM documents WHERE kind='device'")
+            self.assertEqual(self.call('GET', '/devices', device=self.a)[0]['id'], self.a.id)
+
+    def test_standalone_bootstrap_is_private_and_only_created_for_a_new_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / 'relay.sqlite'
+            with patch.dict(os.environ, PROTOORIGIN_DB_DRIVER='sqlite', PROTOORIGIN_SQLITE_PATH=str(database)):
+                store = Store()
+                relay = Relay(store)
+                path = Path(str(database) + '.bootstrap')
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                headers = {**self.a.headers(), 'X-ProtoOrigin-Bootstrap': path.read_text().strip()}
+                status, bound = relay.request('POST', '/v1/bindings', headers, self.binding)
+                self.assertEqual(status, 200)
+                path.unlink()
+                status, health = Relay(Store()).request('GET', '/health')
+                self.assertEqual((status, health['bound'], health['epoch']), (200, True, bound['epoch']))
+                self.assertFalse(path.exists())
 
     def test_sqlite_snapshot_restore_requires_reset(self):
         if self.store.driver != 'sqlite':

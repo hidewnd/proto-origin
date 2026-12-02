@@ -9,6 +9,17 @@
 #include <limits.h>
 #include <string.h>
 
+int32_t po_battery_percent(bool *charging) {
+    SYSTEM_POWER_STATUS power;
+    if (!GetSystemPowerStatus(&power)) return -2;
+    // 未知标志为 255，按位判断前先排除它，以免误报无电池或充电中。
+    bool flags_known = power.BatteryFlag != BATTERY_FLAG_UNKNOWN;
+    if (flags_known && (power.BatteryFlag & BATTERY_FLAG_NO_BATTERY)) return -1;
+    if (power.BatteryLifePercent > 100) return -2;
+    *charging = flags_known && (power.BatteryFlag & BATTERY_FLAG_CHARGING);
+    return power.BatteryLifePercent;
+}
+
 // 窗口、子视图和剪贴板定时器都由 Tauri 主线程管理。
 static struct {
     HWND window;

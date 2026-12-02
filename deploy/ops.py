@@ -61,7 +61,8 @@ if backend != 'sqlite':
     compose += ['-f', str(root / f'compose.{backend}.yml')]
 db_service = {'pgsql': 'postgres', 'mysql': 'mysql', 'mongodb': 'mongodb'}.get(backend)
 if args.command == 'up':
-    subprocess.run(compose + ['up', '-d', '--build', '--wait', '--wait-timeout', '240'], check=True)
+    build = '--no-build' if os.environ.get('PROTOORIGIN_IMAGE') else '--build'
+    subprocess.run(compose + ['up', '-d', build, '--wait', '--wait-timeout', '240'], check=True)
     raise SystemExit(0)
 
 snapshot = args.snapshot.resolve()

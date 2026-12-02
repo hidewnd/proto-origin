@@ -15,6 +15,7 @@ pub(crate) use windows::hello_credential;
 pub use windows::{secret_delete, secret_get, secret_set};
 
 extern "C" {
+    fn po_battery_percent(charging: *mut bool) -> i32;
     fn po_copy(bytes: *const u8, length: usize) -> bool;
     fn po_screen_locked() -> bool;
     #[cfg(target_os = "macos")]
@@ -34,6 +35,16 @@ extern "C" {
         owner: *mut c_void,
         callback: extern "C" fn(*mut c_void),
     ) -> bool;
+}
+
+pub(crate) fn battery_status() -> Result<serde_json::Value> {
+    let mut charging = false;
+    // 两端原生接口均用 -1 表示没有电池，读取失败单独上报。
+    match unsafe { po_battery_percent(&mut charging) } {
+        -1 => Ok(serde_json::Value::Null),
+        percent @ 0..=100 => Ok(serde_json::json!({ "percent": percent, "charging": charging })),
+        _ => bail!("无法读取系统电量"),
+    }
 }
 
 pub fn copy(value: &str) -> Result<()> {

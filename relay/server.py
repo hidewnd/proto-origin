@@ -79,14 +79,31 @@ def verify(key, signature, message):
         fail(401, 'PROOF_INVALID')
 
 
+def write_bootstrap(path):
+    secret = secrets.token_urlsafe(48)
+    # 凭据仅对文件所有者可读，落盘后才允许数据库接纳它。
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as out:
+        out.write(secret + '\n')
+        out.flush()
+        os.fsync(out.fileno())
+    return secret
+
+
 class Relay:
-    def __init__(self, store, bootstrap, clock=time.time):
+    def __init__(self, store, bootstrap=None, clock=time.time):
         self.store, self.clock = store, clock
-        if len(bootstrap) < 32:
+        if bootstrap is None and store.driver != 'sqlite':
+            raise ValueError('PROTOORIGIN_BOOTSTRAP_FILE is required')
+        if bootstrap is not None and len(bootstrap) < 32:
             raise ValueError('bootstrap secret must contain at least 32 characters')
         def initialize(d):
             if d.get('meta', 'state') is None:
-                d.put('meta', 'state', {'epoch': str(uuid.uuid4()), 'vault': None, 'bound': False, 'seq': 0, 'bootstrap': digest(bootstrap)})
+                # 只在新 SQLite 库的初始化事务中创建文件。重启或恢复旧库时沿用原绑定。
+                secret = bootstrap
+                if secret is None:
+                    secret = write_bootstrap(store.path + '.bootstrap')
+                d.put('meta', 'state', {'epoch': str(uuid.uuid4()), 'vault': None, 'bound': False, 'seq': 0, 'bootstrap': digest(secret)})
         store.run(initialize)
 
     def request(self, method, target, headers=None, body=None):
@@ -106,7 +123,7 @@ class Relay:
             if not path.startswith('/v1/'):
                 fail(404, 'NOT_FOUND')
             query = parse_qs(url.query, keep_blank_values=True)
-            return self.store.run(lambda d: self.dispatch(d, method, path[3:], query, headers, body))
+            return self.store.run(lambda d: self.dispatch(d, method, path[3:], query, headers, body), write=method != 'GET')
         except ProtocolError as error:
             return error.status, error.body
 
@@ -347,6 +364,7 @@ def reset(store, new_bootstrap):
 def handler(relay):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'ProtoOrigin/1'
+        timeout = 30
         def log_message(self, fmt, *args):
             # 不输出 URL、认证头、配对资料、正文或外部数据库异常内容。
             pass
@@ -394,13 +412,7 @@ def main():
     try:
         store = Store()
         if args.command == 'reset':
-            secret = secrets.token_urlsafe(48)
-            # 独占创建避免覆盖现有 secret；先落盘再事务更新，失败时不宣称完成。
-            fd = os.open(args.bootstrap_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, 'w', encoding='utf-8') as out:
-                out.write(secret + '\n')
-                out.flush()
-                os.fsync(out.fileno())
+            secret = write_bootstrap(args.bootstrap_out)
             try:
                 result = reset(store, secret)
             except BaseException:
@@ -409,12 +421,9 @@ def main():
             print(json.dumps(result))
             return
         secret_path = os.environ.get('PROTOORIGIN_BOOTSTRAP_FILE')
-        if not secret_path:
-            raise ValueError('PROTOORIGIN_BOOTSTRAP_FILE is required')
-        bootstrap = Path(secret_path).read_text(encoding='utf-8').strip()
+        bootstrap = Path(secret_path).read_text(encoding='utf-8').strip() if secret_path is not None else None
         relay = Relay(store, bootstrap)
         server = ThreadingHTTPServer((args.host, args.port), handler(relay))
-        server.timeout = 30
         print(json.dumps({'event': 'ready', 'driver': store.driver, 'port': args.port}), flush=True)
         server.serve_forever()
     except Exception as error:

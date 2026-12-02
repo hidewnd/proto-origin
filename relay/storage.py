@@ -34,6 +34,8 @@ class Store:
         else:
             with self.connection() as conn:
                 cursor = conn.cursor()
+                if self.driver == 'sqlite':
+                    cursor.execute('PRAGMA journal_mode=WAL')
                 if self.driver == 'mysql':
                     cursor.execute('CREATE TABLE IF NOT EXISTS documents (kind VARCHAR(32) NOT NULL, `key` VARCHAR(255) NOT NULL, value LONGTEXT NOT NULL, PRIMARY KEY (kind, `key`)) ENGINE=InnoDB')
                     cursor.execute("INSERT IGNORE INTO documents VALUES ('_lock','global','{}')")
@@ -47,7 +49,6 @@ class Store:
         if self.driver == 'sqlite':
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(self.path, timeout=20)
-            conn.execute('PRAGMA journal_mode=WAL')
         elif self.driver == 'pgsql':
             import psycopg
             conn = psycopg.connect(self.url, connect_timeout=4)
@@ -62,7 +63,7 @@ class Store:
         finally:
             conn.close()
 
-    def run(self, callback):
+    def run(self, callback, *, write=True):
         if self.driver == 'mongodb':
             # with_transaction 重试瞬时事务冲突；回调内没有网络交付或文件写入。
             with self.mongo.start_session() as session:
@@ -73,7 +74,8 @@ class Store:
         with self.connection() as conn:
             cursor = conn.cursor()
             if self.driver == 'sqlite':
-                cursor.execute('BEGIN IMMEDIATE')
+                # GET 在同一份 WAL 快照中检查授权和读取数据，无需等待正在同步的写设备。
+                cursor.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             else:
                 cursor.execute("SELECT value FROM documents WHERE kind='_lock' AND " + ('`key`' if self.driver == 'mysql' else 'key') + "='global' FOR UPDATE")
                 cursor.fetchone()
