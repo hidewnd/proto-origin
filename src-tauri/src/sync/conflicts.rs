@@ -143,6 +143,11 @@ pub(super) fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value
         }
         _ => bail!("冲突解决方式无效"),
     };
+    let permanently_deleted = l.as_ref().is_some_and(|r| r["type"] == "deleted")
+        || r.as_ref().is_some_and(|r| r["type"] == "deleted");
+    if permanently_deleted && !chosen.as_ref().is_some_and(|r| r["type"] == "deleted") {
+        bail!("条目已彻底移除，请选择删除标记以完成同步");
+    }
     let body = if let Some(record) = chosen.as_mut() {
         record["data"]["id"] = json!(id);
         let body = v.seal(
@@ -158,10 +163,9 @@ pub(super) fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value
     // 解决冲突替换该记录所有未确认编辑，新操作以远端当前版本为基础。
     tx.execute("DELETE FROM pending WHERE record_id=?1", [id])?;
     if let Some(body) = body {
-        if chosen
-            .as_ref()
-            .is_some_and(|r| r["type"] == "item" && r["data"]["trashed"] == true)
-        {
+        if chosen.as_ref().is_some_and(|r| {
+            r["type"] == "deleted" || (r["type"] == "item" && r["data"]["trashed"] == true)
+        }) {
             crate::grants::remove_item(&tx, &v.key, &v.id, id)?;
         }
         tx.execute("INSERT INTO records(id,body,version) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version",params![id,body,version])?;

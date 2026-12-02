@@ -53,6 +53,7 @@ const en = () =>
   status.preferences.language === "en" ||
   (status.preferences.language !== "zh" && navigator.language.startsWith("en"));
 const t = (zh, english) => (en() ? english : zh);
+const onWindows = () => status.platform === "windows";
 const esc = (v) =>
   String(v ?? "").replace(
     /[&<>"']/g,
@@ -177,6 +178,18 @@ function input(label, name, type = "text", value = "", extra = "") {
   return `<label>${label}<input name="${name}" type="${type}" value="${esc(value)}" ${extra}></label>`;
 }
 
+function localUnlockFields(restoring) {
+  const password = input(restoring ? t("新主密码", "New master password") : t("主密码", "Master password"),
+    restoring ? "new_password" : "password", "password", "", 'required autocomplete="new-password" minlength="8"');
+  const confirm = input(restoring ? t("确认新密码", "Confirm new password") : t("确认主密码", "Confirm password"),
+    "confirm", "password", "", 'required autocomplete="new-password"');
+  if (!onWindows()) return password + confirm;
+  return `<label>${t("本机解锁方式", "Unlock this device with")}<select name="local_auth">
+    <option value="hello">Windows Hello (PIN)</option>
+    <option value="password">${t("主密码", "Master password")}</option>
+  </select></label><p class="muted" data-hello-note>${t("在 Windows 系统弹窗里验证。换机时需要加密备份和恢复密钥。", "Verify in the Windows prompt. To move devices, keep your encrypted backup and recovery key.")}</p>${password}${confirm}`;
+}
+
 async function run(fn) {
   try {
     await fn();
@@ -283,6 +296,8 @@ async function load() {
   const data = await invoke("list", { category, query });
   items = data.items;
   categories = data.categories;
+  const emptyTrash = app.querySelector('[data-action="trash-empty"]');
+  if (emptyTrash) emptyTrash.disabled = !query && items.length === 0;
   scheduleExpiry();
 }
 
@@ -301,10 +316,9 @@ async function home() {
 function startupNotice() {
   if (!status.notice) return "";
   const notices = {
-    "钥匙串未能解锁当前库，请输入主密码": t(
-      "钥匙串未能解锁当前库，请输入主密码。",
-      "Keychain could not unlock this vault. Enter your master password.",
-    ),
+    "钥匙串未能解锁当前库，请输入主密码": onWindows()
+      ? t("Windows 未能自动解锁当前库，请输入主密码。", "Windows could not unlock this vault. Enter your master password.")
+      : t("钥匙串未能解锁当前库，请输入主密码。", "Keychain could not unlock this vault. Enter your master password."),
     "本机设置文件损坏，请使用主密码解锁": t(
       "本机设置文件损坏，已恢复默认设置。请使用主密码解锁。",
       "Device settings could not be read and defaults were restored. Unlock with your master password.",
@@ -437,16 +451,32 @@ function auth(content) {
 function render() {
   renderId++;
   prefs();
+  const startupPin = onWindows() && !status.windows_hello && status.preferences.verify_start === false;
   if (view === "welcome") {
     auth(
       `<p class="muted">${t("当前设备尚未建立本地加密密钥库。", "No local encrypted vault initialized on this device.")}</p>` +
         button(t("创建本地库", "Create local vault"), "create", "primary"),
     );
-  } else if (view === "unlock") {
+  } else if (view === "unlock" && onWindows() && (status.windows_hello || startupPin)) {
+    const action = status.windows_hello ? "unlock_hello" : "unlock_startup_hello";
+    auth(`<form id="unlock-form" class="stack" data-unlock="${action}">
+      <button type="submit" class="primary">
+        <svg aria-hidden="true" focusable="false" width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+          <circle cx="6" cy="3" r="1.6"/><circle cx="12" cy="3" r="1.6"/><circle cx="18" cy="3" r="1.6"/>
+          <circle cx="6" cy="9" r="1.6"/><circle cx="12" cy="9" r="1.6"/><circle cx="18" cy="9" r="1.6"/>
+          <circle cx="6" cy="15" r="1.6"/><circle cx="12" cy="15" r="1.6"/><circle cx="18" cy="15" r="1.6"/>
+          <circle cx="12" cy="21" r="1.6"/>
+        </svg>
+        <span>${t("PIN 解锁", "Unlock with PIN")}</span>
+      </button>
+    </form>`);
+  } else if (view === "unlock" || view === "password-unlock") {
     auth(`<form id="unlock-form" class="stack">
       ${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="current-password" autofocus')}
       ${status.notice ? `<p class="muted" role="status">${t("本次需要输入密码。", "Enter your password this time.")}</p>` : ""}
-      <button class="primary">${t("解锁协议库 ↗", "Unlock vault ↗")}</button></form>`);
+      <button class="primary">${t("解锁协议库 ↗", "Unlock vault ↗")}</button>
+      ${view === "password-unlock" ? button(t("返回", "Back"), "back", "ghost") : ""}
+    </form>`);
   } else if (view === "entry-options") {
     auth(`<h1 tabindex="-1">${t("更多选项", "More options")}</h1>
       ${
@@ -458,6 +488,7 @@ function render() {
           : ""
       }
       <div class="auth-actions">
+        ${startupPin ? button(`<span>${t("使用主密码", "Use master password")}</span><span class="ef-tag-arrow">↗</span>`, "password-unlock") : ""}
         ${button(`<span>${t("创建本地库", "Create local vault")}</span><span class="ef-tag-arrow">↗</span>`, "create")}
         ${button(`<span>${t("从备份恢复", "Restore from backup")}</span><span class="ef-tag-arrow">↗</span>`, "restore")}
         ${button(`<span>${t("加入已有库", "Join existing vault")}</span><span class="ef-tag-arrow">↗</span>`, "join")}
@@ -471,19 +502,19 @@ function render() {
       </div>${startupNotice()}`);
   } else if (view === "create") {
     auth(
-      `<h1>${t("创建本地库", "Create a local vault")}</h1><p class="muted">${t("主密码仅用于这台设备。请使用独有且足够长的密码。", "This master password protects this device. Choose a unique, long password.")}</p><form id="create-form" class="stack">${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="new-password" minlength="8"')}${input(t("确认主密码", "Confirm password"), "confirm", "password", "", 'required autocomplete="new-password"')}<button class="primary">${t("生成恢复密钥 →", "Generate recovery key →")}</button>${button(t("取消", "Cancel"), "cancel-setup", "ghost")}</form>`,
+      `<h1>${t("创建本地库", "Create a local vault")}</h1><p class="muted">${onWindows() ? t("选择这台电脑上打开密钥库的方式。", "Choose how to open this vault on this PC.") : t("主密码仅用于这台设备。请使用独有且足够长的密码。", "This master password protects this device. Choose a unique, long password.")}</p><form id="create-form" class="stack">${localUnlockFields(false)}<button class="primary">${t("生成恢复密钥 →", "Generate recovery key →")}</button>${button(t("取消", "Cancel"), "cancel-setup", "ghost")}</form>`,
     );
   } else if (view === "recovery") {
     auth(
-      `<h1>${t("保存你的恢复密钥", "Save your recovery key")}</h1><p class="muted">${t("恢复密钥与完整备份配合使用。请离线保存，并与备份分开保管。此密钥不会再次显示。", "Keep this key offline and separate from backups. Recovery requires a complete backup. This key will not be shown again.")}</p><p class="recovery">${esc(recovery)}</p><form id="recovery-form" class="stack"><label>${t("完整回填恢复密钥", "Re-enter the complete recovery key")}<textarea name="recovery" required autocomplete="off" spellcheck="false"></textarea></label><button class="primary">${t("已妥善保存，完成建库", "Saved safely · Create vault")}</button>${button(t("取消建库", "Cancel creation"), "cancel-setup", "ghost")}</form>`,
+      `<h1>${t("保存你的恢复密钥", "Save your recovery key")}</h1><p class="muted">${t("恢复密钥与完整备份配合使用。请离线保存，并与备份分开保管。此密钥不会再次显示。", "Keep this key offline and separate from backups. Recovery requires a complete backup. This key will not be shown again.")}</p><div class="recovery-save"><p class="recovery">${esc(recovery)}</p>${button(t("导出凭证", "Export key file"), "recovery-export", "secondary")}</div><p class="muted">${t("凭证文件包含明文恢复密钥，请离线妥善保管。恢复库时可直接选择此文件。", "The key file contains your recovery key in plain text. Keep it safely offline. You can select it when restoring your vault.")}</p><form id="recovery-form" class="stack"><button class="primary">${t("已妥善保存，完成建库", "Saved safely · Create vault")}</button>${button(t("取消建库", "Cancel creation"), "cancel-setup", "ghost")}</form>`,
     );
   } else if (view === "restore") {
     auth(
-      `<h1>${t("找回你的密钥库", "Restore your vault")}</h1><p class="muted">${t("选择加密备份并校验。恢复会创建独立副本，现有库保持完整。", "Choose and verify an encrypted backup. Restore creates a separate copy.")}</p><form id="restore-form" class="stack"><label>${t("解密方式", "Unlock with")}<select name="mode"><option value="password">${t("备份导出时的主密码", "Password at backup time")}</option><option value="recovery">${t("恢复密钥", "Recovery key")}</option></select></label>${input(t("主密码或恢复密钥", "Password or recovery key"), "credential", "password", "", 'required autocomplete="off"')}<button class="primary">${t("选择文件并校验", "Choose file and verify")}</button>${button(t("返回", "Back"), "back", "ghost")}</form>`,
+      `<h1>${t("找回你的密钥库", "Restore your vault")}</h1><p class="muted">${t("选择加密备份并校验。恢复会创建独立副本，现有库保持完整。", "Choose and verify an encrypted backup. Restore creates a separate copy.")}</p><form id="restore-form" class="stack"><label>${t("解密方式", "Unlock with")}<select name="mode"><option value="password">${t("备份导出时的主密码", "Password at backup time")}</option><option value="recovery">${t("恢复密钥", "Recovery key")}</option><option value="recovery_file">${t("恢复密钥凭证文件", "Recovery key file")}</option></select></label>${input(t("主密码或恢复密钥", "Password or recovery key"), "credential", "password", "", 'required autocomplete="off"')}<p class="muted" data-recovery-file-note hidden>${t("接下来选择 .pokey 恢复凭证，再选择对应的加密备份。", "Next, choose the .pokey recovery key file and its encrypted backup.")}</p><button class="primary">${t("选择文件并校验", "Choose file and verify")}</button>${button(t("返回", "Back"), "back", "ghost")}</form>`,
     );
   } else if (view === "restore-preview") {
     auth(
-      `<h1>${t("备份已验证", "Backup verified")}</h1><div class="panel"><p class="field-label">${t("库标识", "Vault ID")}</p><p style="overflow-wrap:anywhere">${esc(restore.id)}</p><p class="muted">${t("有效条目", "Active items")}: ${restore.active} · ${t("回收站", "Trash")}: ${restore.trashed}<br>${t("导出于", "Exported")}: ${date(restore.exported_at)}</p></div><form id="restore-finish" class="stack">${restore.recovery ? input(t("新主密码", "New master password"), "new_password", "password", "", 'required minlength="8" autocomplete="new-password"') + input(t("确认新密码", "Confirm new password"), "confirm", "password", "", 'required autocomplete="new-password"') : ""}<button class="primary">${t("恢复到独立副本", "Restore as separate copy")}</button>${button(t("取消", "Cancel"), "back", "ghost")}</form>`,
+      `<h1>${t("备份已验证", "Backup verified")}</h1><div class="panel"><p class="field-label">${t("库标识", "Vault ID")}</p><p style="overflow-wrap:anywhere">${esc(restore.id)}</p><p class="muted">${t("有效条目", "Active items")}: ${restore.active} · ${t("回收站", "Trash")}: ${restore.trashed}<br>${t("导出于", "Exported")}: ${date(restore.exported_at)}</p></div><form id="restore-finish" class="stack">${restore.recovery ? localUnlockFields(true) : ""}<button class="primary">${t("恢复到独立副本", "Restore as separate copy")}</button>${button(t("取消", "Cancel"), "back", "ghost")}</form>`,
     );
   } else if (view === "join" && !status.unlocked) {
     auth(
@@ -495,11 +526,13 @@ function render() {
     if (view === "vault") renderDetail();
     else if (view === "settings") settings();
     else if (view === "backup") backup();
+    else if (view === "about") about();
     else advanced(view);
   }
   bindForms();
   mountTerrains(app);
-  if (view === "unlock") app.querySelector('[name="password"]')?.focus();
+  if (view === "unlock" || view === "password-unlock")
+    app.querySelector("#unlock-form input, #unlock-form .primary")?.focus();
   scheduleExpiry();
 }
 
@@ -587,7 +620,9 @@ function vaultTopbar() {
       </div>
       <div class="topbar-right">
         <div class="searchbox">${icon("search")}<input type="search" id="search" value="${esc(query)}" placeholder="${t("检索凭证...", "Filter items...")}" aria-label="${t("搜索当前分类", "Search this category")}"></div>
-        ${category !== "trash" ? button(icon("plus") + t("新建条目", "New item"), "new", "primary new-entry") : ""}
+        ${category === "trash"
+          ? `<button type="button" class="trash-empty danger" data-action="trash-empty" ${!query && !items.length ? "disabled" : ""}>${icon("trash")}${t("清空回收站", "Empty trash")}</button>`
+          : button(icon("plus") + t("新建条目", "New item"), "new", "primary new-entry")}
       </div>
     </div>
     <div class="topbar-cats">
@@ -612,8 +647,8 @@ function gridPaneMarkup() {
       </div>
       <div class="empty-copy">
         <span class="ef-tag"><span class="ef-tag-arrow">↘</span>${query ? "NO MATCH" : "NO RECORDS"}</span>
-        <h3>${query ? t("没有匹配的凭据记录", "No matching records") : t("当前分类暂无凭据", "No items in this view")}</h3>
-        <p class="muted">${query ? t("请尝试调整检索关键词或切换其他分类。", "Try another keyword or switch category.") : t("所有敏感字段均以零知识加密保存于本机。点击下方按钮建立第一条档案。", "All credentials stay encrypted locally. Create your first entry to begin.")}</p>
+        <h3>${query ? t("没有匹配的凭据记录", "No matching records") : category === "trash" ? t("回收站为空", "Trash is empty") : t("当前分类暂无凭据", "No items in this view")}</h3>
+        <p class="muted">${query ? t("请尝试调整检索关键词或切换其他分类。", "Try another keyword or switch category.") : category === "trash" ? t("移入回收站的条目会显示在这里。", "Items moved to trash will appear here.") : t("所有敏感字段均以零知识加密保存于本机。点击下方按钮建立第一条档案。", "All credentials stay encrypted locally. Create your first entry to begin.")}</p>
         ${category !== "trash" && !query ? button(icon("plus") + t("新建条目", "New item"), "new", "primary") : ""}
       </div>
     </div>`;
@@ -724,6 +759,7 @@ function shell() {
     ["mcp", "mcp", t("MCP 授权", "MCP access"), "03"],
     ["backup", "backup", t("备份与恢复", "Backups"), "04"],
     ["settings", "settings", t("本机设置", "Settings"), "05"],
+    ["about", "about", t("关于", "About"), "06"],
   ];
   const stageMode = isCreating()
     ? "vault-stage--create"
@@ -875,7 +911,8 @@ function renderDetail() {
     </details></div>
     <div class="editor-actions">${
       item.trashed
-        ? button(t("恢复条目", "Restore item"), "restore-item", "primary")
+        ? button(t("彻底移除", "Delete permanently"), "trash-delete", "danger ghost") +
+          button(t("恢复条目", "Restore item"), "restore-item", "primary")
         : button(
             icon("trash") + t("移入回收站", "Move to trash"),
             "trash",
@@ -1177,11 +1214,65 @@ function settings() {
         <span class="settings-section-code">02</span>
         <h3>${t("安全与解锁", "Security & unlock")}</h3>
       </div>
+      <form id="retention-form" class="setting-row">
+        <label for="trash-days">${t("回收站保留天数", "Trash retention in days")}<span class="muted">${t("到期条目会在解锁时彻底移除。设为 0 可一直保留。", "Expired items are permanently deleted while unlocked. Enter 0 to keep them indefinitely.")}</span></label>
+        <div class="retention-controls"><input id="trash-days" type="number" min="0" max="3650" step="1" required value="${status.preferences.trash_days}"><button class="secondary">${t("保存", "Save")}</button></div>
+      </form>
       <div class="setting-row"><label for="idle">${t("自动锁定", "Automatic lock")}<span class="muted">${t("无操作达到指定时间后锁库。同步和 AI 访问不续期。", "Locks after inactivity. Sync and AI access do not extend it.")}</span></label><select id="idle" data-pref="idle_minutes">${[1, 5, 10, 15, 30, 60].map((n) => `<option value="${n}" ${status.preferences.idle_minutes === n ? "selected" : ""}>${n} ${t("分钟", "minutes")}</option>`).join("")}</select></div>
-      <div class="setting-row"><label for="verify-start">${t("每次启动验证主密码", "Require password on startup")}<span class="muted">${t("关闭后使用 macOS 钥匙串。手动锁定或锁屏后仍须输入密码。", "Uses macOS Keychain when disabled. Manual and screen locking still require your password.")}</span></label><input id="verify-start" class="ef-switch" type="checkbox" role="switch" ${status.preferences.verify_start !== false ? "checked" : ""}></div>
-      <div class="setting-row"><div><strong style="font-size:13px">${t("本机主密码", "Local master password")}</strong><p class="muted">${t("修改不影响其他设备。旧备份仍使用导出时的密码。", "Other devices are unaffected. Existing backups retain their original password.")}</p></div>${button(t("修改密码", "Change password"), "change-password", "secondary")}</div>
+      ${status.windows_hello ? `<div class="setting-row"><div><strong>${t("本机解锁方式", "Local unlock method")}</strong><p class="muted">${t("每次打开或锁定后都通过 Windows Hello 验证。", "Windows Hello verifies you at startup and after locking.")}</p></div><span>Windows Hello (PIN)</span></div>` : `<div class="setting-row"><label for="verify-start">${t("每次启动验证主密码", "Require password on startup")}<span class="muted">${onWindows()
+        ? t("关闭后正常启动可自动解锁。锁库后，首页使用 Windows Hello PIN 解锁。", "When disabled, the vault opens automatically on a normal restart. After locking, use your Windows Hello PIN.")
+        : t("关闭后使用 macOS 钥匙串。手动锁定或锁屏后仍须输入密码。", "Uses macOS Keychain when disabled. Manual and screen locking still require your password.")}</span></label><input id="verify-start" class="ef-switch" type="checkbox" role="switch" ${status.preferences.verify_start !== false ? "checked" : ""}></div>
+      <div class="setting-row"><div><strong style="font-size:13px">${t("本机主密码", "Local master password")}</strong><p class="muted">${t("修改不影响其他设备。旧备份仍使用导出时的密码。", "Other devices are unaffected. Existing backups retain their original password.")}</p></div>${button(t("修改密码", "Change password"), "change-password", "secondary")}</div>`}
     </div>`;
   applyTheme();
+  document.querySelector("#retention-form").onsubmit = (event) => {
+    event.preventDefault();
+    const days = event.currentTarget.querySelector("input").valueAsNumber;
+    const saveRetention = async () => {
+      await invoke("preferences", { trash_days: days });
+      await refresh();
+      render();
+      toast(t("已保存回收站保留天数", "Trash retention saved"));
+    };
+    if (days > 0 && (!status.preferences.trash_days || days < status.preferences.trash_days)) {
+      modal(t("缩短回收站保留期？", "Shorten trash retention?"),
+        `<p>${t(`已在回收站满 ${days} 天的条目将被彻底移除。此操作无法撤销。`, `Items in trash for at least ${days} days will be permanently deleted. This cannot be undone.`)}</p>`,
+        [[t("取消", "Cancel"), "ghost", () => {}], [t("保存并应用", "Save and apply"), "danger", saveRetention]]);
+    } else run(saveRetention);
+  };
+}
+
+async function about() {
+  const page = document.querySelector("#page");
+  page.innerHTML = `<header class="ef-page-head"><div class="ef-page-head-main"><div class="ef-spine"></div><h1>${t("关于", "About")}</h1></div></header>
+    <section class="panel about-project">
+      <div class="about-brand"><span class="rail-emblem">${icon("crystal")}</span><div><h2>ProtoOrigin</h2><p>${t("协议源石 · 离线个人密钥管理器", "Offline personal vault")}</p></div></div>
+      <p>${t("在本机加密保存凭据，通过个人中继同步设备，并按字段向 AI 客户端授权。", "Store credentials encrypted on this device, sync through a personal relay, and grant AI clients access to individual fields.")}</p>
+      <dl class="about-meta"><div><dt>${t("程序版本", "Version")}</dt><dd>${esc(status.version)}</dd></div><div><dt>${t("当前平台", "Platform")}</dt><dd>${onWindows() ? "Windows" : "macOS"}</dd></div></dl>
+    </section>
+    <section class="panel"><h2>${t("操作日志", "Activity log")}</h2><p class="muted">${t("显示当前库在这台设备上最近的 200 条操作。", "Shows the 200 most recent operations for this vault on this device.")}</p><div id="operation-log" aria-live="polite">${t("正在读取…", "Loading…")}</div></section>`;
+  const log = page.querySelector("#operation-log");
+  const names = {
+    create_finish: ["创建本地库", "Created vault"], backup_restore: ["恢复备份", "Restored backup"],
+    unlock: ["解锁密钥库", "Unlocked vault"], lock: ["锁定密钥库", "Locked vault"],
+    save: ["保存条目", "Saved item"], trash: ["移入回收站", "Moved item to trash"],
+    trash_restore: ["恢复回收站条目", "Restored item from trash"], trash_delete: ["彻底移除条目", "Permanently deleted item"],
+    trash_empty: ["清空回收站", "Emptied trash"], trash_expire: ["清理超过保留期的条目", "Deleted items past retention"],
+    category_save: ["保存分类", "Saved category"], category_delete: ["删除分类", "Deleted category"],
+    change_password: ["修改主密码", "Changed master password"], preferences: ["更新本机设置", "Updated device settings"],
+    mcp_issue: ["签发 MCP 授权", "Issued MCP grant"], mcp_revoke: ["撤销 MCP 授权", "Revoked MCP grant"],
+    audit_clear: ["清除 MCP 访问记录", "Cleared MCP access history"], auto_unlock: ["修改启动验证设置", "Changed startup unlock setting"],
+    backup_export: ["导出加密备份", "Exported encrypted backup"],
+  };
+  try {
+    const rows = await invoke("operation_log");
+    if (!log.isConnected) return;
+    log.innerHTML = rows.length
+      ? `<ol class="operation-list">${rows.map(({ at, action }) => `<li><span>${esc(names[action] ? t(...names[action]) : action)}</span><time>${esc(date(at))}</time></li>`).join("")}</ol>`
+      : `<p class="muted">${t("当前库还没有操作记录。", "No operations recorded for this vault yet.")}</p>`;
+  } catch (e) {
+    if (log.isConnected && !(e instanceof LifecycleCanceled)) log.textContent = String(e);
+  }
 }
 
 function backup() {
@@ -1204,7 +1295,7 @@ function backup() {
         <span>${t("完整快照包括分类、条目与回收站；设备绑定与 MCP 授权记录不包含在内。", "Snapshot includes categories, items & trash; device bindings and MCP grants excluded.")}</span>
       </div>
     </div>
-    <div class="panel"><div class="row between"><div><h2>${t("导出加密备份", "Export encrypted backup")}</h2><p class="muted">${t("包含当前库的分类、条目及回收站。设备绑定、MCP 授权和访问记录不会导出。", "Includes categories, items and trash. Device bindings, MCP grants and audit history are excluded.")}</p></div><span class="item-icon" aria-hidden="true">↥</span></div>${button(t("选择保存位置并导出", "Choose destination & export"), "export", "primary")}<p id="export-result" class="muted" role="status"></p></div><div class="panel"><h2>${t("从备份恢复", "Restore a backup")}</h2><p class="muted">${t("需要完整备份，以及导出时的主密码或匹配的恢复密钥。恢复创建独立副本，不覆盖现有库。", "Requires a complete backup and its original password or matching recovery key. Restore creates a separate copy.")}</p>${button(t("选择并校验备份", "Choose and verify backup"), "restore", "secondary")}</div><p class="notice" style="margin-top:20px">${t("恢复密钥不能单独还原条目。请将恢复材料与备份分开保管，并定期导出最新副本。", "A recovery key alone cannot restore items. Store it separately and export fresh backups regularly.")}</p>`;
+    <div class="panel"><div class="row between"><div><h2>${t("导出加密备份", "Export encrypted backup")}</h2><p class="muted">${t("包含当前库的分类、条目及回收站。设备绑定、MCP 授权和访问记录不会导出。", "Includes categories, items and trash. Device bindings, MCP grants and audit history are excluded.")}</p></div><span class="item-icon" aria-hidden="true">↥</span></div>${button(t("选择保存位置并导出", "Choose destination & export"), "export", "primary")}<p id="export-result" class="muted" role="status"></p></div><div class="panel"><h2>${t("从备份恢复", "Restore a backup")}</h2><p class="muted">${status.windows_hello ? t("此库用完整备份和恢复密钥换机。在新设备上重新选择解锁方式。", "Move this vault with its encrypted backup and recovery key. Choose a new local unlock method on the other device.") : t("需要完整备份，以及导出时的主密码或匹配的恢复密钥。恢复创建独立副本，不覆盖现有库。", "Requires a complete backup and its original password or matching recovery key. Restore creates a separate copy.")}</p>${button(t("选择并校验备份", "Choose and verify backup"), "restore", "secondary")}</div><p class="notice" style="margin-top:20px">${t("恢复密钥不能单独还原条目。请将恢复材料与备份分开保管，并定期导出最新副本。", "A recovery key alone cannot restore items. Store it separately and export fresh backups regularly.")}</p>`;
 }
 
 async function advanced(page) {
@@ -1255,6 +1346,10 @@ const actions = {
           : t("展开", "Expand");
     }
   },
+  "password-unlock": () => {
+    view = "password-unlock";
+    render();
+  },
   "entry-options": async () => {
     view = "entry-options";
     render();
@@ -1280,8 +1375,13 @@ const actions = {
     render();
   },
   back: async () => {
+    if (view === "restore-preview") await invoke("cancel_setup");
     resetSensitive();
     await home();
+  },
+  "recovery-export": async () => {
+    const result = await invoke("recovery_export");
+    if (result) toast(t("恢复密钥凭证已保存", "Recovery key file saved"));
   },
   "cancel-setup": async () => {
     await invoke("cancel_setup");
@@ -1357,6 +1457,8 @@ const actions = {
       ),
     ),
   trash: async () => confirmTrashItem(selected.id, selected.name),
+  "trash-delete": () => confirmPermanentDelete(selected),
+  "trash-empty": () => confirmPermanentDelete(),
   "restore-item": async () => {
     await invoke("trash", { id: selected.id, trashed: false });
     selected = null;
@@ -1589,7 +1691,7 @@ app.addEventListener("keydown", (event) => {
     }
     return;
   }
-  if (view === "entry-options" && event.key === "Escape") {
+  if ((view === "entry-options" || view === "password-unlock") && event.key === "Escape") {
     event.preventDefault();
     run(actions.back);
     return;
@@ -1733,7 +1835,9 @@ app.addEventListener("change", (e) =>
       } else
         modal(
           t("启用本机自动解锁", "Enable automatic unlock"),
-          `<p class="muted">${t("验证主密码后，自动解锁材料将保存到 macOS 钥匙串。手动锁定和锁屏仍优先。", "After verifying your password, unlock material is stored in macOS Keychain. Manual and screen locks still take precedence.")}</p>${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="current-password"')}`,
+          `<p class="muted">${onWindows()
+            ? t("验证主密码后，Windows 会加密保存本机解锁凭据。锁库后，首页使用 Windows Hello PIN 解锁。", "After you verify your master password, Windows encrypts the local unlock credentials. After locking, use your Windows Hello PIN on the unlock screen.")
+            : t("验证主密码后，自动解锁材料将保存到 macOS 钥匙串。手动锁定和锁屏仍优先。", "After verifying your password, unlock material is stored in macOS Keychain. Manual and screen locks still take precedence.")}</p>${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="current-password"')}`,
           [
             [t("取消", "Cancel"), "ghost", () => {}],
             [
@@ -1757,6 +1861,33 @@ app.addEventListener("change", (e) =>
 );
 
 function bindForms() {
+  const method = app.querySelector('select[name="local_auth"]');
+  if (method) {
+    const showMethod = () => {
+      const hello = method.value === "hello";
+      method.form.querySelector("[data-hello-note]").style.display = hello ? "" : "none";
+      for (const field of method.form.querySelectorAll('input[type="password"]')) {
+        field.disabled = hello;
+        field.required = !hello;
+        field.closest("label").style.display = hello ? "none" : "";
+        if (hello) field.value = "";
+      }
+    };
+    showMethod();
+    method.addEventListener("change", showMethod);
+  }
+  const restoreMode = app.querySelector('#restore-form select[name="mode"]');
+  if (restoreMode) {
+    restoreMode.addEventListener("change", () => {
+      const file = restoreMode.value === "recovery_file";
+      const credential = restoreMode.form.elements.credential;
+      credential.disabled = file;
+      credential.required = !file;
+      credential.closest("label").style.display = file ? "none" : "";
+      restoreMode.form.querySelector("[data-recovery-file-note]").hidden = !file;
+      credential.value = "";
+    });
+  }
   for (const form of app.querySelectorAll(
     "#unlock-form,#entry-switch-form,#create-form,#recovery-form,#restore-form,#restore-finish,#edit-form",
   ))
@@ -1766,11 +1897,16 @@ function bindForms() {
       const submit =
         form.id === "edit-form"
           ? app.querySelector('button[form="edit-form"]')
-          : form.querySelector("button:not([type=button])");
+          : e.submitter || form.querySelector("button:not([type=button])");
+      const pinAction = form.dataset.unlock;
+      const hello = Boolean(pinAction) || data.local_auth === "hello";
+      const panel = form.closest("section");
       if (submit) submit.disabled = true;
+      if (hello && panel) panel.inert = true;
       try {
         if (form.id === "unlock-form") {
-          await invoke("unlock", { password: data.password });
+          if (pinAction) await invoke(pinAction);
+          else await invoke("unlock", { password: data.password });
           form.reset();
           await home();
         } else if (form.id === "entry-switch-form") {
@@ -1778,7 +1914,7 @@ function bindForms() {
           if (index !== status.current_index) await invoke("select", { index });
           await home();
         } else if (form.id === "create-form") {
-          const r = await invoke("create_prepare", data);
+          const r = hello ? await invoke("create_hello") : await invoke("create_prepare", data);
           form.reset();
           recovery = r.recovery;
           view = "recovery";
@@ -1788,19 +1924,21 @@ function bindForms() {
           resetSensitive();
           await home();
         } else if (form.id === "restore-form") {
-          const recovery = data.mode === "recovery";
+          const recovery = data.mode !== "password";
           const result = await invoke("backup_preview", {
+            recovery_file: data.mode === "recovery_file",
             credential: data.credential,
             recovery,
           });
-          form.reset();
           if (result) {
+            form.reset();
             restore = { ...result, recovery };
             view = "restore-preview";
             render();
           }
         } else if (form.id === "restore-finish") {
-          await invoke("backup_restore", data);
+          if (hello) await invoke("restore_hello");
+          else await invoke("backup_restore", data);
           resetSensitive();
           await home();
         } else if (form.id === "edit-form") await save();
@@ -1809,15 +1947,30 @@ function bindForms() {
         const node = document.querySelector(
           form.id === "edit-form" ? "#edit-error" : "#auth-error",
         );
-        if (form.id === "unlock-form" && form.isConnected) {
+        if (hello && form.isConnected) {
+          const reason = String(e);
+          if (reason.includes("HELLO_CANCELLED"))
+            node.textContent = t("已取消 Windows Hello 验证，可以重试。", "Windows Hello verification was canceled. Try again.");
+          else if (reason.includes("SCREEN_LOCKED") || reason.includes("HELLO_SESSION_CHANGED"))
+            node.textContent = t("会话已更改，请解锁 Windows 后重试。", "Your session changed. Unlock Windows and try again.");
+          else if (pinAction === "unlock_startup_hello" && reason.includes("STARTUP_KEY_UNAVAILABLE"))
+            node.textContent = t("无法读取本机解锁凭据。请从“更多选项”选择“使用主密码”。", "The saved unlock credentials are unavailable. Choose Use master password under More options.");
+          else if (pinAction === "unlock_startup_hello" && (reason.includes("HELLO_UNAVAILABLE") || reason.includes("STARTUP_HELLO_DISABLED")))
+            node.textContent = t("当前无法使用 Windows Hello PIN。请从“更多选项”选择“使用主密码”。", "Windows Hello PIN is unavailable. Choose Use master password under More options.");
+          else if (reason.includes("HELLO_UNAVAILABLE") || reason.includes("HELLO_INVALID_BINDING")) {
+            const code = reason.match(/0x[0-9a-f]{8}/i)?.[0];
+            node.textContent = (form.id === "unlock-form"
+              ? t("无法使用本机 Windows Hello。请检查 Windows 登录选项，或从“更多选项”使用备份和恢复密钥恢复。", "Windows Hello is unavailable. Check Windows sign-in options or restore with a backup and recovery key under More options.")
+              : t("无法使用 Windows Hello，请在 Windows 登录选项中设置 PIN，或选择主密码。", "Windows Hello is unavailable. Set up a PIN in Windows sign-in options or choose a master password.")) + (code ? ` (${code})` : "");
+          } else node.textContent = reason;
+        } else if (form.id === "unlock-form" && form.isConnected) {
           form.reset();
           form.elements.password.focus();
           const reason = String(e);
-          if (reason.includes("请先解锁 macOS 屏幕"))
-            node.textContent = t(
-              "请先解锁 macOS 屏幕。",
-              "Unlock your Mac first.",
-            );
+          if (reason.includes("SCREEN_LOCKED"))
+            node.textContent = onWindows()
+              ? t("请先解锁 Windows 屏幕。", "Unlock your PC first.")
+              : t("请先解锁 macOS 屏幕。", "Unlock your Mac first.");
           else if (reason.includes("无法解密或完整性校验失败"))
             node.textContent = t(
               "未能解锁，请核对密码后重试。",
@@ -1836,7 +1989,11 @@ function bindForms() {
         } else if (node && form.isConnected) node.textContent = String(e);
         else error(e);
       } finally {
-        if (submit?.isConnected) submit.disabled = false;
+        if (hello && panel?.isConnected) panel.inert = false;
+        if (submit?.isConnected) {
+          submit.disabled = false;
+          if (pinAction) submit.focus();
+        }
       }
     };
 }
@@ -1954,6 +2111,23 @@ function confirmTrashItem(itemId, itemName = "") {
   );
 }
 
+function confirmPermanentDelete(item) {
+  const title = item ? t("彻底移除条目？", "Permanently delete item?") : t("清空整个回收站？", "Empty the entire trash?");
+  const message = item
+    ? t(`「${item.name}」将被彻底移除，此操作无法撤销。`, `“${item.name}” will be permanently deleted. This cannot be undone.`)
+    : t("当前库回收站中的所有条目都将被彻底移除，包括搜索结果以外的条目。此操作无法撤销。", "All items in this vault’s trash will be permanently deleted, including items outside the search results. This cannot be undone.");
+  modal(title, `<p>${esc(message)}</p>`, [
+    [t("取消", "Cancel"), "ghost", () => {}],
+    [item ? t("彻底移除", "Delete permanently") : t("清空回收站", "Empty trash"), "danger", async () => {
+      const { removed } = item ? await invoke("trash_delete", { id: item.id }) : await invoke("trash_empty");
+      if (!item || selected?.id === item.id) selected = null;
+      await load();
+      render();
+      toast(t(`已彻底移除 ${removed} 项`, `Permanently deleted: ${removed}`));
+    }],
+  ]);
+}
+
 function closeContextMenu() {
   document.querySelector("#context-menu")?.remove();
 }
@@ -1969,7 +2143,9 @@ function openContextMenu(item, x, y) {
     <button type="button" role="menuitem" data-ctx="open" data-id="${esc(item.id)}">${icon("right")}<span>${t("查看详情", "Inspect details")}</span></button>
     ${
       isTrashed
-        ? `<button type="button" role="menuitem" data-ctx="restore" data-id="${esc(item.id)}">${icon("backup")}<span>${t("恢复条目", "Restore item")}</span></button>`
+        ? `<button type="button" role="menuitem" data-ctx="restore" data-id="${esc(item.id)}">${icon("backup")}<span>${t("恢复条目", "Restore item")}</span></button>
+           <div class="context-menu-sep" role="separator"></div>
+           <button type="button" role="menuitem" class="danger" data-ctx="delete" data-id="${esc(item.id)}">${icon("trash")}<span>${t("彻底移除", "Delete permanently")}</span></button>`
         : `<button type="button" role="menuitem" data-ctx="edit" data-id="${esc(item.id)}">${icon("edit")}<span>${t("编辑条目", "Edit item")}</span></button>
            <div class="context-menu-sep" role="separator"></div>
            <button type="button" role="menuitem" class="danger" data-ctx="trash" data-id="${esc(item.id)}">${icon("trash")}<span>${t("移入回收站", "Move to trash")}</span></button>`
@@ -2006,6 +2182,8 @@ function openContextMenu(item, x, y) {
         });
       } else if (action === "trash") {
         await leave(async () => confirmTrashItem(id, item.name));
+      } else if (action === "delete") {
+        confirmPermanentDelete(item);
       } else if (action === "restore") {
         await invoke("trash", { id, trashed: false });
         if (selected?.id === id) selected = null;

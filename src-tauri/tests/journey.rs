@@ -117,7 +117,7 @@ fn two_clients_https_mcp_backup_journey() -> Result<()> {
     let b_root = root.path().join("client-b");
     let setup = Vault::prepare(PASSWORD)?;
     let recovery = setup.recovery().to_owned();
-    let vault = setup.finish(&a_root, &recovery)?;
+    let vault = setup.finish(&a_root)?;
     let a = Arc::new(Mutex::new(Engine::new(a_root.clone())?));
     a.lock().unwrap().activate(vault)?;
     let b = Arc::new(Mutex::new(Engine::new(b_root.clone())?));

@@ -209,6 +209,7 @@ fn request(
         while let Some(source) = cause {
             if let Some(io) = source.downcast_ref::<std::io::Error>() {
                 if let Some(code) = io.raw_os_error() {
+                    #[cfg(target_os = "macos")]
                     if matches!(code, libc::EHOSTUNREACH | libc::EACCES | libc::EPERM) {
                         return anyhow!("中继连接失败：系统无法访问目标网络（OS {code}），请检查局域网连接，并在系统设置的隐私与安全性中允许本应用访问本地网络");
                     }
@@ -579,6 +580,22 @@ impl SyncService {
                 if !remote.body.is_empty() {
                     v.decode_record(&remote.id, &remote.body)?;
                 }
+                if !remote.body.is_empty() {
+                    let local_body: String = v.conn.query_row(
+                        "SELECT body FROM records WHERE id=?1",
+                        [&remote.id],
+                        |r| r.get(0),
+                    )?;
+                    if v.decode_record(&remote.id, &remote.body)?["type"] == "deleted"
+                        || v.decode_record(&remote.id, &local_body)?["type"] == "deleted"
+                    {
+                        let cursor = meta(v, "cursor")?.unwrap_or_default();
+                        v.apply_remote(&[remote], &cursor)?;
+                        v.conn
+                            .execute("DELETE FROM meta WHERE key='sync_inflight'", [])?;
+                        continue;
+                    }
+                }
                 let tx = v.conn.transaction()?;
                 tx.execute("INSERT INTO conflicts(id,body,version,source) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version,source=excluded.source",params![remote.id,remote.body,remote.version,remote.source])?;
                 tx.execute("DELETE FROM meta WHERE key='sync_inflight'", [])?;
@@ -696,7 +713,9 @@ impl SyncService {
                 let v = current(&mut e, b)?;
                 for record in changes {
                     let decoded = v.decode_record(&record.id, &record.body)?;
-                    if decoded["type"] == "item" && decoded["data"]["trashed"] == true {
+                    if decoded["type"] == "deleted"
+                        || (decoded["type"] == "item" && decoded["data"]["trashed"] == true)
+                    {
                         trashed.insert(record.id.clone());
                     }
                     remote.insert(record.id.clone(), record);
@@ -719,6 +738,7 @@ impl SyncService {
         // 对账的并集先全部解密验证，事务内仅提交已确认相同或远端独有的记录。
         let mut conflicts = Vec::new();
         let mut apply = Vec::new();
+        let mut deletions = Vec::new();
         for (id, body) in &locals {
             let local = v.decode_record(id, body)?;
             match remote.remove(id) {
@@ -726,9 +746,28 @@ impl SyncService {
                     let other = v.decode_record(id, &r.body)?;
                     if local == other {
                         apply.push((r, false));
+                    } else if other["type"] == "deleted" {
+                        apply.push((r, true));
+                    } else if local["type"] == "deleted" {
+                        let mut deletion = r;
+                        deletion.body = body.clone();
+                        deletions.push(id.clone());
+                        apply.push((deletion, true));
                     } else {
                         conflicts.push(r);
                     }
+                }
+                None if local["type"] == "deleted" => {
+                    deletions.push(id.clone());
+                    apply.push((
+                        RemoteRecord {
+                            id: id.clone(),
+                            body: body.clone(),
+                            version: 0,
+                            source: String::new(),
+                        },
+                        true,
+                    ));
                 }
                 None => conflicts.push(RemoteRecord {
                     id: id.clone(),
@@ -757,7 +796,9 @@ impl SyncService {
                     &format!("record/{}", r.id),
                     &r.body,
                 )?)?;
-                if decoded["type"] == "item" && decoded["data"]["trashed"] == true {
+                if decoded["type"] == "deleted"
+                    || (decoded["type"] == "item" && decoded["data"]["trashed"] == true)
+                {
                     crate::grants::remove_item(&tx, &v.key, &v.id, &r.id)?;
                 }
                 tx.execute("INSERT INTO records(id,body,version) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version",params![r.id,r.body,r.version])?;
@@ -767,6 +808,12 @@ impl SyncService {
                     params![r.version, r.id],
                 )?;
             }
+        }
+        for id in deletions {
+            tx.execute(
+                "INSERT INTO pending(op,record_id,body) SELECT ?1,id,body FROM records WHERE id=?2",
+                params![uuid(), id],
+            )?;
         }
         for r in conflicts {
             tx.execute(

@@ -98,7 +98,8 @@ impl Vault {
                     item.id = uuid();
                 } else {
                     valid_id(&item.id)?;
-                    self.item(&item.id)?;
+                    let previous = self.item(&item.id)?;
+                    item.trashed_at = previous.trashed_at;
                 }
                 if let Some(id) = &item.category {
                     if !self.categories()?.iter().any(|c| &c.id == id) {
@@ -129,6 +130,11 @@ impl Vault {
                 if item.kind == "custom" {
                     item.validate_template_required()?;
                 }
+                item.trashed_at = if item.trashed {
+                    Some(item.trashed_at.unwrap_or_else(now))
+                } else {
+                    None
+                };
                 let tx = self.conn.transaction()?;
                 if item.trashed {
                     crate::grants::remove_item(&tx, &self.key, &self.id, &item.id)?;
@@ -153,6 +159,11 @@ impl Vault {
                         }
                     }
                 }
+                item.trashed_at = if item.trashed {
+                    Some(item.trashed_at.unwrap_or_else(now))
+                } else {
+                    None
+                };
                 let tx = self.conn.transaction()?;
                 if item.trashed {
                     crate::grants::remove_item(&tx, &self.key, &self.id, &item.id)?;
@@ -166,6 +177,25 @@ impl Vault {
                 )?;
                 tx.commit()?;
                 Ok(Value::Null)
+            }
+            "trash_delete" | "trash_empty" => {
+                let ids = if action == "trash_delete" {
+                    let id = required(args, "id")?;
+                    if !self.item(id)?.trashed {
+                        bail!("只能彻底移除回收站中的条目");
+                    }
+                    vec![id.to_owned()]
+                } else {
+                    let mut ids = vec![];
+                    for (id, body, _) in self.all_records()? {
+                        if matches!(self.decode(&id, &body)?, Record::Item(item) if item.trashed) {
+                            ids.push(id);
+                        }
+                    }
+                    ids
+                };
+                let removed = self.permanently_delete(&ids)?;
+                Ok(json!({"removed": removed}))
             }
             "category_save" => {
                 let name = required(args, "name")?;
@@ -224,6 +254,14 @@ impl Vault {
                 Ok(Value::Null)
             }
             "change_password" => {
+                let hello: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key='hello_binding')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if hello {
+                    bail!("此库使用 Windows Hello，请在 Windows 登录选项中管理 PIN");
+                }
                 let old = required(args, "old_password")?;
                 let new = required(args, "new_password")?;
                 if new.is_empty() || args["confirm"].as_str() != Some(new) {
@@ -243,6 +281,74 @@ impl Vault {
             _ => bail!("未知密钥库操作"),
         }
     }
+    fn permanently_delete(&mut self, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            crate::grants::remove_item(&tx, &self.key, &self.id, id)?;
+            // 删除正文及旧编辑队列，只保留无业务数据的同步删除标记。
+            tx.execute("DELETE FROM pending WHERE record_id=?1", [id])?;
+            tx.execute("DELETE FROM conflicts WHERE id=?1", [id])?;
+            tx.execute(
+                "DELETE FROM meta WHERE key='sync_inflight' AND json_extract(value,'$.id')=?1",
+                [id],
+            )?;
+            write_record(
+                &tx,
+                &self.key,
+                &self.id,
+                id,
+                &Record::Deleted { id: id.clone() },
+            )?;
+        }
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
+    pub(crate) fn cleanup_trash(&mut self, days: u64, at: i64) -> Result<usize> {
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff = at - (days as i64 * 86400);
+        let mut expired = vec![];
+        let mut legacy = vec![];
+        for (id, body, _) in self.all_records()? {
+            if let Record::Item(mut item) = self.decode(&id, &body)? {
+                if item.trashed {
+                    match item.trashed_at {
+                        Some(trashed_at) if trashed_at <= cutoff => expired.push(id),
+                        // 旧库未记录移入时间，从首次启用清理开始计时，防止升级后立即丢失条目。
+                        None => {
+                            item.trashed_at = Some(at);
+                            legacy.push(item);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !legacy.is_empty() {
+            let tx = self.conn.transaction()?;
+            for item in legacy {
+                write_record(
+                    &tx,
+                    &self.key,
+                    &self.id,
+                    &item.id,
+                    &Record::Item(item.clone()),
+                )?;
+            }
+            tx.commit()?;
+        }
+        let removed = self.permanently_delete(&expired)?;
+        if removed > 0 && self.record_operation("trash_expire").is_err() {
+            eprintln!("ProtoOrigin: operation audit write failed");
+        }
+        Ok(removed)
+    }
+
     pub fn apply_remote(&mut self, changes: &[RemoteRecord], cursor: &str) -> Result<()> {
         // 整页先认证解析，任何一条损坏都不能推进游标；中途的回收站事件也必须撤销授权。
         let decoded = changes
@@ -273,8 +379,54 @@ impl Vault {
             if current
                 .as_ref()
                 .is_some_and(|(version, _)| *version > record.version)
+                && !matches!(&decoded, Record::Deleted { .. })
             {
                 continue;
+            }
+            if matches!(&decoded, Record::Deleted { .. }) {
+                crate::grants::remove_item(&tx, &self.key, &self.id, &record.id)?;
+                tx.execute("DELETE FROM pending WHERE record_id=?1", [&record.id])?;
+                tx.execute("DELETE FROM conflicts WHERE id=?1", [&record.id])?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key='sync_inflight' AND json_extract(value,'$.id')=?1",
+                    [&record.id],
+                )?;
+                let version = current
+                    .as_ref()
+                    .map_or(record.version, |(v, _)| (*v).max(record.version));
+                tx.execute("INSERT INTO records(id,body,version) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version", params![record.id,record.body,version])?;
+                if version > record.version {
+                    write_record(&tx, &self.key, &self.id, &record.id, &decoded)?;
+                }
+                continue;
+            }
+            if let Some((_, body)) = &current {
+                if matches!(
+                    serde_json::from_slice::<Record>(&unseal_with(
+                        &self.key,
+                        &self.id,
+                        &format!("record/{}", record.id),
+                        body
+                    )?)?,
+                    Record::Deleted { .. }
+                ) {
+                    tx.execute("DELETE FROM pending WHERE record_id=?1", [&record.id])?;
+                    tx.execute("DELETE FROM conflicts WHERE id=?1", [&record.id])?;
+                    tx.execute(
+                        "UPDATE records SET version=?1 WHERE id=?2",
+                        params![record.version, record.id],
+                    )?;
+                    write_record(
+                        &tx,
+                        &self.key,
+                        &self.id,
+                        &record.id,
+                        &Record::Deleted {
+                            id: record.id.clone(),
+                        },
+                    )?;
+                    continue;
+                }
             }
             if let Record::Item(item) = &decoded {
                 if item.trashed {

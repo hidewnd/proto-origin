@@ -1,6 +1,48 @@
 use super::*;
 use std::io::Write;
 
+#[derive(Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct RecoveryCredential {
+    format: u32,
+    kind: String,
+    vault_id: String,
+    recovery: String,
+}
+
+impl Creation {
+    pub fn export_recovery(&self, path: &Path) -> Result<()> {
+        let credential = RecoveryCredential {
+            format: 1,
+            kind: "protoorigin-recovery".into(),
+            vault_id: self.id.clone(),
+            recovery: self.recovery().into(),
+        };
+        let bytes = Zeroizing::new(serde_json::to_vec_pretty(&credential)?);
+        let parent = path.parent().context("恢复凭证目标目录无效")?;
+        let temporary = parent.join(format!(".protoorigin-{}.partial", uuid()));
+        let result = (|| -> Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            crate::paths::publish(&temporary, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -87,8 +129,7 @@ impl Vault {
             file.write_all(&serde_json::to_vec(&envelope)?)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, path)?;
-            fs::File::open(parent)?.sync_all()?;
+            crate::paths::publish(&temporary, path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -99,6 +140,21 @@ impl Vault {
     }
 }
 impl Restore {
+    pub fn preview_recovery_file(backup: &Path, credential: &Path) -> Result<Self> {
+        let bytes = Zeroizing::new(fs::read(credential)?);
+        let credential: RecoveryCredential =
+            serde_json::from_slice(&bytes).context("恢复密钥凭证格式损坏")?;
+        if credential.format != 1 || credential.kind != "protoorigin-recovery" {
+            bail!("不支持的恢复密钥凭证格式");
+        }
+        valid_id(&credential.vault_id)?;
+        let restore = Self::preview(backup, &credential.recovery, true)?;
+        if restore.snapshot.id != credential.vault_id {
+            bail!("恢复密钥凭证与备份所属库不匹配");
+        }
+        Ok(restore)
+    }
+
     pub fn preview(path: &Path, credential: &str, recovery: bool) -> Result<Self> {
         let envelope: Envelope =
             serde_json::from_slice(&fs::read(path)?).context("备份格式损坏")?;
@@ -159,6 +215,11 @@ impl Restore {
                         bail!("备份分类无效");
                     }
                 }
+                Record::Deleted { id } => {
+                    if id != record.id {
+                        bail!("备份删除记录标识不匹配");
+                    }
+                }
             }
         }
         Ok(Self {
@@ -174,6 +235,15 @@ impl Restore {
         json!({"id":self.snapshot.id,"active":self.active,"trashed":self.trashed,"exported_at":self.snapshot.exported_at})
     }
     pub fn finish(self, root: &Path, new_password: Option<&str>) -> Result<Vault> {
+        self.finish_local(root, new_password, None)
+    }
+
+    pub(crate) fn finish_local(
+        self,
+        root: &Path,
+        new_password: Option<&str>,
+        hello_binding: Option<&str>,
+    ) -> Result<Vault> {
         let password = match new_password {
             Some(password) => {
                 if password.is_empty() {
@@ -196,6 +266,7 @@ impl Restore {
             &password,
             &self.envelope.recovery_wrap,
             &self.snapshot.records,
+            hello_binding,
         )
     }
 }

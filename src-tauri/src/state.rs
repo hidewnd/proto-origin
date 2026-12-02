@@ -7,11 +7,12 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
     collections::BTreeSet,
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -25,6 +26,7 @@ struct Preferences {
     density: String,
     idle_minutes: u64,
     grant_minutes: u64,
+    trash_days: u64,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -34,6 +36,7 @@ impl Default for Preferences {
             density: "standard".into(),
             idle_minutes: 5,
             grant_minutes: 180,
+            trash_days: 30,
         }
     }
 }
@@ -50,15 +53,15 @@ impl DeviceSettings {
         let target = root.join("device.json");
         let tmp = root.join(format!(".settings-{}", uuid::Uuid::new_v4()));
         let result = (|| -> Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.open(&tmp)?;
             file.write_all(&serde_json::to_vec(self)?)?;
             file.sync_all()?;
-            fs::rename(&tmp, target)?;
-            fs::File::open(root)?.sync_all()?;
+            drop(file);
+            crate::paths::publish(&tmp, &target)?;
             Ok(())
         })();
         if result.is_err() {
@@ -84,16 +87,67 @@ fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
         .as_str()
         .with_context(|| format!("缺少字段 {name}"))
 }
+fn mcp_bridge_path() -> Result<String> {
+    std::env::current_exe()?
+        .with_file_name(format!("protoorigin-mcp{}", std::env::consts::EXE_SUFFIX))
+        .into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("MCP 程序路径无法表示为文本"))
+}
+
+fn mcp_config(client: &str, bridge: &str) -> Result<String> {
+    if client == "codex" {
+        // JSON 字符串转义兼容 TOML 基本字符串，保留路径中的空格、非 ASCII 字符与反斜杠。
+        let command = serde_json::to_string(bridge)?;
+        return Ok(format!(
+            "[mcp_servers.protoorigin]\ncommand = {command}\nargs = []\nenv_vars = [\"PROTOORIGIN_MCP_TOKEN\"]\n"
+        ));
+    }
+    let config = match client {
+        "generic" | "cherry" => json!({"mcpServers":{"protoorigin":{"command":bridge,"args":[]}}}),
+        "cursor" => {
+            json!({"mcpServers":{"protoorigin":{"type":"stdio","command":bridge,"args":[],"env":{"PROTOORIGIN_MCP_TOKEN":"${env:PROTOORIGIN_MCP_TOKEN}"}}}})
+        }
+        "opencode" => {
+            json!({"mcp":{"servers":{"protoorigin":{"type":"local","command":[bridge],"environment":{"PROTOORIGIN_MCP_TOKEN":"{env:PROTOORIGIN_MCP_TOKEN}"}}}}})
+        }
+        "claude" => {
+            json!({"mcpServers":{"protoorigin":{"command":bridge,"args":[],"env":{"PROTOORIGIN_MCP_TOKEN":"${PROTOORIGIN_MCP_TOKEN}"}}}})
+        }
+        "vscode" => json!({
+            "servers":{"protoorigin":{"type":"stdio","command":bridge,"args":[],"env":{"PROTOORIGIN_MCP_TOKEN":"${input:protoorigin-token}"}}},
+            "inputs":[{"id":"protoorigin-token","type":"promptString","description":"ProtoOrigin MCP token","password":true}]
+        }),
+        _ => bail!("不支持的 MCP 客户端"),
+    };
+    Ok(serde_json::to_string_pretty(&config)?)
+}
+
 fn auto_account(instance: &str) -> String {
     format!("startup/{instance}")
 }
 
+fn open_startup_vault(root: &Path, instance: &str) -> Result<Vault> {
+    let saved =
+        Zeroizing::new(native::secret_get(&auto_account(instance))?.context("缺少本机解锁材料")?);
+    let bytes = Zeroizing::new(B64.decode(saved.as_bytes())?);
+    let key = bytes.as_slice().try_into().context("本机解锁材料无效")?;
+    Vault::open_key(root, instance, key)
+}
+
 impl Engine {
+    pub(crate) fn export_recovery(&self, path: &Path) -> Result<()> {
+        self.creation
+            .as_ref()
+            .context("请重新开始建库")?
+            .export_recovery(path)
+    }
+
     pub fn new(root: PathBuf) -> Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&root)?;
+        let mut directory = fs::DirBuilder::new();
+        #[cfg(unix)]
+        directory.mode(0o700);
+        directory.recursive(true).create(&root)?;
         let settings_path = root.join("device.json");
         let (mut settings, mut notice) = match fs::read(&settings_path) {
             Ok(raw) => match serde_json::from_slice::<DeviceSettings>(&raw) {
@@ -120,21 +174,19 @@ impl Engine {
         if let Some(instance) = settings.current.as_deref() {
             if settings.auto_instances.contains(instance)
                 && !settings.require_password
+                && vaults
+                    .iter()
+                    .any(|v| v["instance"] == instance && v["windows_hello"] == false)
                 && !native::screen_locked()
             {
-                let opened = (|| -> Result<Vault> {
-                    let saved = Zeroizing::new(
-                        native::secret_get(&auto_account(instance))?.context("缺少本机解锁材料")?,
-                    );
-                    let bytes = Zeroizing::new(B64.decode(saved.as_bytes())?);
-                    let key: [u8; 32] = bytes.as_slice().try_into().context("本机解锁材料无效")?;
-                    Vault::open_key(&root, instance, key)
-                })();
-                match opened {
+                match open_startup_vault(&root, instance) {
                     Ok(v) => vault = Some(v),
                     Err(_) => notice = Some("钥匙串未能解锁当前库，请输入主密码".into()),
                 }
             }
+        }
+        if let Some(vault) = vault.as_mut() {
+            vault.cleanup_trash(settings.preferences.trash_days, crate::vault::now())?;
         }
         Ok(Self {
             root,
@@ -148,7 +200,8 @@ impl Engine {
             startup_notice: notice,
         })
     }
-    pub fn activate(&mut self, vault: Vault) -> Result<()> {
+    pub fn activate(&mut self, mut vault: Vault) -> Result<()> {
+        vault.cleanup_trash(self.settings.preferences.trash_days, crate::vault::now())?;
         let mut next = self.settings.clone();
         next.current = Some(vault.instance.clone());
         next.require_password = false;
@@ -164,6 +217,7 @@ impl Engine {
         Ok(())
     }
     pub fn lock(&mut self) -> Result<()> {
+        self.record_operation("lock");
         // 先释放解密材料，再持久化“下次需验证”。磁盘异常也不能保留已解锁会话。
         self.vault = None;
         self.creation = None;
@@ -215,8 +269,24 @@ impl Engine {
         };
         grants::access(vault, token, tool, args, crate::vault::now())
     }
+    pub(crate) fn cleanup_trash(&mut self) -> Result<usize> {
+        match self.vault.as_mut() {
+            Some(vault) => {
+                vault.cleanup_trash(self.settings.preferences.trash_days, crate::vault::now())
+            }
+            None => Ok(0),
+        }
+    }
     pub(crate) fn activity(&mut self) {
         self.last_activity = Instant::now();
+    }
+    pub(crate) fn record_operation(&self, action: &str) {
+        if let Some(vault) = &self.vault {
+            if vault.record_operation(action).is_err() {
+                // 操作已完成，单独报告日志写入故障，避免让界面重试已生效的操作。
+                eprintln!("ProtoOrigin: operation audit write failed");
+            }
+        }
     }
     pub(crate) fn status(&self) -> Result<Value> {
         let mut p = serde_json::to_value(&self.settings.preferences)?;
@@ -231,15 +301,123 @@ impl Engine {
             .position(|v| v["instance"].as_str() == self.settings.current.as_deref());
         // 锁定页与侧栏都按本地序号切换，无需把真实库或副本标识发给界面。
         let mut status = json!({
-            "unlocked": self.vault.is_some(), "preferences": p, "notice": self.startup_notice,
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS, "unlocked": self.vault.is_some(), "preferences": p, "notice": self.startup_notice,
             "generation": self.generation, "vault_count": vaults.len(), "current_index": current_index,
+            "windows_hello": current_index.is_some_and(|i| vaults[i]["windows_hello"] == true),
         });
         if self.vault.is_some() {
-            status["bridge_path"] =
-                json!(std::env::current_exe()?.with_file_name("protoorigin-mcp"));
+            status["bridge_path"] = json!(mcp_bridge_path()?);
         }
         Ok(status)
     }
+    #[cfg(windows)]
+    pub(crate) fn hello_binding(&self) -> Result<String> {
+        let instance = self
+            .settings
+            .current
+            .as_deref()
+            .context("请选择一个本地库")?;
+        let path = crate::vault::db_path(&self.root, instance)?;
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='hello_binding'",
+                [],
+                |r| r.get(0),
+            )
+            .context("HELLO_INVALID_BINDING")?)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn finish_hello(
+        &mut self,
+        action: &str,
+        generation: u64,
+        screen_locked: bool,
+        credential: &str,
+        binding: String,
+    ) -> Result<Value> {
+        // 系统验证可等待任意时长。锁屏、换库或取消后，旧回调不得恢复会话。
+        if self.generation != generation || screen_locked {
+            bail!("HELLO_SESSION_CHANGED");
+        }
+        match action {
+            "create_hello" => {
+                let mut creation = Vault::prepare(credential)?;
+                creation.hello_binding = Some(binding);
+                let answer = json!({"recovery":creation.recovery()});
+                self.creation = Some(creation);
+                self.activity();
+                Ok(answer)
+            }
+            "restore_hello" => {
+                let restore = self.restore.take().context("请先选择并验证备份文件")?;
+                let vault = restore.finish_local(&self.root, Some(credential), Some(&binding))?;
+                self.activate(vault)?;
+                self.record_operation("backup_restore");
+                Ok(Value::Null)
+            }
+            "unlock_hello" => {
+                let instance = self
+                    .settings
+                    .current
+                    .as_deref()
+                    .context("请选择一个本地库")?;
+                let vault = Vault::open_local(&self.root, instance, credential, true)?;
+                self.activate(vault)?;
+                self.record_operation("unlock");
+                Ok(Value::Null)
+            }
+            _ => bail!("未知验证操作"),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn unlock_startup_hello(
+        engine: &std::sync::Mutex<Engine>,
+        verify: impl FnOnce() -> Result<()>,
+        screen_locked: impl Fn() -> bool,
+    ) -> Result<Value> {
+        let (instance, generation) = {
+            let state = engine
+                .lock()
+                .map_err(|_| anyhow::anyhow!("密钥库核心状态异常"))?;
+            let id = state
+                .settings
+                .current
+                .as_deref()
+                .context("STARTUP_HELLO_DISABLED")?;
+            if state.vault.is_some() || !state.settings.auto_instances.contains(id) {
+                bail!("STARTUP_HELLO_DISABLED");
+            }
+            if screen_locked() {
+                bail!("SCREEN_LOCKED");
+            }
+            (id.to_owned(), state.generation)
+        };
+        // 先用 Windows Hello 验证本人，再读取旧版已保存的启动凭据。
+        // 系统弹窗期间允许锁屏和切库；取消或过期的结果不能打开任何库。
+        verify()?;
+        let mut state = engine
+            .lock()
+            .map_err(|_| anyhow::anyhow!("密钥库核心状态异常"))?;
+        if state.generation != generation || screen_locked() {
+            bail!("HELLO_SESSION_CHANGED");
+        }
+        if !state.settings.auto_instances.contains(&instance) {
+            bail!("STARTUP_HELLO_DISABLED");
+        }
+        let vault =
+            open_startup_vault(&state.root, &instance).context("STARTUP_KEY_UNAVAILABLE")?;
+        state.activate(vault)?;
+        state.record_operation("unlock");
+        Ok(Value::Null)
+    }
+
     pub(crate) fn configure_startup(
         engine: &std::sync::Mutex<Engine>,
         args: &Value,
@@ -296,11 +474,17 @@ impl Engine {
             return Err(e);
         }
         state.settings = next;
+        state.record_operation("auto_unlock");
         Ok(Value::Null)
     }
     pub(crate) fn command(&mut self, action: &str, args: &Value) -> Result<Value> {
-        match action {
+        let result = match action {
             "status" => self.status(),
+            "operation_log" => self
+                .vault
+                .as_ref()
+                .context("请先解锁密钥库")?
+                .operation_log(),
             "item_templates" => Ok(crate::vault::item_templates()),
             "activity" => {
                 self.activity();
@@ -311,6 +495,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "cancel_setup" => {
+                self.generation = self.generation.wrapping_add(1);
                 self.creation = None;
                 self.restore = None;
                 Ok(Value::Null)
@@ -329,7 +514,7 @@ impl Engine {
             }
             "unlock" => {
                 if native::screen_locked() {
-                    bail!("请先解锁 macOS 屏幕");
+                    bail!("SCREEN_LOCKED");
                 }
                 let instance = self
                     .settings
@@ -352,13 +537,8 @@ impl Engine {
                 Ok(answer)
             }
             "create_finish" => {
-                let typed = arg(args, "recovery")?;
-                if self.creation.as_ref().context("请重新开始建库")?.recovery() != typed.trim()
-                {
-                    bail!("恢复密钥与刚生成的密钥不一致，请重新核对");
-                }
                 let creation = self.creation.take().context("请重新开始建库")?;
-                let v = creation.finish(&self.root, typed.trim())?;
+                let v = creation.finish(&self.root)?;
                 self.activate(v)?;
                 Ok(Value::Null)
             }
@@ -383,14 +563,29 @@ impl Engine {
                     || !["standard", "compact"].contains(&p.density.as_str())
                     || !(1..=60).contains(&p.idle_minutes)
                     || ![0, 10, 180, 1440].contains(&p.grant_minutes)
+                    || p.trash_days > 3650
                 {
                     bail!("显示或安全设置无效");
                 }
+                let trash_changed = p.trash_days != self.settings.preferences.trash_days;
                 let mut next = self.settings.clone();
                 next.preferences = p;
                 next.save(&self.root)?;
                 self.settings = next;
+                if trash_changed {
+                    self.cleanup_trash()?;
+                }
                 Ok(Value::Null)
+            }
+            "mcp_config" | "copy_mcp_config" => {
+                self.vault.as_ref().context("请先解锁密钥库")?;
+                let text = mcp_config(arg(args, "client")?, &mcp_bridge_path()?)?;
+                if action == "copy_mcp_config" {
+                    native::copy(&text)?;
+                    Ok(Value::Null)
+                } else {
+                    Ok(json!(text))
+                }
             }
             "mcp_list" | "mcp_issue" | "mcp_revoke" | "audit" | "audit_clear" => {
                 let result =
@@ -429,9 +624,38 @@ impl Engine {
                 .as_mut()
                 .context("请先解锁密钥库")?
                 .command(action, args),
+        };
+        if result.is_ok()
+            && matches!(
+                action,
+                "unlock"
+                    | "create_finish"
+                    | "backup_restore"
+                    | "save"
+                    | "trash"
+                    | "trash_delete"
+                    | "trash_empty"
+                    | "category_save"
+                    | "category_delete"
+                    | "change_password"
+                    | "preferences"
+                    | "mcp_issue"
+                    | "mcp_revoke"
+                    | "audit_clear"
+            )
+        {
+            let operation = match action {
+                "trash" if args["trashed"] == false => "trash_restore",
+                _ => action,
+            };
+            self.record_operation(operation);
         }
+        result
     }
 }
 
+#[cfg(test)]
+#[path = "state/activity_tests.rs"]
+mod activity_tests;
 #[cfg(test)]
 mod tests;

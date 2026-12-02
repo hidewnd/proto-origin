@@ -2,8 +2,7 @@ use super::*;
 
 fn new_unlocked(root: &Path) -> Result<Engine> {
     let creation = Vault::prepare("qa-only-master-password")?;
-    let recovery = Zeroizing::new(creation.recovery().to_owned());
-    let vault = creation.finish(root, &recovery)?;
+    let vault = creation.finish(root)?;
     let mut engine = Engine::new(root.to_owned())?;
     engine.activate(vault)?;
     Ok(engine)
@@ -19,8 +18,7 @@ fn vault_switcher_exposes_only_numbered_choices_before_and_after_unlock() -> Res
     let mut engine = new_unlocked(root.path())?;
     let first = engine.vault.as_ref().unwrap().instance.clone();
     let second = Vault::prepare("other-qa-only-password")?;
-    let recovery = Zeroizing::new(second.recovery().to_owned());
-    engine.activate(second.finish(root.path(), &recovery)?)?;
+    engine.activate(second.finish(root.path())?)?;
     let opened = engine.status()?;
     let second_index = opened["current_index"].as_u64().unwrap();
     let catalog = Vault::catalog(root.path())?;
@@ -46,7 +44,7 @@ fn vault_switcher_exposes_only_numbered_choices_before_and_after_unlock() -> Res
     assert!(opened["bridge_path"]
         .as_str()
         .unwrap()
-        .ends_with("protoorigin-mcp"));
+        .ends_with(&format!("protoorigin-mcp{}", std::env::consts::EXE_SUFFIX)));
     assert!(engine.command("select", &json!({"index": 2})).is_err());
     assert_eq!(engine.status()?["current_index"], second_index);
     engine.command("select", &json!({"index": first_index}))?;
@@ -246,5 +244,366 @@ fn native_auto_unlock_keychain_lifecycle_qa() -> Result<()> {
     drop(engine);
     assert!(Engine::new(root.clone())?.vault.is_none());
     fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn hello_vault_requires_its_local_method_and_moves_with_recovery() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut engine = Engine::new(root.path().to_owned())?;
+    // 这里模拟系统已验证并解封的随机凭据；原生 Hello 的验证界面只能在 Windows 上操作。
+    let credential = "synthetic-high-entropy-local-credential";
+    let binding = "synthetic-local-only-Hello-ciphertext";
+    let generation = engine.generation;
+    assert!(engine
+        .finish_hello("create_hello", generation, true, credential, binding.into())
+        .is_err());
+    assert!(engine.creation.is_none());
+    let result = engine.finish_hello(
+        "create_hello",
+        generation,
+        false,
+        credential,
+        binding.into(),
+    )?;
+    let recovery = result["recovery"].as_str().unwrap();
+    assert!(Vault::catalog(root.path())?.is_empty());
+    engine.command("create_finish", &json!({"recovery":recovery}))?;
+    assert_eq!(engine.status()?["windows_hello"], true);
+    let id = engine.command("save", &json!({"item":{"kind":"token","name":"Hello QA","fields":[{"id":"token","label":"Token","mode":"secret","value":"test only"}]}}))?;
+    let backup = root.path().join("hello.pobackup");
+    engine.vault.as_ref().unwrap().backup(&backup)?;
+    let bytes = fs::read_to_string(&backup)?;
+    assert_eq!(serde_json::from_str::<Value>(&bytes)?["format"], 1);
+    for local in [credential, binding, recovery] {
+        assert!(!bytes.contains(local));
+    }
+    engine.lock()?;
+    let mut engine = Engine::new(root.path().to_owned())?;
+    assert!(engine.vault.is_none());
+    assert_eq!(engine.status()?["windows_hello"], true);
+    assert!(engine
+        .command("unlock", &json!({"password":credential}))
+        .is_err());
+    let generation = engine.generation;
+    assert!(engine
+        .finish_hello("unlock_hello", generation, false, "wrong", binding.into())
+        .is_err());
+    engine.command("cancel_setup", &json!({}))?;
+    assert!(engine
+        .finish_hello(
+            "unlock_hello",
+            generation,
+            false,
+            credential,
+            binding.into()
+        )
+        .is_err());
+    assert!(engine.vault.is_none());
+    engine.finish_hello(
+        "unlock_hello",
+        engine.generation,
+        false,
+        credential,
+        binding.into(),
+    )?;
+    assert_eq!(
+        engine.command("detail", &json!({"id":id["id"]}))?["name"],
+        "Hello QA"
+    );
+
+    let next_machine = tempfile::tempdir()?;
+    let mut next = Engine::new(next_machine.path().to_owned())?;
+    next.restore = Some(Restore::preview(&backup, recovery, true)?);
+    next.finish_hello(
+        "restore_hello",
+        next.generation,
+        false,
+        "new-local-secret",
+        "new-device-binding".into(),
+    )?;
+    assert_eq!(next.status()?["windows_hello"], true);
+    assert_eq!(
+        next.command("detail", &json!({"id":id["id"]}))?["name"],
+        "Hello QA"
+    );
+    next.lock()?;
+    assert!(next
+        .finish_hello(
+            "unlock_hello",
+            next.generation,
+            false,
+            credential,
+            binding.into()
+        )
+        .is_err());
+    next.finish_hello(
+        "unlock_hello",
+        next.generation,
+        false,
+        "new-local-secret",
+        "new-device-binding".into(),
+    )?;
+    let password_copy = Restore::preview(&backup, recovery, true)?
+        .finish(next_machine.path(), Some("new-master-password"))?;
+    assert!(Vault::open(
+        next_machine.path(),
+        &password_copy.instance,
+        "new-master-password"
+    )
+    .is_ok());
+    Ok(())
+}
+
+#[test]
+fn startup_pin_rechecks_the_switch_and_session_after_hello() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut state = new_unlocked(root.path())?;
+    let instance = state.vault.as_ref().unwrap().instance.clone();
+    state.lock()?;
+    let engine = std::sync::Mutex::new(state);
+    let disabled =
+        Engine::unlock_startup_hello(&engine, || panic!("开关未关闭时不应弹出 Hello"), || false);
+    assert_eq!(disabled.unwrap_err().to_string(), "STARTUP_HELLO_DISABLED");
+    engine
+        .lock()
+        .unwrap()
+        .settings
+        .auto_instances
+        .insert(instance.clone());
+    let cancelled = Engine::unlock_startup_hello(&engine, || bail!("HELLO_CANCELLED"), || false);
+    assert_eq!(cancelled.unwrap_err().to_string(), "HELLO_CANCELLED");
+    let locked = Engine::unlock_startup_hello(&engine, || engine.lock().unwrap().lock(), || false);
+    assert_eq!(locked.unwrap_err().to_string(), "HELLO_SESSION_CHANGED");
+    let switched_off = Engine::unlock_startup_hello(
+        &engine,
+        || {
+            engine
+                .lock()
+                .unwrap()
+                .settings
+                .auto_instances
+                .remove(&instance);
+            Ok(())
+        },
+        || false,
+    );
+    assert_eq!(
+        switched_off.unwrap_err().to_string(),
+        "STARTUP_HELLO_DISABLED"
+    );
+    assert!(engine.lock().unwrap().vault.is_none());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "需要独立的新 PROTOORIGIN_HOME 临时目录，使用真实 Windows DPAPI 和模拟成功的 Hello 验证"]
+fn previous_version_saved_key_unlocks_the_password_vault_after_hello() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("PROTOORIGIN_HOME").context("需要隔离的测试目录")?);
+    anyhow::ensure!(root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.starts_with("protoorigin-pin-qa-")));
+    fs::create_dir(&root)?; // 必须是本次新建目录，避免读写任何已有库。
+    let mut old = new_unlocked(&root)?;
+    let vault = old.vault.as_ref().unwrap();
+    let instance = vault.instance.clone();
+    let account = auto_account(&instance);
+    // 重建 0.2.2/0.2.3 的磁盘状态：原库、DPAPI 启动凭据和已关闭的开关。
+    native::secret_set(&account, &Zeroizing::new(B64.encode(vault.key.as_ref())))?;
+    old.settings.auto_instances.insert(instance.clone());
+    old.lock()?;
+    drop(old);
+
+    let engine = std::sync::Mutex::new(Engine::new(root.clone())?);
+    let status = engine.lock().unwrap().status()?;
+    assert_eq!(status["unlocked"], false);
+    assert_eq!(status["windows_hello"], false);
+    assert_eq!(status["preferences"]["verify_start"], false);
+    Engine::unlock_startup_hello(&engine, || Ok(()), || false)?;
+    assert_eq!(
+        engine.lock().unwrap().vault.as_ref().unwrap().instance,
+        instance
+    );
+    engine.lock().unwrap().lock()?;
+    native::secret_delete(&account)?;
+    let missing = Engine::unlock_startup_hello(&engine, || Ok(()), || false);
+    assert_eq!(missing.unwrap_err().to_string(), "STARTUP_KEY_UNAVAILABLE");
+    assert!(engine.lock().unwrap().vault.is_none());
+    assert!(Vault::open(&root, &instance, "qa-only-master-password").is_ok());
+    Ok(())
+}
+
+#[test]
+fn creation_finishes_after_save_confirmation_without_retyping_key() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut engine = Engine::new(root.path().to_path_buf())?;
+    engine.command(
+        "create_prepare",
+        &json!({"password":"creation-test-password", "confirm":"creation-test-password"}),
+    )?;
+    engine.command("create_finish", &json!({}))?;
+    assert!(engine.vault.is_some());
+    engine.command("cancel_setup", &json!({}))?;
+    assert!(engine.command("create_finish", &json!({})).is_err());
+    Ok(())
+}
+
+#[test]
+fn trash_preferences_persist_and_validate_retention_days() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut engine = Engine::new(root.path().to_owned())?;
+    assert_eq!(engine.status()?["preferences"]["trash_days"], 30);
+    engine.command("preferences", &json!({"trash_days":90}))?;
+    assert_eq!(
+        Engine::new(root.path().to_owned())?.status()?["preferences"]["trash_days"],
+        90
+    );
+    for days in [json!(-1), json!(3651), json!("30"), Value::Null] {
+        assert!(engine
+            .command("preferences", &json!({"trash_days":days}))
+            .is_err());
+        assert_eq!(engine.status()?["preferences"]["trash_days"], 90);
+    }
+    engine.command("preferences", &json!({"trash_days":0}))?;
+    assert_eq!(engine.status()?["preferences"]["trash_days"], 0);
+    Ok(())
+}
+
+#[test]
+fn mcp_client_configs_share_the_bridge_path_and_use_secret_input_for_vscode() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut engine = new_unlocked(root.path())?;
+    let generic: Value = serde_json::from_str(
+        engine
+            .command("mcp_config", &json!({"client":"generic"}))?
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(
+        generic["mcpServers"]["protoorigin"]["command"],
+        engine.status()?["bridge_path"]
+    );
+    assert!(generic["mcpServers"]["protoorigin"].get("env").is_none());
+    let vscode: Value = serde_json::from_str(
+        engine
+            .command("mcp_config", &json!({"client":"vscode"}))?
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(
+        vscode["servers"]["protoorigin"]["command"],
+        generic["mcpServers"]["protoorigin"]["command"]
+    );
+    assert_eq!(vscode["servers"]["protoorigin"]["type"], "stdio");
+    assert_eq!(
+        vscode["servers"]["protoorigin"]["env"]["PROTOORIGIN_MCP_TOKEN"],
+        "${input:protoorigin-token}"
+    );
+    assert_eq!(vscode["inputs"][0]["password"], true);
+    assert_eq!(vscode["inputs"][0]["id"], "protoorigin-token");
+    for (client, token) in [
+        ("cursor", "${env:PROTOORIGIN_MCP_TOKEN}"),
+        ("claude", "${PROTOORIGIN_MCP_TOKEN}"),
+    ] {
+        let text = engine.command("mcp_config", &json!({"client":client}))?;
+        let config: Value = serde_json::from_str(text.as_str().unwrap())?;
+        assert_eq!(
+            config["mcpServers"]["protoorigin"]["command"],
+            engine.status()?["bridge_path"]
+        );
+        assert_eq!(
+            config["mcpServers"]["protoorigin"]["env"]["PROTOORIGIN_MCP_TOKEN"],
+            token
+        );
+    }
+    let opencode: Value = serde_json::from_str(
+        engine
+            .command("mcp_config", &json!({"client":"opencode"}))?
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(opencode["mcp"]["servers"]["protoorigin"]["type"], "local");
+    assert_eq!(
+        opencode["mcp"]["servers"]["protoorigin"]["command"],
+        json!([engine.status()?["bridge_path"]])
+    );
+    assert_eq!(
+        opencode["mcp"]["servers"]["protoorigin"]["environment"]["PROTOORIGIN_MCP_TOKEN"],
+        "{env:PROTOORIGIN_MCP_TOKEN}"
+    );
+    let cherry: Value = serde_json::from_str(
+        engine
+            .command("mcp_config", &json!({"client":"cherry"}))?
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(cherry, generic);
+    let codex = engine.command("mcp_config", &json!({"client":"codex"}))?;
+    assert!(codex
+        .as_str()
+        .unwrap()
+        .starts_with("[mcp_servers.protoorigin]\n"));
+    assert!(codex
+        .as_str()
+        .unwrap()
+        .contains("env_vars = [\"PROTOORIGIN_MCP_TOKEN\"]"));
+    assert!(engine
+        .command("mcp_config", &json!({"client":"unsupported"}))
+        .is_err());
+    assert!(engine
+        .command("copy_mcp_config", &json!({"client":"unsupported"}))
+        .is_err());
+    engine.lock()?;
+    assert!(engine
+        .command("mcp_config", &json!({"client":"generic"}))
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn mcp_config_preserves_platform_paths_and_only_exports_token_references() -> Result<()> {
+    for (bridge, command) in [
+        (
+            "/Applications/Proto Origin 密钥.app/Contents/MacOS/protoorigin-mcp",
+            r#"command = "/Applications/Proto Origin 密钥.app/Contents/MacOS/protoorigin-mcp""#,
+        ),
+        (
+            r"C:\应用\Proto Origin\protoorigin-mcp.exe",
+            r#"command = "C:\\应用\\Proto Origin\\protoorigin-mcp.exe""#,
+        ),
+        (
+            "/tmp/quoted \"program\"/line\n\t/protoorigin-mcp",
+            r#"command = "/tmp/quoted \"program\"/line\n\t/protoorigin-mcp""#,
+        ),
+    ] {
+        let codex = mcp_config("codex", bridge)?;
+        assert_eq!(codex.lines().nth(1), Some(command));
+        assert_eq!(
+            codex.lines().nth(3),
+            Some("env_vars = [\"PROTOORIGIN_MCP_TOKEN\"]")
+        );
+        for client in ["generic", "cherry", "cursor", "claude", "vscode"] {
+            let text = mcp_config(client, bridge)?;
+            let value: Value = serde_json::from_str(&text)?;
+            let servers = if client == "vscode" {
+                &value["servers"]
+            } else {
+                &value["mcpServers"]
+            };
+            assert_eq!(servers["protoorigin"]["command"], bridge);
+            assert_eq!(servers["protoorigin"]["args"], json!([]));
+        }
+    }
+    let bridge = r"C:\应用\Proto Origin\protoorigin-mcp.exe";
+    let opencode: Value = serde_json::from_str(&mcp_config("opencode", bridge)?)?;
+    assert_eq!(
+        opencode["mcp"]["servers"]["protoorigin"]["command"],
+        json!([bridge])
+    );
+    let cursor: Value = serde_json::from_str(&mcp_config("cursor", bridge)?)?;
+    assert_eq!(cursor["mcpServers"]["protoorigin"]["type"], "stdio");
+    assert!(mcp_config("unsupported", "/tmp/protoorigin-mcp").is_err());
     Ok(())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "protoorigin"
-version = "0.2.2"
+version = "0.3.1"
 edition = "2021"
 default-run = "protoorigin"
 
@@ -41,3 +41,7 @@ tempfile = "3"
 
 [profile.release]
 strip = true
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }

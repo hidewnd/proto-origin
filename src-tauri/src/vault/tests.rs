@@ -4,7 +4,7 @@ fn setup() -> Result<(PathBuf, Vault, String)> {
     let root = std::env::temp_dir().join(format!("protoorigin-vault-test-{}", uuid()));
     let creation = Vault::prepare("fixture-password")?;
     let recovery = creation.recovery().to_owned();
-    let vault = creation.finish(&root, &recovery)?;
+    let vault = creation.finish(&root)?;
     Ok((root, vault, recovery))
 }
 fn token(name: &str, secret: &str) -> Value {
@@ -255,10 +255,9 @@ fn remote_page_is_atomic_preserves_pending_and_trash_removes_grants() -> Result<
 }
 
 #[test]
-fn invalid_setup_parameters_do_not_publish_vault() -> Result<()> {
+fn preparation_and_invalid_parameters_do_not_publish_vault() -> Result<()> {
     let root = std::env::temp_dir().join(format!("protoorigin-invalid-{}", uuid()));
-    let creation = Vault::prepare("password")?;
-    assert!(creation.finish(&root, "wrong-recovery").is_err());
+    Vault::prepare("password")?;
     assert!(Vault::catalog(&root)?.is_empty());
     assert!(Vault::open(&root, "../outside", "x").is_err());
     assert!(Vault::prepare("").is_err());
@@ -270,7 +269,7 @@ fn backup_authenticates_both_wraps_whichever_credential_is_used() -> Result<()> 
     let root = tempfile::tempdir()?;
     let creation = Vault::prepare("backup-original-password")?;
     let recovery = Zeroizing::new(creation.recovery().to_owned());
-    let mut vault = creation.finish(root.path(), &recovery)?;
+    let mut vault = creation.finish(root.path())?;
     let id = save(
         &mut vault,
         token("backup-wrap-fixture", "backup-wrap-test-only"),
@@ -284,8 +283,7 @@ fn backup_authenticates_both_wraps_whichever_credential_is_used() -> Result<()> 
     let original_catalog = Vault::catalog(root.path())?;
 
     let donor_setup = Vault::prepare("unrelated-donor-password")?;
-    let donor_recovery = Zeroizing::new(donor_setup.recovery().to_owned());
-    let donor = donor_setup.finish(&root.path().join("donor"), &donor_recovery)?;
+    let donor = donor_setup.finish(&root.path().join("donor"))?;
     let donor_password: Value = serde_json::from_str(&meta(&donor.conn, "password_wrap")?)?;
     let donor_recovery: Value = serde_json::from_str(&meta(&donor.conn, "recovery_wrap")?)?;
 
@@ -333,5 +331,163 @@ fn backup_authenticates_both_wraps_whichever_credential_is_used() -> Result<()> 
     assert!(Restore::preview(&backup, &recovery, true)?
         .finish(root.path(), Some("recovered-wrap-password"))
         .is_ok());
+    Ok(())
+}
+
+#[test]
+fn recovery_credential_export_restores_matching_backup_and_rejects_invalid_files() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let creation = Vault::prepare("recovery-file-test-password")?;
+    let key_file = root.path().join("recovery.pokey");
+    creation.export_recovery(&key_file)?;
+    creation.export_recovery(&key_file)?;
+    assert!(creation
+        .export_recovery(&root.path().join("missing/key.pokey"))
+        .is_err());
+    let mut vault = creation.finish(&root.path().join("source"))?;
+    let item_id = save(&mut vault, token("Recovered item", "recovery-file-secret"))?;
+    let backup = root.path().join("source.pobackup");
+    vault.backup(&backup)?;
+    let restored = Restore::preview_recovery_file(&backup, &key_file)?
+        .finish(&root.path().join("restored"), Some("new-recovery-password"))?;
+    assert_eq!(restored.id, vault.id);
+    assert_eq!(
+        restored.field(&item_id, "token")?,
+        Some("recovery-file-secret".into())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&key_file)?.permissions().mode() & 0o777, 0o600);
+    }
+    let bytes = Zeroizing::new(fs::read(&key_file)?);
+    let mut credential: Value = serde_json::from_slice(&bytes)?;
+    credential["vault_id"] = json!(uuid());
+    fs::write(&key_file, serde_json::to_vec(&credential)?)?;
+    assert!(Restore::preview_recovery_file(&backup, &key_file).is_err());
+    credential["vault_id"] = json!(vault.id);
+    credential["format"] = json!(99);
+    fs::write(&key_file, serde_json::to_vec(&credential)?)?;
+    assert!(Restore::preview_recovery_file(&backup, &key_file).is_err());
+    credential["format"] = json!(1);
+    credential["recovery"] = json!("invalid");
+    fs::write(&key_file, serde_json::to_vec(&credential)?)?;
+    assert!(Restore::preview_recovery_file(&backup, &key_file).is_err());
+    fs::write(&key_file, b"invalid JSON")?;
+    assert!(Restore::preview_recovery_file(&backup, &key_file).is_err());
+    assert!(Restore::preview_recovery_file(&backup, &root.path().join("missing.pokey")).is_err());
+    Ok(())
+}
+
+#[test]
+fn trash_permanent_delete_and_empty_keep_active_items() -> Result<()> {
+    let (root, mut v, _) = setup()?;
+    let active = save(&mut v, token("active", "active-secret"))?;
+    let deleted = save(&mut v, token("deleted", "deleted-secret"))?;
+    assert!(v.command("trash_delete", &json!({"id":active})).is_err());
+    v.command("trash", &json!({"id":deleted,"trashed":true}))?;
+    assert!(v.item(&deleted)?.trashed_at.is_some());
+    assert_eq!(
+        v.command("trash_delete", &json!({"id":deleted}))?["removed"],
+        1
+    );
+    assert!(v.item(&deleted).is_err());
+    let (_, body, _) = v
+        .all_records()?
+        .into_iter()
+        .find(|(id, _, _)| id == &deleted)
+        .unwrap();
+    assert_eq!(
+        v.decode_record(&deleted, &body)?,
+        json!({"type":"deleted","data":{"id":deleted}})
+    );
+    assert!(v
+        .command("trash", &json!({"id":deleted,"trashed":false}))
+        .is_err());
+    let other = save(&mut v, token("other", "other-secret"))?;
+    v.command("trash", &json!({"id":other,"trashed":true}))?;
+    assert_eq!(v.command("trash_empty", &json!({}))?["removed"], 1);
+    assert_eq!(v.command("trash_empty", &json!({}))?["removed"], 0);
+    assert!(v.item(&active).is_ok());
+    assert!(v.item(&other).is_err());
+    let backup = root.join("with-deletions.backup");
+    v.backup(&backup)?;
+    let preview = Restore::preview(&backup, "fixture-password", false)?;
+    assert_eq!(preview.summary()["active"], 1);
+    assert_eq!(preview.summary()["trashed"], 0);
+    let restored = preview.finish(&root.join("restored"), None)?;
+    assert!(restored.item(&active).is_ok());
+    assert!(restored.item(&deleted).is_err());
+    assert!(restored.item(&other).is_err());
+    drop(restored);
+    drop(v);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn trash_retention_preserves_legacy_items_and_deletion_survives_remote_edits() -> Result<()> {
+    let (root, mut v, _) = setup()?;
+    let id = save(&mut v, token("retention", "expired-secret"))?;
+    v.command("trash", &json!({"id":id,"trashed":true}))?;
+    let at = v.item(&id)?.trashed_at.unwrap();
+    assert_eq!(v.cleanup_trash(0, at + 100 * 86400)?, 0);
+    assert_eq!(v.cleanup_trash(30, at + 30 * 86400 - 1)?, 0);
+    let stale = remote(&v, &id, 4)?;
+    set_meta(
+        &v.conn,
+        "sync_inflight",
+        &json!({"id":id,"body":stale.body,"op":uuid(),"base":0}).to_string(),
+    )?;
+    set_meta(&v.conn, "relay_url", "https://qa.invalid")?;
+    assert_eq!(v.cleanup_trash(30, at + 30 * 86400)?, 1);
+    let inflight: i64 = v.conn.query_row(
+        "SELECT count(*) FROM meta WHERE key='sync_inflight'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(inflight, 0);
+    assert_eq!(v.cleanup_trash(30, at + 30 * 86400)?, 0);
+    let expired_logs: i64 = v.conn.query_row(
+        "SELECT count(*) FROM operation_audit WHERE action='trash_expire'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(expired_logs, 1);
+    v.apply_remote(&[stale], "4")?;
+    assert!(v.item(&id).is_err());
+    let body: String = v
+        .conn
+        .query_row("SELECT body FROM records WHERE id=?1", [&id], |r| r.get(0))?;
+    assert_eq!(v.decode_record(&id, &body)?["type"], "deleted");
+    let queued: i64 = v.conn.query_row(
+        "SELECT count(*) FROM pending WHERE record_id=?1",
+        [&id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(queued, 1);
+    let deletion = remote(&v, &id, 5)?;
+    v.apply_remote(&[deletion], "5")?;
+    assert!(v.item(&id).is_err());
+    let queued: i64 = v.conn.query_row(
+        "SELECT count(*) FROM pending WHERE record_id=?1",
+        [&id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(queued, 0);
+
+    let legacy = save(&mut v, token("legacy", "legacy-secret"))?;
+    let mut item = v.item(&legacy)?;
+    item.trashed = true;
+    item.trashed_at = None;
+    let tx = v.conn.transaction()?;
+    write_record(&tx, &v.key, &v.id, &legacy, &Record::Item(item))?;
+    tx.commit()?;
+    assert_eq!(v.cleanup_trash(30, at + 100 * 86400)?, 0);
+    assert_eq!(v.item(&legacy)?.trashed_at, Some(at + 100 * 86400));
+    v.command("trash", &json!({"id":legacy,"trashed":false}))?;
+    assert!(v.item(&legacy)?.trashed_at.is_none());
+    drop(v);
+    fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -295,8 +295,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("protoorigin-grants-{}", random()));
         std::fs::create_dir_all(&root)?;
         let setup = Vault::prepare("test-only-long-password")?;
-        let recovery = setup.recovery().to_owned();
-        let mut v = setup.finish(&root, &recovery)?;
+
+        let mut v = setup.finish(&root)?;
         init(&v.conn)?;
         let saved = v.command("save", &json!({"item":{"kind":"token","name":"PRIVATE-NAME-FIXTURE","notes":"PRIVATE-NOTES-FIXTURE","fields":[{"id":"token","label":"Token","mode":"secret","value":"TEST-SECRET-ONLY"},{"id":"service","label":"Service","mode":"text","value":""},{"id":"url","label":"URL","mode":"text","value":null}]}}))?;
         let id = saved["id"].as_str().unwrap();

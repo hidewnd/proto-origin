@@ -13,8 +13,8 @@ fn field(id: &str, value: &str) -> Value {
 fn setup() -> Result<(tempfile::TempDir, Vault)> {
     let root = tempfile::tempdir()?;
     let creation = Vault::prepare("template-fixture")?;
-    let recovery = creation.recovery().to_owned();
-    let vault = creation.finish(root.path(), &recovery)?;
+
+    let vault = creation.finish(root.path())?;
     Ok((root, vault))
 }
 fn save(v: &mut Vault, item: Value) -> Result<String> {

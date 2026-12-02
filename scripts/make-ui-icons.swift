@@ -7,7 +7,7 @@ try FileManager.default.createDirectory(at: directory, withIntermediateDirectori
 let symbols = [
     "all":"square.3.layers.3d", "uncategorized":"tray", "trash":"trash",
     "folder":"folder", "plus":"plus", "sync":"laptopcomputer", "mcp":"point.3.connected.trianglepath.dotted",
-    "backup":"arrow.counterclockwise", "settings":"gearshape", "lock":"lock",
+    "backup":"arrow.counterclockwise", "settings":"gearshape", "about":"info.circle", "lock":"lock",
     "search":"magnifyingglass", "right":"chevron.right", "down":"chevron.down", "back":"chevron.left",
     "eye":"eye", "eye-off":"eye.slash", "copy":"doc.on.doc", "edit":"pencil",
     "login":"person", "totp":"checkmark.shield", "recovery":"ellipsis.rectangle",

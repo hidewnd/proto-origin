@@ -583,6 +583,21 @@ button .glyph {
   color: var(--ink);
 }
 
+.recovery-save {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.recovery-save .recovery {
+  flex: 1;
+  min-width: 0;
+}
+
+.recovery-save button {
+  flex-shrink: 0;
+}
+
 .recovery {
   font:
     14px/1.85 ui-monospace,
@@ -2467,6 +2482,23 @@ body.dark .panel {
 .settings-panel {
   padding: 20px 24px 12px;
 }
+
+.trash-empty, .retention-controls, .about-brand, .about-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.trash-empty { white-space: nowrap; }
+.retention-controls input[type="number"] { width: 82px; }
+.about-brand { gap: 14px; }
+.about-brand h2 { font-size: 23px; margin: 0; }
+.about-brand p { margin: 3px 0 0; color: var(--muted); }
+.about-meta { gap: 48px; margin: 20px 0 0; padding-top: 15px; border-top: 1px solid var(--line); }
+.about-meta dt, .operation-list time { color: var(--muted); font-size: 12px; }
+.about-meta dd { margin: 3px 0 0; font-weight: 600; }
+.operation-list { margin: 0; padding: 0; list-style: none; }
+.operation-list li { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 11px 0; border-top: 1px solid var(--line); }
 
 .settings-section-head {
   display: flex;

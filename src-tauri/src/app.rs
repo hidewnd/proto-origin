@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex, MutexGuard,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
@@ -40,12 +40,24 @@ fn background_sync(
     thread::spawn(move || {
         let mut delay = Duration::from_secs(1);
         let mut failures = 0_u32;
+        let mut last_trash_cleanup = Instant::now();
         loop {
             if matches!(
                 signals.recv_timeout(delay),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             ) {
                 break;
+            }
+            // 全库解密扫描按小时执行，解锁和调整保留期会单独立即清理。
+            if last_trash_cleanup.elapsed() >= Duration::from_secs(3600) {
+                match guard(&engine).and_then(|mut state| state.cleanup_trash()) {
+                    Ok(removed) if removed > 0 => {
+                        let _ = app.emit("changed", ());
+                    }
+                    Ok(_) => {}
+                    Err(_) => eprintln!("ProtoOrigin: trash cleanup failed"),
+                }
+                last_trash_cleanup = Instant::now();
             }
             let Ok(status) = sync.command(&engine, "sync_status", &json!({})) else {
                 delay = Duration::from_secs(30);
@@ -107,6 +119,34 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
             }
             Value::Null
         }
+        #[cfg(windows)]
+        "create_hello" | "restore_hello" | "unlock_hello" => {
+            if native::screen_locked() {
+                bail!("SCREEN_LOCKED");
+            }
+            let existing = match action {
+                "unlock_hello" => Some(guard(&runtime.engine)?.hello_binding()?),
+                "restore_hello" if guard(&runtime.engine)?.restore.is_none() => {
+                    bail!("请先选择并验证备份文件")
+                }
+                _ => None,
+            };
+            let (credential, binding) = native::hello_credential(app, existing.as_deref())?;
+            guard(&runtime.engine)?.finish_hello(
+                action,
+                generation,
+                native::screen_locked(),
+                &credential,
+                binding,
+            )?
+        }
+        #[cfg(windows)]
+        "unlock_startup_hello" => Engine::unlock_startup_hello(
+            &runtime.engine,
+            // 对一次性随机值执行 Hello 私钥解封，成功才使用本机已有的自动解锁设置。
+            || native::hello_credential(app, None).map(drop),
+            native::screen_locked,
+        )?,
         "auto_unlock" => Engine::configure_startup(&runtime.engine, args)?,
         "network_online" => {
             let _ = runtime.wake.try_send(());
@@ -116,6 +156,22 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
         | "pair_start" | "pair_status" | "pair_requests" | "pair_decide" | "pair_claim"
         | "pair_cancel" | "conflicts" | "conflict_field" | "resolve" => {
             runtime.sync.command(&runtime.engine, action, args)?
+        }
+        "recovery_export" => {
+            let path = rfd::FileDialog::new()
+                .set_title("保存恢复密钥凭证 / Save recovery key credential")
+                .add_filter("ProtoOrigin recovery key", &["pokey"])
+                .set_file_name("ProtoOrigin-recovery.pokey")
+                .save_file();
+            let Some(path) = path else {
+                return Ok(Value::Null);
+            };
+            let state = guard(&runtime.engine)?;
+            if state.generation != generation || native::screen_locked() {
+                bail!("会话已更改，请重新导出恢复密钥凭证");
+            }
+            state.export_recovery(&path)?;
+            json!({"path":path})
         }
         "backup_export" => {
             {
@@ -141,9 +197,22 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
                 .as_ref()
                 .context("请先解锁密钥库")?
                 .backup(&path)?;
+            state.record_operation("backup_export");
             json!({"path":path,"exported_at":at})
         }
         "backup_preview" => {
+            let recovery_file = if args["recovery_file"] == true {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("选择恢复密钥凭证 / Choose recovery key credential")
+                    .add_filter("ProtoOrigin recovery key", &["pokey"])
+                    .pick_file()
+                else {
+                    return Ok(Value::Null);
+                };
+                Some(path)
+            } else {
+                None
+            };
             let path = rfd::FileDialog::new()
                 .set_title("选择加密备份 / Choose backup")
                 .add_filter("ProtoOrigin", &["pobackup", "json"])
@@ -151,11 +220,14 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
             let Some(path) = path else {
                 return Ok(Value::Null);
             };
-            let restore = Restore::preview(
-                &path,
-                args["credential"].as_str().context("缺少备份凭据")?,
-                args["recovery"].as_bool().context("缺少恢复方式")?,
-            )?;
+            let restore = match recovery_file {
+                Some(credential) => Restore::preview_recovery_file(&path, &credential)?,
+                None => Restore::preview(
+                    &path,
+                    args["credential"].as_str().context("缺少备份凭据")?,
+                    args["recovery"].as_bool().context("缺少恢复方式")?,
+                )?,
+            };
             let summary = restore.summary();
             let mut state = guard(&runtime.engine)?;
             if state.generation != generation || native::screen_locked() {
@@ -174,10 +246,15 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
         action,
         "save"
             | "trash"
+            | "trash_delete"
+            | "trash_empty"
             | "category_save"
             | "category_delete"
             | "resolve"
             | "unlock"
+            | "unlock_startup_hello"
+            | "unlock_hello"
+            | "restore_hello"
             | "sync_bind"
             | "pair_claim"
     ) {
@@ -192,7 +269,10 @@ async fn dispatch(
     action: String,
     args: Value,
 ) -> std::result::Result<Value, String> {
-    if matches!(action.as_str(), "copy" | "copy_token") {
+    if matches!(
+        action.as_str(),
+        "copy" | "copy_token" | "copy_mcp_config" | "locked_view_ready"
+    ) {
         // 剪贴板访问在主线程内完成，锁屏不必等待持锁线程同步切回主线程。
         let (send, recv) = tauri::async_runtime::channel(1);
         let handle = app.clone();
@@ -215,9 +295,36 @@ async fn dispatch(
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    let context = {
+        let mut context = context;
+        match native::app_root().and_then(|root| crate::paths::portable::prepare(&root)) {
+            Ok(()) => {}
+            Err(error) => {
+                rfd::MessageDialog::new()
+                    .set_title("ProtoOrigin 无法打开数据目录")
+                    .set_description(format!("{error:#}"))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                return;
+            }
+        }
+        for window in &mut context.config_mut().app.windows {
+            // 配置中的 data_directory 只接受相对 AppLocalData 的路径，改由 builder 传绝对路径。
+            window.create = false;
+        }
+        context
+    };
     let app = tauri::Builder::default()
         .setup(|app| {
             let root = native::app_root()?;
+            #[cfg(windows)]
+            for config in &app.config().app.windows {
+                tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .data_directory(root.join("webview"))
+                    .build()?;
+            }
             let engine = Arc::new(Mutex::new(Engine::new(root.clone())?));
             let core = engine.clone();
             let events = app.handle().clone();
@@ -235,7 +342,11 @@ pub fn run() {
             background_sync(app.handle().clone(), engine.clone(), sync.clone(), signals);
             let screen = engine.clone();
             let handle = app.handle().clone();
-            native::watch_lock(move || lock_session(&handle, &screen));
+            native::watch_lock(
+                #[cfg(windows)]
+                &app.get_webview_window("main").context("主窗口未创建")?,
+                move || lock_session(&handle, &screen),
+            )?;
             let idle = engine.clone();
             let handle = app.handle().clone();
             thread::spawn(move || loop {
@@ -265,7 +376,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![dispatch])
-        .build(tauri::generate_context!());
+        .build(context);
     match app {
         Ok(app) => app.run(|_, _| {}),
         Err(_) => {

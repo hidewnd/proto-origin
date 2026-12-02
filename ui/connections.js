@@ -953,102 +953,194 @@ export async function renderConnections(ctx, page = "sync") {
   }
 
   if (page === "mcp") {
-    const connect = section(
-      t("连接 AI 客户端", "Connect an AI client"),
-      t(
-        "桌面运行且当前库解锁时，桥接才提供已授权内容。授权码仅在本机当前库有效。",
-        "The bridge serves authorized data only while this desktop is running with this vault unlocked. Grants apply only to this local device and vault.",
-      ),
-    );
-    message(connect, t("实际桥接程序路径", "Actual bridge executable path"));
-    const config = document.createElement("pre");
-    config.className = "connection-config";
-    config.textContent = JSON.stringify(
-      {
-        mcpServers: {
-          protoorigin: { command: ctx.status.bridge_path, args: [] },
-        },
-      },
-      null,
-      2,
-    );
-    connect.append(config);
-    message(
-      connect,
-      t(
-        "在宿主的安全凭据设置中绑定环境变量 PROTOORIGIN_MCP_TOKEN。不要把授权码放入对话、命令行参数或工具参数。",
-        "Bind PROTOORIGIN_MCP_TOKEN in the host’s secure credential settings. Keep the token out of conversations, command-line arguments, and tool arguments.",
-      ),
-    );
-    connect.append(
-      button(t("新建逐字段授权", "Create field-level grant"), () =>
-        showGrant(),
-      ),
-    );
     const [grants, audits] = await Promise.all([
       invoke("mcp_list", {}),
       invoke("audit", {}),
     ]);
     if (!alive()) return;
-    const grantsSection = section(
-      t("本机授权", "Local grants"),
-      t(
-        "锁库会暂停授权。无限期授权仍受锁定、撤销、回收站和条目到期限制。",
-        "Locking pauses grants. Unlimited grants still enforce lock, revocation, trash and item expiration.",
-      ),
-    );
-    if (!grants.length)
-      message(grantsSection, t("尚未签发授权。", "No grants issued."));
-    for (const grant of grants) {
+    const active = grants.filter((grant) => grant.status === "active");
+    const overview = section("ProtoOrigin MCP");
+    overview.classList.add("mcp-overview");
+    overview.innerHTML = `<div class="mcp-service"><img src="icons/mcp.png" alt="" class="mcp-service-icon"><div><h2>ProtoOrigin MCP</h2><p class="muted">${h(t("将指定字段交付给你的 AI 客户端", "Share selected fields with your AI client"))}</p></div><span class="mcp-status active">${h(t("库已解锁", "Vault unlocked"))}</span></div><dl class="mcp-metrics"><div><dt>${h(t("有效授权", "Active grants"))}</dt><dd>${active.length}<span> / ${grants.length}</span></dd></div><div><dt>${h(t("本机访问", "Local requests"))}</dt><dd>${audits.length}</dd></div><div><dt>${h(t("传输方式", "Transport"))}</dt><dd>STDIO</dd></div></dl>`;
+    const toolbar = document.createElement("div");
+    toolbar.className = "mcp-toolbar";
+    const nav = document.createElement("nav");
+    nav.className = "mcp-tabs";
+    nav.setAttribute("aria-label", t("MCP 页面", "MCP pages"));
+    toolbar.append(nav, button(t("新建逐字段授权", "Create field-level grant"), showGrant, "primary"));
+    el.append(toolbar);
+    const panels = [];
+    const tabs = [];
+    const addPanel = (label, id) => {
+      const panel = section(label);
+      panel.classList.add("mcp-panel");
+      panel.id = `mcp-${id}`;
+      panel.hidden = panels.length > 0;
+      const tab = button(label, () => {
+        overview.hidden = id === "setup";
+        for (const other of panels) other.hidden = other !== panel;
+        for (const other of tabs) other.setAttribute("aria-pressed", String(other === tab));
+      });
+      tab.setAttribute("aria-controls", panel.id);
+      tab.setAttribute("aria-pressed", String(panels.length === 0));
+      nav.append(tab);
+      panels.push(panel);
+      tabs.push(tab);
+      return panel;
+    };
+    const grantsSection = addPanel(t("本机授权", "Local grants"), "grants");
+    message(grantsSection, t(
+      "锁库会暂停访问。授权范围、有效期和条目状态会在每次请求时核对。",
+      "Locking pauses access. Scope, expiration and item availability are checked on every request.",
+    )).className = "muted";
+    if (!grants.length) {
+      const empty = document.createElement("div");
+      empty.className = "mcp-empty";
+      empty.innerHTML = `<img src="icons/safe.png" alt=""><h3>${h(t("还没有授权", "No grants yet"))}</h3><p class="muted">${h(t("选择条目和字段，生成供 AI 客户端使用的授权码。", "Choose items and fields to issue a token for your AI client."))}</p>`;
+      empty.append(button(t("选择可读取的字段", "Choose readable fields"), showGrant));
+      grantsSection.append(empty);
+    }
+    for (const grant of [...grants].reverse()) {
       const row = document.createElement("article");
-      row.className = "connection-row";
-      row.innerHTML = `<strong>${h(grant.id)}</strong><p>${h(statusText(grant.status))}</p><dl class="connection-facts"><dt>${h(t("签发", "Issued"))}</dt><dd>${h(date(grant.created_at))}</dd><dt>${h(t("到期", "Expires"))}</dt><dd>${h(grant.expires_at ? date(grant.expires_at) : t("无限制", "Unlimited"))}</dd><dt>${h(t("最近使用", "Last used"))}</dt><dd>${h(date(grant.last_used))}</dd></dl>`;
+      row.className = "mcp-grant";
+      const scopes = Object.entries(grant.scope);
+      const fieldCount = scopes.reduce((sum, [, fields]) => sum + fields.length, 0);
+      row.innerHTML = `<div class="mcp-grant-heading"><div><h3>${h(t("字段授权", "Field access"))} <code>${h(grant.id.slice(0, 8))}</code></h3><p class="muted">${h(t(`${scopes.length} 个条目 · ${fieldCount} 个字段`, `${scopes.length} items · ${fieldCount} fields`))}</p></div><span class="mcp-status ${grant.status === "active" ? "active" : "inactive"}">${h(statusText(grant.status))}</span></div><dl class="mcp-grant-facts"><div><dt>${h(t("签发时间", "Issued"))}</dt><dd>${h(date(grant.created_at))}</dd></div><div><dt>${h(t("授权到期", "Expires"))}</dt><dd>${h(grant.expires_at ? date(grant.expires_at) : t("无限期", "Unlimited"))}</dd></div><div><dt>${h(t("最近使用", "Last used"))}</dt><dd>${h(date(grant.last_used))}</dd></div></dl>`;
+      const footer = document.createElement("div");
+      footer.className = "mcp-grant-footer";
+      const details = document.createElement("details");
+      details.className = "mcp-scope";
+      const summary = document.createElement("summary");
+      summary.textContent = t("查看授权范围与标识", "View scope and identifiers");
       const scope = document.createElement("pre");
-      scope.textContent = JSON.stringify(grant.scope, null, 2);
-      row.append(scope);
-      if (grant.status === "active")
-        row.append(
-          button(
-            t("立即撤销", "Revoke now"),
-            () =>
-              confirmAction(
-                t("撤销授权", "Revoke grant"),
-                t(
-                  "后续请求将立即被拒绝。AI 已收到的明文无法收回。",
-                  "Future requests will be denied immediately. Plaintext already received by AI cannot be recalled.",
-                ),
-                t("确认撤销", "Revoke"),
-                () => invoke("mcp_revoke", { id: grant.id }),
-              ),
-            "danger",
-          ),
-        );
+      scope.textContent = JSON.stringify({ id: grant.id, scope: grant.scope }, null, 2);
+      details.append(summary, scope);
+      footer.append(details);
+      if (grant.status === "active") footer.append(button(
+        t("撤销授权", "Revoke grant"),
+        () => confirmAction(
+          t("撤销授权", "Revoke grant"),
+          t("后续请求将立即被拒绝。AI 已收到的明文无法收回。", "Future requests will be denied immediately. Plaintext already received by AI cannot be recalled."),
+          t("确认撤销", "Revoke"),
+          () => invoke("mcp_revoke", { id: grant.id }),
+        ),
+        "danger",
+      ));
+      row.append(footer);
       grantsSection.append(row);
     }
-    const auditSection = section(
-      t("本机访问记录", "Local access log"),
-      t(
-        "仅含时间、授权标识、工具名和结果，不含字段值和完整授权码。",
-        "Contains time, grant ID, tool and result; no field values or full tokens.",
-      ),
-    );
-    auditSection.append(
-      button(t("清理访问记录", "Clear access log"), () =>
-        confirmAction(
-          t("清理访问记录", "Clear access log"),
-          t(
-            "清除本机现有访问记录。",
-            "Remove existing access records from this device.",
-          ),
-          t("清理", "Clear"),
-          () => invoke("audit_clear", {}),
-        ),
-      ),
-    );
-    const table = document.createElement("table");
-    table.className = "connection-audit";
-    table.innerHTML = `<thead><tr>${[t("时间", "Time"), t("授权标识", "Grant ID"), t("工具", "Tool"), t("结果", "Result")].map((label) => `<th>${h(label)}</th>`).join("")}</tr></thead><tbody>${audits.map((a) => `<tr><td>${h(date(a.at))}</td><td>${h(a.grant_id || "—")}</td><td>${h(a.tool)}</td><td>${h(a.result)}</td></tr>`).join("")}</tbody>`;
-    auditSection.append(table);
+    const connect = addPanel(t("接入配置", "Client setup"), "setup");
+    const clients = {
+      cursor: { name: "Cursor", location: t("项目 .cursor/mcp.json 或用户目录 ~/.cursor/mcp.json", "Project .cursor/mcp.json or user ~/.cursor/mcp.json") },
+      claude: { name: "Claude Code", location: t("项目根目录的 .mcp.json", ".mcp.json in the project root") },
+      vscode: { name: "VS Code", location: t("项目 .vscode/mcp.json，或运行「MCP: Open User Configuration」打开用户配置", "Project .vscode/mcp.json, or run “MCP: Open User Configuration” for user settings"),
+        token: t("首次启动此服务时，在 VS Code 的密码提示中输入授权码。", "Enter your grant token at the VS Code password prompt when the server first starts.") },
+      codex: { name: "Codex", location: t("用户目录 ~/.codex/config.toml 或项目 .codex/config.toml", "User ~/.codex/config.toml or project .codex/config.toml"), format: "TOML" },
+      opencode: { name: "OpenCode 2", location: t("项目根目录的 opencode.json 或 opencode.jsonc", "opencode.json or opencode.jsonc in the project root") },
+      cherry: { name: "Cherry Studio", location: t("设置 → MCP → MCP 服务器 → 添加 → 从 JSON 导入", "Settings → MCP → MCP Servers → Add → Import from JSON"),
+        token: t("导入后，在服务的环境变量设置中添加 PROTOORIGIN_MCP_TOKEN，值为本机签发的授权码。", "After importing, add PROTOORIGIN_MCP_TOKEN to the server’s environment settings and enter the token issued on this device.") },
+      generic: { name: t("通用 JSON", "Generic JSON"), location: t("将片段合并到客户端的 mcpServers 配置中", "Merge this snippet into the client’s mcpServers configuration"),
+        token: t("在客户端为此服务设置环境变量 PROTOORIGIN_MCP_TOKEN，值为本机签发的授权码。", "Set PROTOORIGIN_MCP_TOKEN in the client’s environment for this server to the token issued on this device.") },
+    };
+    const copyLabel = t("复制配置", "Copy config");
+    connect.insertAdjacentHTML("beforeend", `
+      <p class="mcp-setup-intro muted">${h(t("选择客户端，将下方片段合并到对应配置。连接时请保持 ProtoOrigin 运行并解锁当前库。", "Choose a client and merge the snippet into its configuration. Keep ProtoOrigin running with this vault unlocked."))}</p>
+      <div class="mcp-client-tabs" role="tablist" aria-label="${h(t("选择 MCP 客户端", "Choose MCP client"))}">
+        ${Object.entries(clients).map(([id, client]) => `<button type="button" role="tab" data-client="${id}" id="mcp-client-${id}" aria-controls="mcp-client-config" aria-selected="false" tabindex="-1">${h(client.name)}</button>`).join("")}
+      </div>
+      <div id="mcp-client-config" role="tabpanel" tabindex="0">
+        <p class="mcp-config-location"></p>
+        <div class="mcp-snippet">
+          <div class="mcp-snippet-tools"><span class="mcp-format"></span>
+            <button type="button" class="mcp-copy" disabled><span class="glyph" style="--glyph:url('icons/copy.png')" aria-hidden="true"></span><span>${h(copyLabel)}</span></button>
+          </div>
+          <pre class="mcp-config"><code></code></pre>
+        </div>
+        <p class="mcp-token-note muted"></p>
+      </div>`);
+    const tablist = connect.querySelector('[role="tablist"]');
+    const clientTabs = [...tablist.querySelectorAll('[role="tab"]')];
+    const panel = connect.querySelector('[role="tabpanel"]');
+    const config = panel.querySelector("code");
+    const copy = panel.querySelector(".mcp-copy");
+    const copyText = copy.lastElementChild;
+    let revision = 0;
+    let selectedTab;
+    const selectClient = async (tab) => {
+      // 切换时先撤下旧片段，忽略较慢请求的返回，保证复制与当前预览一致。
+      const currentRevision = ++revision;
+      selectedTab = tab;
+      const id = tab.dataset.client;
+      const client = clients[id];
+      for (const other of clientTabs) {
+        other.setAttribute("aria-selected", String(other === tab));
+        other.tabIndex = other === tab ? 0 : -1;
+      }
+      panel.setAttribute("aria-labelledby", tab.id);
+      panel.querySelector(".mcp-config-location").textContent = client.location;
+      panel.querySelector(".mcp-format").textContent = client.format || "JSON";
+      panel.querySelector(".mcp-token-note").textContent = client.token || t(
+        "启动客户端前，在其环境中设置 PROTOORIGIN_MCP_TOKEN，值为本机签发的授权码。",
+        "Before starting the client, set PROTOORIGIN_MCP_TOKEN in its environment to the token issued on this device.",
+      );
+      config.textContent = t("正在读取配置…", "Loading configuration…");
+      copyText.textContent = copyLabel;
+      copy.disabled = true;
+      try {
+        const snippet = await invoke("mcp_config", { client: id });
+        if (!alive() || revision !== currentRevision) return;
+        config.textContent = snippet;
+        copy.disabled = false;
+      } catch (err) {
+        if (!alive() || revision !== currentRevision) return;
+        config.textContent = t("未能读取配置。再次选择此客户端可重试。", "Could not load the configuration. Select this client again to retry.");
+        error(err);
+      }
+    };
+    tablist.addEventListener("click", (event) => {
+      const tab = event.target.closest('[role="tab"]');
+      if (tab) selectClient(tab);
+    });
+    tablist.addEventListener("keydown", (event) => {
+      const index = clientTabs.indexOf(event.target);
+      if (index < 0) return;
+      const last = clientTabs.length - 1;
+      const next = { ArrowLeft: index === 0 ? last : index - 1, ArrowRight: index === last ? 0 : index + 1, Home: 0, End: last }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      clientTabs[next].focus();
+      selectClient(clientTabs[next]);
+    });
+    copy.addEventListener("click", () => run(async () => {
+      const currentRevision = revision;
+      await invoke("copy_mcp_config", { client: selectedTab.dataset.client });
+      if (alive() && currentRevision === revision) {
+        copyText.textContent = t("已复制", "Copied");
+        ctx.toast(t("已复制接入配置", "Client configuration copied"));
+      }
+    }));
+    const setupTab = nav.querySelector('[aria-controls="mcp-setup"]');
+    setupTab.addEventListener("click", () => selectClient(clientTabs[0]), { once: true });
+    const auditSection = addPanel(t("访问记录", "Access log"), "activity");
+    const auditHeader = document.createElement("div");
+    auditHeader.className = "mcp-config-heading";
+    message(auditHeader, t("记录调用时间、工具和结果。", "Request times, tools and results.")).className = "muted";
+    if (audits.length) auditHeader.append(button(t("清理访问记录", "Clear access log"), () => confirmAction(
+      t("清理访问记录", "Clear access log"),
+      t("清除本机现有访问记录。", "Remove existing access records from this device."),
+      t("清理", "Clear"),
+      () => invoke("audit_clear", {}),
+    )));
+    auditSection.append(auditHeader);
+    if (!audits.length) {
+      const empty = message(auditSection, t("尚无访问记录。客户端调用后会在这里显示结果。", "No requests yet. Client calls will appear here."));
+      empty.className = "mcp-empty muted";
+    } else {
+      const table = document.createElement("table");
+      table.className = "connection-audit";
+      table.innerHTML = `<thead><tr>${[t("时间", "Time"), t("授权标识", "Grant ID"), t("工具", "Tool"), t("结果", "Result")].map((label) => `<th>${h(label)}</th>`).join("")}</tr></thead><tbody>${audits.map((a) => `<tr><td>${h(date(a.at))}</td><td><code title="${h(a.grant_id || "")}">${h(a.grant_id?.slice(0, 8) || "—")}</code></td><td>${h(a.tool)}</td><td>${h(a.result)}</td></tr>`).join("")}</tbody>`;
+      auditSection.append(table);
+    }
   }
 
   async function showGrant() {

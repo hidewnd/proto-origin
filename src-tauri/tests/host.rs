@@ -15,8 +15,8 @@ fn installed_codex_reads_only_authorized_test_field() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::env::set_var("PROTOORIGIN_HOME", root.path());
     let setup = Vault::prepare("local-only-host-test-password")?;
-    let recovery = setup.recovery().to_owned();
-    let mut vault = setup.finish(root.path(), &recovery)?;
+
+    let mut vault = setup.finish(root.path())?;
     let instance = vault.instance.clone();
     let saved=vault.command("save",&json!({"item":{"kind":"token","name":"never expose this name","notes":"never expose these notes","fields":[{"id":"token","label":"Token","mode":"secret","value":"PROTOORIGIN-QA-NO-EXTERNAL-AUTHORITY"}]}}))?;
     let issued = grants::command(

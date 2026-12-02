@@ -1,10 +1,11 @@
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../ipc.rs"]
 mod ipc;
+#[path = "../paths.rs"]
+mod paths;
 
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
 
 fn main() {
     if run().is_err() {
@@ -14,13 +15,7 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    let root = match std::env::var_os("PROTOORIGIN_HOME") {
-        Some(path) => PathBuf::from(path),
-        None => {
-            PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME_MISSING"))?)
-                .join("Library/Application Support/com.protoorigin.desktop")
-        }
-    };
+    let root = paths::app_root()?;
     let path = ipc::socket_path(&root)?;
     let token = std::env::var("PROTOORIGIN_MCP_TOKEN").unwrap_or_default();
     let input = io::stdin();
@@ -103,6 +98,7 @@ fn run() -> anyhow::Result<()> {
                                 _ => "REQUEST_FAILED",
                             };
                             let action = match code {
+                                "DESKTOP_NOT_RUNNING" if cfg!(windows) => "Open ProtoOrigin on this PC.",
                                 "DESKTOP_NOT_RUNNING" => "Open ProtoOrigin on this Mac.",
                                 "VAULT_LOCKED" => "Unlock the issuing vault in the desktop app.",
                                 "AUTH_INVALID" => "Check the host credential for this vault and device.",

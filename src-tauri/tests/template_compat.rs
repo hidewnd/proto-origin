@@ -14,8 +14,8 @@ const SECRET: &str = "  QA-only-WiFi-secret\nretain-final-newline\n";
 fn template_save_mask_grant_restore_and_remote_apply() -> Result<()> {
     let root = tempfile::tempdir()?;
     let setup = Vault::prepare(PASSWORD)?;
-    let recovery = setup.recovery().to_owned();
-    let mut vault = setup.finish(&root.path().join("source"), &recovery)?;
+
+    let mut vault = setup.finish(&root.path().join("source"))?;
     let catalog: Value = serde_json::from_str(include_str!("../../ui/templates.json"))?;
     let wifi = catalog
         .as_array()

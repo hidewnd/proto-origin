@@ -13,6 +13,8 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[path = "vault/activity.rs"]
+mod activity;
 #[path = "vault/backup.rs"]
 mod backup;
 #[path = "vault/crypto.rs"]
@@ -61,6 +63,8 @@ pub struct Item {
     pub expires: Option<i64>,
     #[serde(default)]
     pub trashed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_at: Option<i64>,
     pub fields: Vec<Field>,
 }
 
@@ -113,6 +117,7 @@ struct Category {
 enum Record {
     Item(Item),
     Category(Category),
+    Deleted { id: String },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -129,6 +134,7 @@ pub struct Creation {
     recovery: Zeroizing<String>,
     password_wrap: PasswordWrap,
     recovery_wrap: RecoveryWrap,
+    pub(crate) hello_binding: Option<String>,
 }
 
 pub(crate) fn now() -> i64 {
@@ -162,7 +168,8 @@ fn init(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,body TEXT NOT NULL,version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS pending(seq INTEGER PRIMARY KEY AUTOINCREMENT,op TEXT UNIQUE NOT NULL,record_id TEXT NOT NULL,body TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS pending_record ON pending(record_id);
-        CREATE TABLE IF NOT EXISTS conflicts(id TEXT PRIMARY KEY,body TEXT NOT NULL,version INTEGER NOT NULL,source TEXT NOT NULL);")?;
+        CREATE TABLE IF NOT EXISTS conflicts(id TEXT PRIMARY KEY,body TEXT NOT NULL,version INTEGER NOT NULL,source TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS operation_audit(seq INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,action TEXT NOT NULL,result TEXT NOT NULL);")?;
     crate::grants::init(conn)?;
     Ok(())
 }
@@ -171,10 +178,7 @@ impl Creation {
     pub fn recovery(&self) -> &str {
         &self.recovery
     }
-    pub fn finish(self, root: &Path, recovery: &str) -> Result<Vault> {
-        if recovery != self.recovery.as_str() {
-            bail!("恢复密钥核对不匹配");
-        }
+    pub fn finish(self, root: &Path) -> Result<Vault> {
         Vault::install(
             root,
             &self.id,
@@ -182,6 +186,7 @@ impl Creation {
             &self.password_wrap,
             &self.recovery_wrap,
             &[],
+            self.hello_binding.as_deref(),
         )
     }
 }
@@ -205,6 +210,7 @@ impl Vault {
             recovery,
             password_wrap,
             recovery_wrap,
+            hello_binding: None,
         })
     }
     pub fn catalog(root: &Path) -> Result<Vec<Value>> {
@@ -227,14 +233,18 @@ impl Vault {
             let conn =
                 Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             let created = fs::metadata(&path)?.created().ok();
-            result.push((created, instance.to_owned(), meta(&conn, "id")?));
+            let (id, windows_hello): (String, bool) = conn.query_row(
+                "SELECT value, EXISTS(SELECT 1 FROM meta WHERE key='hello_binding') FROM meta WHERE key='id'",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            result.push((created, instance.to_owned(), id, windows_hello));
         }
         // 先建的本地副本排在前面，新增或恢复库不会因随机 UUID 改变已有库的序号。
         // 缺少创建时间的文件系统或时间相同的文件，仍按实例标识确定顺序。
         result.sort_unstable();
         Ok(result
             .into_iter()
-            .map(|(_, instance, id)| json!({"instance": instance, "id": id}))
+            .map(|(_, instance, id, windows_hello)| json!({"instance": instance, "id": id, "windows_hello": windows_hello}))
             .collect())
     }
     fn install(
@@ -244,6 +254,7 @@ impl Vault {
         password: &PasswordWrap,
         recovery: &RecoveryWrap,
         records: &[RemoteRecord],
+        hello_binding: Option<&str>,
     ) -> Result<Self> {
         valid_id(id)?;
         let instance = uuid();
@@ -271,6 +282,10 @@ impl Vault {
             let tx = conn.transaction()?;
             set_meta(&tx, "id", id)?;
             set_meta(&tx, "format", "1")?;
+            // 本机 Hello 密文与库一起发布；备份和配对只带可迁移的封装。
+            if let Some(binding) = hello_binding {
+                set_meta(&tx, "hello_binding", binding)?;
+            }
             set_meta(&tx, "password_wrap", &serde_json::to_string(password)?)?;
             set_meta(&tx, "recovery_wrap", &serde_json::to_string(recovery)?)?;
             set_meta(
@@ -287,8 +302,7 @@ impl Vault {
             tx.commit()?;
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
             drop(conn);
-            fs::rename(&staging, &path)?;
-            fs::File::open(dir)?.sync_all()?;
+            crate::paths::publish(&staging, &path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -300,11 +314,27 @@ impl Vault {
         Self::open_key(root, &instance, *key)
     }
     pub fn open(root: &Path, instance: &str, password: &str) -> Result<Self> {
+        Self::open_local(root, instance, password, false)
+    }
+
+    pub(crate) fn open_local(
+        root: &Path,
+        instance: &str,
+        credential: &str,
+        windows_hello: bool,
+    ) -> Result<Self> {
         let path = db_path(root, instance)?;
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let id = meta(&conn, "id")?;
-        let wrap: PasswordWrap = serde_json::from_str(&meta(&conn, "password_wrap")?)?;
-        let key = crypto::unwrap_password(password, &id, &wrap)?;
+        let (wrapped, bound): (String, bool) = conn.query_row(
+            "SELECT value, EXISTS(SELECT 1 FROM meta WHERE key='hello_binding') FROM meta WHERE key='password_wrap'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if bound != windows_hello {
+            bail!("本机解锁方式不匹配，请使用此库设置的验证方式");
+        }
+        let wrap: PasswordWrap = serde_json::from_str(&wrapped)?;
+        let key = crypto::unwrap_password(credential, &id, &wrap)?;
         drop(conn);
         Self::open_key(root, instance, *key)
     }
@@ -360,6 +390,11 @@ impl Vault {
             Record::Category(category) => {
                 if category.id != id || category.name.trim().is_empty() {
                     bail!("分类无效");
+                }
+            }
+            Record::Deleted { id: deleted_id } => {
+                if deleted_id != id {
+                    bail!("删除记录标识不匹配");
                 }
             }
         }
@@ -439,7 +474,7 @@ impl Vault {
         let key = Zeroizing::new(key);
         let recovery: RecoveryWrap = serde_json::from_value(material["recovery_wrap"].clone())?;
         let wrap = crypto::wrap_password(password, id, &key)?;
-        Self::install(root, id, key, &wrap, &recovery, &[])
+        Self::install(root, id, key, &wrap, &recovery, &[], None)
     }
 }
 
