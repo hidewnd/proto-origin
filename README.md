@@ -49,7 +49,7 @@
 
 ## 从源码构建
 
-两端使用同一份随程序嵌入的静态前端。以下命令均在项目根目录执行。
+两端共用静态前端。Windows 直接嵌入 `ui/`，其中的 35 个工具栏和条目图标由图像模型独立绘制。构建 macOS 版时，Swift 在 Cargo 的构建目录中复制前端，用本机 SF Symbols 替换这 35 个图标。以下命令均在项目根目录执行。
 
 Windows 构建需要 Rust MSVC 工具链、Visual Studio C++ 桌面开发工具和 Windows SDK。用 PowerShell 构建两个 x64 可执行文件并生成便携包。
 
@@ -80,4 +80,11 @@ docker load -i dist/ProtoOrigin-Relay-0.1.0-linux-amd64.tar.gz
 
 镜像标签为 `protoorigin-relay:0.1.0`。准备好 Compose 的 TLS 和 secret 文件后，在 deploy 目录用 `PROTOORIGIN_IMAGE=protoorigin-relay:0.1.0 docker compose up -d --no-build` 启动。
 
-四种中继数据库的部署、健康检查、备份及独立恢复流程见 [中继运维说明](deploy/README.md)。0.1.0 首版的同步与部署验收见 [首版验收记录](验收记录.md)。
+四种中继数据库的部署、健康检查、备份及独立恢复流程见 [中继运维说明](deploy/README.md)。
+
+## 许可证
+
+ProtoOrigin 的原创代码采用 [MIT 许可证](LICENSE)。随附的第三方素材按各自的条款使用。
+
+- 界面字体 EndfieldByButan 来自 lhclbt，保留了作者发布的原始字体文件。作者采用署名、非商业性使用许可。[字体来源](https://github.com/lhclbt/Endfield_Font) · [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)
+- macOS 版使用 Apple SF Symbols。构建脚本从本机系统生成图标，仅嵌入 macOS 应用。Apple 对这些系统图标的授权限于为相应的 Apple 品牌产品开发应用。[Xcode 与 Apple SDK 协议，第 2.11 节](https://www.apple.com/legal/sla/docs/xcode.pdf)

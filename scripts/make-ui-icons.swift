@@ -2,13 +2,16 @@
 import AppKit
 import Foundation
 
-let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+let source = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let frontend = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+// 只覆盖 Cargo 输出目录里的图标，共享前端可直接预览 Windows 版。
+try FileManager.default.copyItem(at: source, to: frontend)
+let directory = frontend.appendingPathComponent("icons", isDirectory: true)
 let symbols = [
     "all":"square.3.layers.3d", "uncategorized":"tray", "trash":"trash",
     "folder":"folder", "plus":"plus", "sync":"laptopcomputer", "mcp":"point.3.connected.trianglepath.dotted",
     "backup":"arrow.counterclockwise", "settings":"gearshape", "about":"info.circle", "lock":"lock",
-    "search":"magnifyingglass", "right":"chevron.right", "down":"chevron.down", "back":"chevron.left",
+    "search":"magnifyingglass", "right":"chevron.right", "down":"chevron.down",
     "eye":"eye", "eye-off":"eye.slash", "copy":"doc.on.doc", "edit":"pencil",
     "login":"person", "totp":"checkmark.shield", "recovery":"ellipsis.rectangle",
     "token":"chevron.left.forwardslash.chevron.right", "app":"square.3.layers.3d",

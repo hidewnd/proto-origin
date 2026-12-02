@@ -435,7 +435,7 @@ body.dark .connection-card {
   padding: 34px 12px;
   text-align: center;
 }
-.mcp-empty img {
+.mcp-empty .glyph {
   width: 36px;
   height: 36px;
   opacity: 0.65;

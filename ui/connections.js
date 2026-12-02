@@ -996,7 +996,7 @@ export async function renderConnections(ctx, page = "sync") {
     if (!grants.length) {
       const empty = document.createElement("div");
       empty.className = "mcp-empty";
-      empty.innerHTML = `<img src="icons/safe.png" alt=""><h3>${h(t("还没有授权", "No grants yet"))}</h3><p class="muted">${h(t("选择条目和字段，生成供 AI 客户端使用的授权码。", "Choose items and fields to issue a token for your AI client."))}</p>`;
+      empty.innerHTML = `<span class="glyph" style="--glyph:url('icons/safe.png')" aria-hidden="true"></span><h3>${h(t("还没有授权", "No grants yet"))}</h3><p class="muted">${h(t("选择条目和字段，生成供 AI 客户端使用的授权码。", "Choose items and fields to issue a token for your AI client."))}</p>`;
       empty.append(button(t("选择可读取的字段", "Choose readable fields"), showGrant));
       grantsSection.append(empty);
     }
