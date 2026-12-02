@@ -2074,18 +2074,6 @@ async function start() {
   window.addEventListener("online", () => {
     invoke("network_online").catch(error);
   });
-  if (window.__TAURI__.window?.getCurrentWindow) {
-    const win = window.__TAURI__.window.getCurrentWindow();
-    await win.onCloseRequested(async (event) => {
-      if (dirty) {
-        event.preventDefault();
-        await leave(async () => {
-          resetSensitive();
-          await win.destroy();
-        });
-      }
-    });
-  }
   await home();
   if (!status.unlocked) await invoke("locked_view_ready");
 }

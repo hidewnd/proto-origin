@@ -9,7 +9,23 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    AppHandle, Emitter, Manager, RunEvent, WindowEvent,
+};
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window
+            .unminimize()
+            .and_then(|_| window.show())
+            .and_then(|_| window.set_focus())
+        {
+            eprintln!("ProtoOrigin: could not show main window: {error}");
+        }
+    }
+}
 
 struct Runtime {
     engine: Arc<Mutex<Engine>>,
@@ -115,7 +131,7 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
         "locked_view_ready" => {
             let locked = guard(&runtime.engine)?.vault.is_none();
             if locked {
-                native::show_locked_view();
+                native::show_locked_view(&app.get_webview_window("main").context("主窗口未创建")?)?;
             }
             Value::Null
         }
@@ -325,6 +341,39 @@ pub fn run() {
                     .data_directory(root.join("webview"))
                     .build()?;
             }
+            let open =
+                MenuItem::with_id(app, "tray-open", "打开主窗口 / Open", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "tray-quit", "退出 / Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let tray = TrayIconBuilder::with_id("main")
+                .tooltip("协议源石 · ProtoOrigin")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray-open" => show_main_window(app),
+                    "tray-quit" => app.exit(0),
+                    _ => {}
+                });
+            #[cfg(target_os = "macos")]
+            let tray = tray.icon_templated(tauri::include_image!("../ui/icons/crystal.png"));
+            #[cfg(windows)]
+            let tray = {
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+                tray.icon(app.default_window_icon().context("缺少应用图标")?.clone())
+                    .show_menu_on_left_click(false)
+                    .on_tray_icon_event(|tray, event| {
+                        if matches!(
+                            event,
+                            TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            }
+                        ) {
+                            show_main_window(tray.app_handle());
+                        }
+                    })
+            };
+            tray.build(app)?;
             let engine = Arc::new(Mutex::new(Engine::new(root.clone())?));
             let core = engine.clone();
             let events = app.handle().clone();
@@ -343,7 +392,6 @@ pub fn run() {
             let screen = engine.clone();
             let handle = app.handle().clone();
             native::watch_lock(
-                #[cfg(windows)]
                 &app.get_webview_window("main").context("主窗口未创建")?,
                 move || lock_session(&handle, &screen),
             )?;
@@ -370,17 +418,30 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
-                native::clear_clipboard();
-                window.app_handle().exit(0);
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    // 保留绑定在主窗口上的锁屏监听和 WebView，恢复时继续使用同一个会话。
+                    api.prevent_close();
+                    if let Err(error) = window.hide() {
+                        eprintln!("ProtoOrigin: could not hide main window: {error}");
+                    }
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![dispatch])
         .build(context);
     match app {
-        Ok(app) => app.run(|_, _| {}),
-        Err(_) => {
-            eprintln!("ProtoOrigin: desktop initialization failed");
+        Ok(app) => app.run(|_app, event| match event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => show_main_window(_app),
+            RunEvent::Exit => native::clear_clipboard(),
+            _ => {}
+        }),
+        Err(error) => {
+            eprintln!("ProtoOrigin: desktop initialization failed: {error}");
         }
     }
 }

@@ -82,24 +82,16 @@ static BOOL sessionLocked(void) {
 }
 bool po_screen_locked(void) { @autoreleasepool { return sessionLocked(); } }
 
-void po_show_locked_view(void) {
-    onMain(^{
-        for (NSWindow *window in NSApp.windows) {
-            if (![window isKindOfClass:NSPanel.class]) window.contentView.hidden = NO;
-        }
-    });
+void po_show_locked_view(NSWindow *window) {
+    onMain(^{ window.contentView.hidden = NO; });
 }
 
 typedef void (*POLockCallback)(void *);
-void po_watch_session(void *owner, POLockCallback callback) {
+void po_watch_session(NSWindow *window, void *owner, POLockCallback callback) {
     // 系统先发锁屏通知，再经主队列显示锁屏界面。即使没人操作窗口也须锁库。
     void (^lock)(NSNotification *) = ^(__unused NSNotification *n){
         // 睡眠时 WebKit 可被挂起，先从原生窗口遮住内容，等前端清除表单后再显示。
-        onMain(^{
-            for (NSWindow *window in NSApp.windows) {
-                if (![window isKindOfClass:NSPanel.class]) window.contentView.hidden = YES;
-            }
-        });
+        onMain(^{ window.contentView.hidden = YES; });
         callback(owner);
     };
     [[NSDistributedNotificationCenter defaultCenter] addObserverForName:@"com.apple.screenIsLocked" object:nil queue:nil usingBlock:lock];

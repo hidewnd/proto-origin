@@ -4,9 +4,11 @@
 
 ## 安装与首次使用
 
-**Windows x64**　解压 `dist/ProtoOrigin-0.3.1-Windows-x64.zip` 到你有写入权限的目录。两个 EXE 保持同级，双击 `protoorigin.exe` 启动。密钥库、设备设置、本机凭据和 WebView2 数据都在 EXE 同级的 `data\` 中。升级前先退出旧版，首次启动会把旧目录 `%LOCALAPPDATA%\com.protoorigin.desktop` 的应用数据复制到新目录，保留旧文件。移动安装位置时请一并移动两个 EXE 和 `data\`。跨机器恢复请使用加密备份与恢复密钥。此便携包未签名。缺少 WebView2 Runtime 时可从[微软官网下载](https://developer.microsoft.com/microsoft-edge/webview2/#download)。
+**Windows x64**　解压 `dist/ProtoOrigin-0.3.2-Windows-x64.zip` 到你有写入权限的目录。两个 EXE 保持同级，双击 `protoorigin.exe` 启动。密钥库、设备设置、本机凭据和 WebView2 数据都在 EXE 同级的 `data\` 中。升级前先退出旧版，首次启动会把旧目录 `%LOCALAPPDATA%\com.protoorigin.desktop` 的应用数据复制到新目录，保留旧文件。移动安装位置时请一并移动两个 EXE 和 `data\`。跨机器恢复请使用加密备份与恢复密钥。此便携包未签名。缺少 WebView2 Runtime 时可从[微软官网下载](https://developer.microsoft.com/microsoft-edge/webview2/#download)。
 
-**macOS**　打开 `dist/ProtoOrigin-0.3.1-macOS-Universal.dmg`，将 ProtoOrigin 拖入“应用程序”。也可以直接打开 `dist/ProtoOrigin.app`。个人库及设备设置存放在 `~/Library/Application Support/com.protoorigin.desktop/`。通用构建支持 Apple Silicon 和 Intel，最低系统版本为 macOS 12，采用本机 ad hoc 签名。
+**macOS**　打开 `dist/ProtoOrigin-0.3.2-macOS-Universal.dmg`，将 ProtoOrigin 拖入“应用程序”。也可以直接打开 `dist/ProtoOrigin.app`。个人库及设备设置存放在 `~/Library/Application Support/com.protoorigin.desktop/`。通用构建支持 Apple Silicon 和 Intel，最低系统版本为 macOS 12，采用本机 ad hoc 签名。
+
+关闭主窗口后，应用会在后台继续运行。Windows 单击通知区域的 ProtoOrigin 图标可恢复窗口，右键可选择“退出”。macOS 点击顶部菜单栏的晶体图标可打开主窗口或退出，也可点击 Dock 图标恢复窗口。关窗时保留当前编辑，空闲锁定和系统锁屏仍会清除未保存的输入。
 
 1. 选择“创建本地库”。在 Windows 上，可直接选择 **Windows Hello (PIN)**，点击“生成恢复密钥”，在系统弹窗中完成验证。先在 Windows 的“设置 → 账户 → 登录选项”配置 PIN。也可选择“主密码”。在恢复密钥右侧点击“导出凭证”保存 `.pokey` 文件，也可以自行抄录密钥。确认已妥善保存后完成建库。凭证内含明文恢复密钥，请离线保存，并与加密备份分开保管。
 2. 打开“新建条目”，从分组模板栏选择类型。可以按名称、缩写或字段搜索，例如 SSH、CVV、Wi-Fi 或“恢复码”。右侧表单按模板展开，密值默认遮盖。

@@ -18,8 +18,15 @@ extern "C" {
     fn po_copy(bytes: *const u8, length: usize) -> bool;
     fn po_screen_locked() -> bool;
     #[cfg(target_os = "macos")]
-    fn po_watch_session(owner: *mut c_void, callback: extern "C" fn(*mut c_void));
+    fn po_watch_session(
+        window: *mut c_void,
+        owner: *mut c_void,
+        callback: extern "C" fn(*mut c_void),
+    );
     fn po_clear_clipboard();
+    #[cfg(target_os = "macos")]
+    fn po_show_locked_view(window: *mut c_void);
+    #[cfg(windows)]
     fn po_show_locked_view();
     #[cfg(windows)]
     fn po_watch_session(
@@ -42,7 +49,7 @@ pub fn clear_clipboard() {
     unsafe { po_clear_clipboard() }
 }
 pub fn watch_lock<F: Fn() + Send + Sync + 'static>(
-    #[cfg(windows)] window: &tauri::WebviewWindow,
+    window: &tauri::WebviewWindow,
     on_lock: F,
 ) -> Result<()> {
     extern "C" fn callback<F: Fn()>(owner: *mut c_void) {
@@ -50,12 +57,14 @@ pub fn watch_lock<F: Fn() + Send + Sync + 'static>(
         function();
     }
     // 通知订阅和单个应用句柄同寿命，系统终止进程时一并释放。
+    #[cfg(target_os = "macos")]
+    let ns_window = window.ns_window()?;
     #[cfg(windows)]
     let hwnd = window.hwnd()?.0;
     let owner = Box::into_raw(Box::new(on_lock));
     unsafe {
         #[cfg(target_os = "macos")]
-        po_watch_session(owner.cast(), callback::<F>);
+        po_watch_session(ns_window, owner.cast(), callback::<F>);
         #[cfg(windows)]
         if !po_watch_session(hwnd, owner.cast(), callback::<F>) {
             drop(Box::from_raw(owner));
@@ -80,6 +89,14 @@ pub fn relay_client(origin: &str) -> Result<Client> {
     Ok(builder.build()?)
 }
 
-pub fn show_locked_view() {
-    unsafe { po_show_locked_view() }
+pub fn show_locked_view(_window: &tauri::WebviewWindow) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        po_show_locked_view(_window.ns_window()?)
+    };
+    #[cfg(windows)]
+    unsafe {
+        po_show_locked_view()
+    };
+    Ok(())
 }
