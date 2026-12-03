@@ -455,6 +455,76 @@ impl Vault {
         }
         Ok(categories)
     }
+
+    fn category_order(&self) -> Result<Vec<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='category_order'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(sealed) = raw else {
+            return Ok(vec![]);
+        };
+        let bytes = self.unseal("meta/category_order", &sealed)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn uncategorized_name(&self) -> Result<Option<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='uncategorized_name'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(sealed) = raw else {
+            return Ok(None);
+        };
+        let bytes = self.unseal("meta/uncategorized_name", &sealed)?;
+        let name = String::from_utf8(bytes.to_vec())?.trim().to_owned();
+        Ok((!name.is_empty()).then_some(name))
+    }
+
+    fn normalize_category_order(raw_order: &[String], categories: &[Category]) -> Vec<String> {
+        let valid: HashSet<&str> = categories.iter().map(|c| c.id.as_str()).collect();
+        let mut seen = HashSet::new();
+        let mut order = Vec::with_capacity(categories.len() + 1);
+        for id in raw_order {
+            if (id == "uncategorized" || valid.contains(id.as_str()))
+                && seen.insert(id.clone())
+            {
+                order.push(id.clone());
+            }
+        }
+        if seen.insert("uncategorized".to_owned()) {
+            order.insert(0, "uncategorized".to_owned());
+        }
+        for c in categories {
+            if seen.insert(c.id.clone()) {
+                order.push(c.id.clone());
+            }
+        }
+        order
+    }
+
+    fn ordered_categories(&self) -> Result<(Vec<Category>, Vec<String>)> {
+        let mut categories = self.categories()?;
+        let saved = self.category_order()?;
+        let order = Self::normalize_category_order(&saved, &categories);
+        let mut by_id: std::collections::HashMap<String, Category> =
+            categories.drain(..).map(|c| (c.id.clone(), c)).collect();
+        let mut sorted = Vec::with_capacity(by_id.len());
+        for id in &order {
+            if let Some(category) = by_id.remove(id) {
+                sorted.push(category);
+            }
+        }
+        Ok((sorted, order))
+    }
     pub fn pair_material(&self) -> Result<Value> {
         Ok(
             json!({"id":self.id,"key":B64.encode(self.key.as_ref()),"recovery_wrap":serde_json::from_str::<Value>(&meta(&self.conn,"recovery_wrap")?)?}),

@@ -491,3 +491,70 @@ fn trash_retention_preserves_legacy_items_and_deletion_survives_remote_edits() -
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn category_reorder_and_uncategorized_rename_persist_encrypted() -> Result<()> {
+    let (root, mut v, _) = setup()?;
+    let c1 = v.command("category_save", &json!({"name": "cat-alpha"}))?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c2 = v.command("category_save", &json!({"name": "cat-beta"}))?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    v.command(
+        "category_reorder",
+        &json!({"order": [&c2, "uncategorized", &c1, "missing-id", &c2]}),
+    )?;
+    let list = v.command("list", &json!({}))?;
+    assert_eq!(list["category_order"], json!([&c2, "uncategorized", &c1]));
+    let cat_ids: Vec<&str> = list["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cat_ids, vec![c2.as_str(), c1.as_str()]);
+
+    let c3 = v.command("category_save", &json!({"name": "cat-gamma"}))?["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let list = v.command("list", &json!({}))?;
+    assert_eq!(
+        list["category_order"],
+        json!([&c2, "uncategorized", &c1, &c3])
+    );
+
+    v.command("category_delete", &json!({"id": &c2}))?;
+    let list = v.command("list", &json!({}))?;
+    assert_eq!(list["category_order"], json!(["uncategorized", &c1, &c3]));
+
+    v.command(
+        "category_save",
+        &json!({"id": "uncategorized", "name": "  待归档凭证  "}),
+    )?;
+    let list = v.command("list", &json!({}))?;
+    assert_eq!(list["uncategorized_name"], json!("待归档凭证"));
+
+    let instance = v.instance.clone();
+    let db = db_path(&root, &instance)?;
+    drop(v);
+    let raw = fs::read(db)?;
+    assert!(!raw.windows("待归档凭证".len()).any(|w| w == "待归档凭证".as_bytes()));
+
+    let mut v = Vault::open(&root, &instance, "fixture-password")?;
+    let list = v.command("list", &json!({}))?;
+    assert_eq!(list["uncategorized_name"], json!("待归档凭证"));
+    assert_eq!(list["category_order"], json!(["uncategorized", &c1, &c3]));
+
+    v.command("category_save", &json!({"id": "uncategorized", "name": ""}))?;
+    let list = v.command("list", &json!({}))?;
+    assert_eq!(list["uncategorized_name"], Value::Null);
+
+    drop(v);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

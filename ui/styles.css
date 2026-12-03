@@ -1537,6 +1537,21 @@ body:not(.dark) .theme-to-light {
   flex: 0 0 auto;
 }
 
+.cat-pill[data-cat-sortable="1"] {
+  cursor: grab;
+  user-select: none;
+}
+
+.cat-strip.is-sorting .cat-pill[data-cat-sortable="1"] {
+  cursor: grabbing;
+}
+
+.cat-pill.is-dragging {
+  opacity: 0.55;
+  border-style: dashed;
+  border-color: var(--accent);
+}
+
 .cat-pill .glyph {
   width: 14px;
   height: 14px;

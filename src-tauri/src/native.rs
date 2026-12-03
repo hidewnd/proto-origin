@@ -35,6 +35,11 @@ extern "C" {
         owner: *mut c_void,
         callback: extern "C" fn(*mut c_void),
     ) -> bool;
+    fn po_system_prefers_english() -> bool;
+}
+
+pub(crate) fn system_prefers_english() -> bool {
+    unsafe { po_system_prefers_english() }
 }
 
 pub(crate) fn battery_status() -> Result<serde_json::Value> {

@@ -25,6 +25,8 @@ let status = { preferences: {} },
   query = "",
   items = [],
   categories = [],
+  categoryOrder = [],
+  uncategorizedName = null,
   selected = null,
   editing = null,
   dirty = false,
@@ -330,6 +332,8 @@ function resetSensitive() {
   syncFailed = false;
   items = [];
   categories = [];
+  categoryOrder = [];
+  uncategorizedName = null;
   app.replaceChildren();
 }
 
@@ -342,6 +346,8 @@ async function load() {
   const data = await invoke("list", { category, query });
   items = data.items;
   categories = data.categories;
+  categoryOrder = data.category_order || [];
+  uncategorizedName = data.uncategorized_name || null;
   const emptyTrash = app.querySelector('[data-action="trash-empty"]');
   if (emptyTrash) emptyTrash.disabled = !query && items.length === 0;
   scheduleExpiry();
@@ -373,7 +379,7 @@ function startupNotice() {
   return `<p class="notice" role="status">${esc(notices[status.notice] || t("请输入密码继续。", "Enter your password to continue."))}</p>`;
 }
 
-const vaultLabel = (index) => `${t("本地库", "Local vault")} ${index + 1}`;
+const vaultLabel = (index) => `${t("协议库", "Protocol vault")} ${index + 1}`;
 
 function originiumCoreSvg() {
   return `<div class="ef-originium-core" aria-hidden="true">
@@ -455,7 +461,7 @@ function auth(content) {
   if (entry) {
     const stateLabel =
       view === "welcome"
-        ? t("协议源石待机 // 未建库", "PROTOCOL-ORIGINIUM // STANDBY")
+        ? t("协议源石待机 // 未初始化", "PROTOCOL-ORIGINIUM // STANDBY")
         : t("协议源石已封印 // 等待认证", "ORIGINIUM SEALED // AUTH REQUIRED");
     app.innerHTML = `<main class="auth">
       ${authBackdrop()}
@@ -500,8 +506,8 @@ function render() {
   const startupPin = onWindows() && !status.windows_hello && status.preferences.verify_start === false;
   if (view === "welcome") {
     auth(
-      `<p class="muted">${t("当前设备尚未建立本地加密密钥库。", "No local encrypted vault initialized on this device.")}</p>` +
-        button(t("创建本地库", "Create local vault"), "create", "primary"),
+      `<p class="muted">${t("当前终端尚未初始化本地协议库。", "No local protocol vault initialized on this terminal.")}</p>` +
+        button(t("初始化协议库", "Initialize protocol vault"), "create", "primary"),
     );
   } else if (view === "unlock" && onWindows() && (status.windows_hello || startupPin)) {
     const action = status.windows_hello ? "unlock_hello" : "unlock_startup_hello";
@@ -528,16 +534,16 @@ function render() {
       ${
         status.vault_count > 1
           ? `<form id="entry-switch-form" class="entry-switch">
-        <label>${t("切换本地库", "Switch local vault")}<select name="vault">
+        <label>${t("切换协议库", "Switch protocol vault")}<select name="vault">
           ${Array.from({ length: status.vault_count }, (_, i) => `<option value="${i}" ${i === status.current_index ? "selected" : ""}>${vaultLabel(i)}${i === status.current_index ? t("（当前）", " (current)") : ""}</option>`).join("")}
-        </select></label><button class="secondary">${t("使用此库", "Use this vault")}</button></form>`
+        </select></label><button class="secondary">${t("切换至此库", "Use this vault")}</button></form>`
           : ""
       }
       <div class="auth-actions">
         ${startupPin ? button(`<span>${t("使用主密码", "Use master password")}</span><span class="ef-tag-arrow">↗</span>`, "password-unlock") : ""}
-        ${button(`<span>${t("创建本地库", "Create local vault")}</span><span class="ef-tag-arrow">↗</span>`, "create")}
-        ${button(`<span>${t("从备份恢复", "Restore from backup")}</span><span class="ef-tag-arrow">↗</span>`, "restore")}
-        ${button(`<span>${t("加入已有库", "Join existing vault")}</span><span class="ef-tag-arrow">↗</span>`, "join")}
+        ${button(`<span>${t("初始化新协议库", "Initialize new vault")}</span><span class="ef-tag-arrow">↗</span>`, "create")}
+        ${button(`<span>${t("从加密备份恢复", "Restore from backup")}</span><span class="ef-tag-arrow">↗</span>`, "restore")}
+        ${button(`<span>${t("接入已有协议库", "Join existing vault")}</span><span class="ef-tag-arrow">↗</span>`, "join")}
       </div>
       <div class="auth-options-foot">
         <div class="entry-languages" role="group" aria-label="${t("语言", "Language")}">
@@ -548,23 +554,23 @@ function render() {
       </div>${startupNotice()}`);
   } else if (view === "create") {
     auth(
-      `<h1>${t("创建本地库", "Create a local vault")}</h1><p class="muted">${onWindows() ? t("选择这台电脑上打开密钥库的方式。", "Choose how to open this vault on this PC.") : t("主密码仅用于这台设备。请使用独有且足够长的密码。", "This master password protects this device. Choose a unique, long password.")}</p><form id="create-form" class="stack">${localUnlockFields(false)}<button class="primary">${t("生成恢复密钥 →", "Generate recovery key →")}</button>${button(t("取消", "Cancel"), "cancel-setup", "ghost")}</form>`,
+      `<h1>${t("初始化协议库", "Initialize protocol vault")}</h1><p class="muted">${onWindows() ? t("选择当前终端解锁协议库的方式。", "Choose how to unlock this vault on this terminal.") : t("主密码仅用于当前终端。请使用独有且足够长的密码。", "This master password protects this terminal. Choose a unique, long password.")}</p><form id="create-form" class="stack">${localUnlockFields(false)}<button class="primary">${t("生成恢复密钥 →", "Generate recovery key →")}</button>${button(t("取消", "Cancel"), "cancel-setup", "ghost")}</form>`,
     );
   } else if (view === "recovery") {
     auth(
-      `<h1>${t("保存你的恢复密钥", "Save your recovery key")}</h1><p class="muted">${t("恢复密钥与完整备份配合使用。请离线保存，并与备份分开保管。此密钥不会再次显示。", "Keep this key offline and separate from backups. Recovery requires a complete backup. This key will not be shown again.")}</p><div class="recovery-save"><p class="recovery">${esc(recovery)}</p>${button(t("导出凭证", "Export key file"), "recovery-export", "secondary")}</div><p class="muted">${t("凭证文件包含明文恢复密钥，请离线妥善保管。恢复库时可直接选择此文件。", "The key file contains your recovery key in plain text. Keep it safely offline. You can select it when restoring your vault.")}</p><form id="recovery-form" class="stack"><button class="primary">${t("已妥善保存，完成建库", "Saved safely · Create vault")}</button>${button(t("取消建库", "Cancel creation"), "cancel-setup", "ghost")}</form>`,
+      `<h1>${t("保存你的恢复密钥", "Save your recovery key")}</h1><p class="muted">${t("恢复密钥需与完整备份配合使用。请离线保存，并与备份分开保管。此密钥不会再次显示。", "Keep this key offline and separate from backups. Recovery requires a complete backup. This key will not be shown again.")}</p><div class="recovery-save"><p class="recovery">${esc(recovery)}</p>${button(t("导出凭证", "Export key file"), "recovery-export", "secondary")}</div><p class="muted">${t("凭证文件包含明文恢复密钥，请离线妥善保管。恢复协议库时可直接选择此文件。", "The key file contains your recovery key in plain text. Keep it safely offline. You can select it when restoring your vault.")}</p><form id="recovery-form" class="stack"><button class="primary">${t("已离线保存，完成初始化", "Saved offline · Initialize vault")}</button>${button(t("取消初始化", "Cancel setup"), "cancel-setup", "ghost")}</form>`,
     );
   } else if (view === "restore") {
     auth(
-      `<h1>${t("找回你的密钥库", "Restore your vault")}</h1><p class="muted">${t("选择加密备份并校验。恢复会创建独立副本，现有库保持完整。", "Choose and verify an encrypted backup. Restore creates a separate copy.")}</p><form id="restore-form" class="stack"><label>${t("解密方式", "Unlock with")}<select name="mode"><option value="password">${t("备份导出时的主密码", "Password at backup time")}</option><option value="recovery">${t("恢复密钥", "Recovery key")}</option><option value="recovery_file">${t("恢复密钥凭证文件", "Recovery key file")}</option></select></label>${input(t("主密码或恢复密钥", "Password or recovery key"), "credential", "password", "", 'required autocomplete="off"')}<p class="muted" data-recovery-file-note hidden>${t("接下来选择 .pokey 恢复凭证，再选择对应的加密备份。", "Next, choose the .pokey recovery key file and its encrypted backup.")}</p><button class="primary">${t("选择文件并校验", "Choose file and verify")}</button>${button(t("返回", "Back"), "back", "ghost")}</form>`,
+      `<h1>${t("恢复协议库", "Restore protocol vault")}</h1><p class="muted">${t("选择加密备份并校验。恢复将建立独立副本，现有协议库保持完整。", "Choose and verify an encrypted backup. Restore creates a separate copy.")}</p><form id="restore-form" class="stack"><label>${t("解密方式", "Unlock with")}<select name="mode"><option value="password">${t("备份导出时的主密码", "Password at backup time")}</option><option value="recovery">${t("恢复密钥", "Recovery key")}</option><option value="recovery_file">${t("恢复密钥凭证文件", "Recovery key file")}</option></select></label>${input(t("主密码或恢复密钥", "Password or recovery key"), "credential", "password", "", 'required autocomplete="off"')}<p class="muted" data-recovery-file-note hidden>${t("接下来选择 .pokey 恢复凭证，再选择对应的加密备份。", "Next, choose the .pokey recovery key file and its encrypted backup.")}</p><button class="primary">${t("选择文件并校验", "Choose file and verify")}</button>${button(t("返回", "Back"), "back", "ghost")}</form>`,
     );
   } else if (view === "restore-preview") {
     auth(
-      `<h1>${t("备份已验证", "Backup verified")}</h1><div class="panel"><p class="field-label">${t("库标识", "Vault ID")}</p><p style="overflow-wrap:anywhere">${esc(restore.id)}</p><p class="muted">${t("有效条目", "Active items")}: ${restore.active} · ${t("回收站", "Trash")}: ${restore.trashed}<br>${t("导出于", "Exported")}: ${date(restore.exported_at)}</p></div><form id="restore-finish" class="stack">${restore.recovery ? localUnlockFields(true) : ""}<button class="primary">${t("恢复到独立副本", "Restore as separate copy")}</button>${button(t("取消", "Cancel"), "back", "ghost")}</form>`,
+      `<h1>${t("备份已验证", "Backup verified")}</h1><div class="panel"><p class="field-label">${t("协议库编号", "Vault ID")}</p><p style="overflow-wrap:anywhere">${esc(restore.id)}</p><p class="muted">${t("有效条目", "Active items")}: ${restore.active} · ${t("回收站", "Trash")}: ${restore.trashed}<br>${t("导出于", "Exported")}: ${date(restore.exported_at)}</p></div><form id="restore-finish" class="stack">${restore.recovery ? localUnlockFields(true) : ""}<button class="primary">${t("恢复为独立协议库", "Restore as separate vault")}</button>${button(t("取消", "Cancel"), "back", "ghost")}</form>`,
     );
   } else if (view === "join" && !status.unlocked) {
     auth(
-      `<h1>${t("加入已有库", "Join a vault")}</h1><div id="connection-page"></div>${button(t("返回", "Back"), "back", "ghost")}`,
+      `<h1>${t("接入已有协议库", "Join an existing vault")}</h1><div id="connection-page"></div>${button(t("返回", "Back"), "back", "ghost")}`,
     );
     advanced("join");
   } else {
@@ -589,24 +595,26 @@ function syncFooter() {
   return `<span class="dock-indicator ${syncFailed ? "warning" : ""}" aria-hidden="true"></span><span class="dock-state-label">${label}</span>`;
 }
 
+const uncategorizedTitle = () => uncategorizedName || t("未分类", "Uncategorized");
+
 function categoryTitle() {
   if (category === "all") return t("全部条目", "All items");
   if (category === "trash") return t("回收站", "Trash");
-  if (category === "uncategorized") return t("未分类", "Uncategorized");
+  if (category === "uncategorized") return uncategorizedTitle();
   return (
     categories.find((entry) => entry.id === category)?.name ||
     t("分类", "Category")
   );
 }
 
-function categoryPill(id, title, glyph) {
+function categoryPill(id, title, glyph, sortable = false) {
   const active = view === "vault" && category === id && !isCreating();
-  return `<button type="button" data-cat="${esc(id)}" class="cat-pill ${active ? "active" : ""}" ${active ? 'aria-current="page"' : ""}>${icon(glyph)}<span>${esc(title)}</span></button>`;
+  return `<button type="button" data-cat="${esc(id)}" ${sortable ? 'data-cat-sortable="1"' : ""} class="cat-pill ${active ? "active" : ""}" ${active ? 'aria-current="page"' : ""}>${icon(glyph)}<span>${esc(title)}</span></button>`;
 }
 
 function vaultDock() {
-  const switchLabel = t("切换库", "Switch vault");
-  const lockLabel = t("锁定密钥库", "Lock vault");
+  const switchLabel = t("切换协议库", "Switch vault");
+  const lockLabel = t("锁定协议库", "Lock vault");
   const toggleLabel = railExpanded
     ? t("收起导航轨", "Collapse rail")
     : t("展开导航轨", "Expand rail");
@@ -616,7 +624,7 @@ function vaultDock() {
       <strong class="dock-current">${vaultLabel(status.current_index)}</strong>
       <button type="button" id="vault-switch" class="dock-switch" aria-controls="vault-choices" aria-expanded="false" aria-label="${switchLabel}" title="${switchLabel}"><span>${t("切换", "Switch")}</span>${icon("down")}</button>
     </div>
-    <ul id="vault-choices" class="dock-choices" aria-label="${t("本地库列表", "Local vaults")}" hidden>
+    <ul id="vault-choices" class="dock-choices" aria-label="${t("协议库列表", "Protocol vaults")}" hidden>
       ${Array.from({ length: status.vault_count }, (_, index) => {
         const current = index === status.current_index;
         const label = vaultLabel(index);
@@ -654,7 +662,20 @@ function setVaultChoicesOpen(open) {
 
 function vaultTopbar() {
   const customCat = !["all", "trash", "uncategorized"].includes(category);
+  const renamableCat = customCat || category === "uncategorized";
   const countText = String(items.length).padStart(2, "0");
+  const byId = new Map(categories.map((c) => [c.id, c]));
+  const orderedIds = categoryOrder.length
+    ? categoryOrder
+    : ["uncategorized", ...categories.map((c) => c.id)];
+  const middlePills = orderedIds
+    .map((id) => {
+      if (id === "uncategorized")
+        return categoryPill("uncategorized", uncategorizedTitle(), "uncategorized", true);
+      const c = byId.get(id);
+      return c ? categoryPill(c.id, c.name, "folder", true) : "";
+    })
+    .join("");
   return `<header class="vault-topbar">
     <div class="topbar-main">
       <div class="topbar-title-group">
@@ -672,13 +693,12 @@ function vaultTopbar() {
       </div>
     </div>
     <div class="topbar-cats">
-      <nav class="cat-strip" aria-label="${t("密钥库分类", "Vault categories")}">
+      <nav class="cat-strip" aria-label="${t("协议库分类", "Vault categories")}">
         ${categoryPill("all", t("全部", "All"), "all")}
-        ${categoryPill("uncategorized", t("未分类", "Uncategorized"), "uncategorized")}
-        ${categories.map((c) => categoryPill(c.id, c.name, "folder")).join("")}
+        ${middlePills}
         ${categoryPill("trash", t("回收站", "Trash"), "trash")}
         <button type="button" class="cat-add" data-action="category-new" aria-label="${t("新增分类", "Add category")}" title="${t("新增分类", "Add category")}">${icon("plus")}</button>
-        ${customCat ? `<span class="cat-manage">${button(t("重命名", "Rename"), "category-rename", "ghost")}${button(t("删除", "Delete"), "category-delete", "ghost danger")}</span>` : ""}
+        ${renamableCat ? `<span class="cat-manage">${button(t("重命名", "Rename"), "category-rename", "ghost")}${customCat ? button(t("删除", "Delete"), "category-delete", "ghost danger") : ""}</span>` : ""}
       </nav>
     </div>
   </header>`;
@@ -770,7 +790,7 @@ function templateRows() {
     return words.every((word) => vocabulary.includes(word));
   });
   if (!filtered.length)
-    return `<p class="template-empty" role="status">${t("没有匹配的模板", "No matching templates")}</p>`;
+    return `<p class="template-empty" role="status">${t("未检索到匹配的蓝图", "No matching blueprints")}</p>`;
   return groups
     .map(([group, zh, english]) => {
       const matches = filtered.filter((entry) => entry.group === group);
@@ -794,17 +814,17 @@ function templatePane() {
   return `<section class="list-pane template-pane" aria-labelledby="template-title">
     <div class="list-head">
       <div class="row between"><h2 id="template-title">${t("条目蓝图", "Blueprints")}</h2><span class="ef-tag">AIC // TPL</span></div>
-      <div class="searchbox">${icon("search")}<input type="search" id="template-search" value="${esc(templateQuery)}" autocomplete="off" placeholder="${t("搜索模板", "Search templates")}" aria-label="${t("搜索模板", "Search templates")}"></div>
+      <div class="searchbox">${icon("search")}<input type="search" id="template-search" value="${esc(templateQuery)}" autocomplete="off" placeholder="${t("检索蓝图", "Search blueprints")}" aria-label="${t("检索蓝图", "Search blueprints")}"></div>
     </div><div id="template-list" class="template-list">${templateRows()}</div></section>`;
 }
 
 function shell() {
   const railItems = [
-    ["vault", "all", t("密钥库", "Vault"), "01"],
-    ["sync", "sync", t("设备与同步", "Devices & sync"), "02"],
+    ["vault", "all", t("协议库", "Vault"), "01"],
+    ["sync", "sync", t("终端与同步", "Terminals & sync"), "02"],
     ["mcp", "mcp", t("MCP 授权", "MCP access"), "03"],
     ["backup", "backup", t("备份与恢复", "Backups"), "04"],
-    ["settings", "settings", t("本机设置", "Settings"), "05"],
+    ["settings", "settings", t("终端设置", "Settings"), "05"],
     ["about", "about", t("关于", "About"), "06"],
   ];
   const stageMode = isCreating()
@@ -902,7 +922,7 @@ function scheduleExpiry() {
 
 function listMarkup() {
   if (!items.length)
-    return `<p class="list-empty">${query ? t("没有匹配的条目", "No matching items") : t("这里还没有条目", "No items yet")}</p>`;
+    return `<p class="list-empty">${query ? t("未检索到匹配记录", "No matching records") : t("当前分类暂无记录", "No records yet")}</p>`;
   return items
     .map((item) => {
       const template = library.forItem(item);
@@ -932,7 +952,7 @@ function renderDetail() {
     template = library.forItem(item);
   const cat =
     categories.find((c) => c.id === item.category)?.name ||
-    t("未分类", "Uncategorized");
+    uncategorizedTitle();
   const meta = [
     ["name", t("名称", "Name"), item.name],
     ["alias", t("别名", "Alias"), item.alias],
@@ -1050,7 +1070,7 @@ function editor(el) {
       ${template.id === "custom" ? button(icon("plus") + t("添加字段", "Add field"), "add-field", "add-field") : ""}
       <details class="extra-info" ${item.alias || item.category || item.notes || item.expires != null ? "open" : ""}><summary>${icon("right")}${t("附加信息", "Additional information")}</summary>
         <div class="extra-fields">${input(t("别名", "Alias"), "alias", "text", item.alias || "")}
-          <label>${t("分类", "Category")}<select name="category"><option value="">${t("未分类", "Uncategorized")}</option>${categories.map((c) => `<option value="${esc(c.id)}" ${item.category === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>
+          <label>${t("分类", "Category")}<select name="category"><option value="">${esc(uncategorizedTitle())}</option>${categories.map((c) => `<option value="${esc(c.id)}" ${item.category === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>
           ${input(t("到期时间（本机时区）", "Expiration (local time)"), "expires", "datetime-local", localDate(item.expires))}
           <label class="wide">${t("备注", "Notes")}<textarea name="notes" rows="3">\n${esc(item.notes || "")}</textarea></label></div>
       </details><p id="edit-error" class="error" role="alert"></p>
@@ -1185,11 +1205,11 @@ function switchTemplate(id) {
   };
   if (changedFields) {
     modal(
-      t("切换条目模板？", "Switch item template?"),
-      `<p class="muted">${t("名称和附加信息会保留。切换后将清除当前模板的字段输入。", "The name and additional information will be kept. Values entered for this template will be cleared.")}</p>`,
+      t("切换条目蓝图？", "Switch item blueprint?"),
+      `<p class="muted">${t("名称和附加信息会保留。切换后将清除当前蓝图的字段输入。", "The name and additional information will be kept. Values entered for this blueprint will be cleared.")}</p>`,
       [
         [t("继续编辑", "Keep editing"), "ghost", () => {}],
-        [t("切换模板", "Switch template"), "primary", replace],
+        [t("切换蓝图", "Switch blueprint"), "primary", replace],
       ],
     );
   } else replace();
@@ -1212,8 +1232,8 @@ function settings() {
         <div class="ef-spine"></div>
         <div>
           <span class="ef-tag"><span class="ef-tag-arrow">↘</span>SYSTEM // PREFERENCES</span>
-          <h1>${t("本机设置", "Device settings")}</h1>
-          <p class="muted">${t("显示偏好与解锁方式仅作用于这台设备。", "Appearance and unlock preferences apply to this device only.")}</p>
+          <h1>${t("终端设置", "Terminal settings")}</h1>
+          <p class="muted">${t("显示偏好与解锁方式仅作用于当前终端。", "Appearance and unlock preferences apply to this terminal only.")}</p>
         </div>
       </div>
       <div class="row">${spectrum()}${signalBars(5)}</div>
@@ -1292,25 +1312,25 @@ async function about() {
   const page = document.querySelector("#page");
   page.innerHTML = `<header class="ef-page-head"><div class="ef-page-head-main"><div class="ef-spine"></div><h1>${t("关于", "About")}</h1></div></header>
     <section class="panel about-project">
-      <div class="about-brand"><span class="rail-emblem">${icon("crystal")}</span><div><h2>ProtoOrigin</h2><p>${t("协议源石 · 离线个人密钥管理器", "Offline personal vault")}</p></div></div>
-      <p>${t("在本机加密保存凭据，通过个人中继同步设备，并按字段向 AI 客户端授权。", "Store credentials encrypted on this device, sync through a personal relay, and grant AI clients access to individual fields.")}</p>
+      <div class="about-brand"><span class="rail-emblem">${icon("crystal")}</span><div><h2>ProtoOrigin</h2><p>${t("协议源石 · 离线零知识协议凭证库", "Offline zero-knowledge protocol vault")}</p></div></div>
+      <p>${t("在本机加密保存凭据，通过个人协议中继同步多终端，并按字段向 AI 客户端授权。", "Store credentials encrypted on this terminal, sync across terminals through a personal protocol relay, and grant AI clients access to individual fields.")}</p>
       <dl class="about-meta">
         <div><dt>${t("程序版本", "Version")}</dt><dd>${esc(status.version)}</dd></div>
         <div><dt>${t("当前平台", "Platform")}</dt><dd>${onWindows() ? "Windows" : "macOS"}</dd></div>
         <div class="about-meta-repo"><dt>${t("开源仓库", "Open-source repository")}</dt><dd class="about-repo"><a class="about-link" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${REPO_URL}</a><button type="button" class="icon-button about-copy" data-action="copy-repo" title="${t("复制仓库地址", "Copy repository URL")}" aria-label="${t("复制仓库地址", "Copy repository URL")}">${icon("copy")}</button></dd></div>
       </dl>
     </section>
-    <section class="panel"><h2>${t("操作日志", "Activity log")}</h2><p class="muted">${t("显示当前库在这台设备上最近的 200 条操作。", "Shows the 200 most recent operations for this vault on this device.")}</p><div id="operation-log" aria-live="polite">${t("正在读取…", "Loading…")}</div></section>`;
+    <section class="panel"><h2>${t("操作日志", "Activity log")}</h2><p class="muted">${t("显示当前协议库在这台终端上最近的 200 条操作。", "Shows the 200 most recent operations for this vault on this terminal.")}</p><div id="operation-log" aria-live="polite">${t("正在读取…", "Loading…")}</div></section>`;
   const log = page.querySelector("#operation-log");
   const names = {
-    create_finish: ["创建本地库", "Created vault"], backup_restore: ["恢复备份", "Restored backup"],
-    unlock: ["解锁密钥库", "Unlocked vault"], lock: ["锁定密钥库", "Locked vault"],
+    create_finish: ["初始化协议库", "Initialized vault"], backup_restore: ["恢复备份", "Restored backup"],
+    unlock: ["解锁协议库", "Unlocked vault"], lock: ["锁定协议库", "Locked vault"],
     save: ["保存条目", "Saved item"], trash: ["移入回收站", "Moved item to trash"],
     trash_restore: ["恢复回收站条目", "Restored item from trash"], trash_delete: ["彻底移除条目", "Permanently deleted item"],
     trash_empty: ["清空回收站", "Emptied trash"], trash_expire: ["清理超过保留期的条目", "Deleted items past retention"],
     category_save: ["保存分类", "Saved category"], category_delete: ["删除分类", "Deleted category"],
-    change_password: ["修改主密码", "Changed master password"], preferences: ["更新本机设置", "Updated device settings"],
-    mcp_issue: ["签发 MCP 授权", "Issued MCP grant"], mcp_revoke: ["撤销 MCP 授权", "Revoked MCP grant"],
+    change_password: ["修改主密码", "Changed master password"], preferences: ["更新终端设置", "Updated terminal settings"],
+    mcp_issue: ["签发 MCP 授权", "Issued MCP grant"], mcp_revoke: ["吊销 MCP 授权", "Revoked MCP grant"],
     audit_clear: ["清除 MCP 访问记录", "Cleared MCP access history"], auto_unlock: ["修改启动验证设置", "Changed startup unlock setting"],
     backup_export: ["导出加密备份", "Exported encrypted backup"],
   };
@@ -1488,28 +1508,18 @@ const actions = {
   },
   "category-new": async () => leave(async () => categoryModal()),
   "category-rename": async () =>
-    leave(async () => categoryModal(categories.find((c) => c.id === category))),
-  "category-delete": async () =>
     leave(async () =>
-      modal(
-        t("删除分类？", "Delete category?"),
-        `<p class="muted">${t("该分类中的条目会移到「未分类」。条目内容会保留。", "Items in this category will move to Uncategorized.")}</p>`,
-        [
-          [t("取消", "Cancel"), "ghost", () => {}],
-          [
-            t("删除分类", "Delete category"),
-            "danger",
-            async () => {
-              await invoke("category_delete", { id: category });
-              category = "all";
-              await load();
-              selected = null;
-              render();
-            },
-          ],
-        ],
+      categoryModal(
+        category === "uncategorized"
+          ? { id: "uncategorized", name: uncategorizedName || "" }
+          : categories.find((c) => c.id === category),
       ),
     ),
+  "category-delete": async () =>
+    leave(async () => {
+      const cat = categories.find((c) => c.id === category);
+      if (cat) confirmDeleteCategory(cat);
+    }),
   trash: async () => confirmTrashItem(selected.id, selected.name),
   "trash-delete": () => confirmPermanentDelete(selected),
   "trash-empty": () => confirmPermanentDelete(),
@@ -1562,33 +1572,71 @@ const actions = {
   },
 };
 
+function confirmDeleteCategory(cat) {
+  modal(
+    t("删除分类？", "Delete category?"),
+    `<p class="muted">${t(`「${cat.name}」中的条目会移到「${uncategorizedTitle()}」。条目内容会保留。`, `Items in “${cat.name}” will move to ${uncategorizedTitle()}.`)}</p>`,
+    [
+      [t("取消", "Cancel"), "ghost", () => {}],
+      [
+        t("删除分类", "Delete category"),
+        "danger",
+        async () => {
+          await invoke("category_delete", { id: cat.id });
+          if (category === cat.id) {
+            category = "all";
+            selected = null;
+          }
+          await load();
+          render();
+        },
+      ],
+    ],
+  );
+}
+
 function categoryModal(c) {
+  const isUncategorized = c?.id === "uncategorized";
+  const buttons = [
+    [t("取消", "Cancel"), "ghost", () => {}],
+    ...(isUncategorized && uncategorizedName
+      ? [
+          [
+            t("恢复默认", "Reset default"),
+            "secondary",
+            async () => {
+              await invoke("category_save", { id: "uncategorized", name: "" });
+              await load();
+              render();
+            },
+          ],
+        ]
+      : []),
+    [
+      t("保存", "Save"),
+      "primary",
+      async (d) => {
+        const name = d.querySelector("input");
+        if (!name.reportValidity()) return false;
+        await invoke("category_save", {
+          ...(c ? { id: c.id } : {}),
+          name: name.value,
+        });
+        await load();
+        render();
+      },
+    ],
+  ];
   modal(
     c ? t("重命名分类", "Rename category") : t("新增分类", "New category"),
     input(
       t("分类名称", "Category name"),
       "name",
       "text",
-      c?.name || "",
+      isUncategorized ? uncategorizedTitle() : c?.name || "",
       'required maxlength="100"',
     ),
-    [
-      [t("取消", "Cancel"), "ghost", () => {}],
-      [
-        t("保存", "Save"),
-        "primary",
-        async (d) => {
-          const name = d.querySelector("input");
-          if (!name.reportValidity()) return false;
-          await invoke("category_save", {
-            ...(c ? { id: c.id } : {}),
-            name: name.value,
-          });
-          await load();
-          render();
-        },
-      ],
-    ],
+    buttons,
   );
 }
 
@@ -1620,6 +1668,10 @@ app.addEventListener("click", (e) => {
     } else if (b.dataset.template) {
       switchTemplate(b.dataset.template);
     } else if (b.dataset.cat) {
+      if (b.dataset.skipClick === "1") {
+        delete b.dataset.skipClick;
+        return;
+      }
       await leave(async () => {
         sessionEpoch++;
         clearConnections();
@@ -1787,9 +1839,25 @@ app.addEventListener("keydown", (event) => {
 });
 
 let themeDrag = null;
+let catDrag = null;
 app.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  const pill = e.target.closest('.cat-pill[data-cat-sortable="1"]');
+  if (pill && status.unlocked && view === "vault" && !isCreating()) {
+    const strip = pill.closest(".cat-strip");
+    if (strip) {
+      catDrag = {
+        pill,
+        strip,
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false,
+      };
+      return;
+    }
+  }
   const sw = e.target.closest(".theme-switch");
-  if (!sw || e.button !== 0) return;
+  if (!sw) return;
   const rect = sw.getBoundingClientRect();
   const modeAt = (clientX) => {
     const ratio = Math.min(0.999, Math.max(0, (clientX - rect.left) / rect.width));
@@ -1805,6 +1873,41 @@ app.addEventListener("pointerdown", (e) => {
 });
 
 document.addEventListener("pointermove", (e) => {
+  if (catDrag) {
+    if (!catDrag.moved && Math.hypot(e.clientX - catDrag.startX, e.clientY - catDrag.startY) > 6) {
+      catDrag.moved = true;
+      catDrag.pill.classList.add("is-dragging");
+      catDrag.strip.classList.add("is-sorting");
+    }
+    if (!catDrag.moved) return;
+    const pills = [...catDrag.strip.querySelectorAll('.cat-pill[data-cat-sortable="1"]')];
+    let target = null;
+    let insertAfter = false;
+    let bestDist = Infinity;
+    for (const candidate of pills) {
+      if (candidate === catDrag.pill) continue;
+      const r = candidate.getBoundingClientRect();
+      // 同行优先按水平中心判定，支持多行自动换行的分类条。
+      const rowPenalty = e.clientY < r.top || e.clientY > r.bottom ? 10000 : 0;
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const dist = rowPenalty + Math.hypot(e.clientX - cx, e.clientY - cy);
+      if (dist < bestDist) {
+        bestDist = dist;
+        target = candidate;
+        insertAfter = e.clientX > cx;
+      }
+    }
+    if (target) {
+      const ref = insertAfter ? target.nextSibling : target;
+      if (ref !== catDrag.pill && catDrag.pill.nextSibling !== ref) {
+        catDrag.strip.insertBefore(catDrag.pill, ref);
+      } else if (!insertAfter && target.previousSibling !== catDrag.pill) {
+        catDrag.strip.insertBefore(catDrag.pill, target);
+      }
+    }
+    return;
+  }
   if (!themeDrag) return;
   if (Math.abs(e.clientX - themeDrag.startX) > 4) themeDrag.moved = true;
   if (!themeDrag.moved) return;
@@ -1815,7 +1918,38 @@ document.addEventListener("pointermove", (e) => {
   }
 });
 
+function finishCatDrag() {
+  if (!catDrag) return;
+  const { pill, strip, moved } = catDrag;
+  catDrag = null;
+  pill.classList.remove("is-dragging");
+  strip.classList.remove("is-sorting");
+  if (!moved) return;
+  pill.dataset.skipClick = "1";
+  const nextOrder = [...strip.querySelectorAll('.cat-pill[data-cat-sortable="1"]')].map(
+    (node) => node.dataset.cat,
+  );
+  if (
+    nextOrder.length === categoryOrder.length &&
+    nextOrder.every((id, i) => id === categoryOrder[i])
+  ) {
+    return;
+  }
+  categoryOrder = nextOrder;
+  run(async () => {
+    try {
+      await invoke("category_reorder", { order: nextOrder });
+      await load();
+    } catch (err) {
+      await load().catch(() => {});
+      if (status.unlocked && view === "vault") render();
+      throw err;
+    }
+  });
+}
+
 document.addEventListener("pointerup", () => {
+  finishCatDrag();
   if (!themeDrag) return;
   const { sw, moved, mode } = themeDrag;
   themeDrag = null;
@@ -1824,6 +1958,7 @@ document.addEventListener("pointerup", () => {
     run(() => saveTheme(mode));
   }
 });
+document.addEventListener("pointercancel", finishCatDrag);
 
 let searchTimer;
 app.addEventListener("input", (e) => {
@@ -2067,7 +2202,7 @@ systemDark.addEventListener("change", prefs);
 async function start() {
   initControls();
   if (!window.__TAURI__) {
-    app.innerHTML = `<main class="auth">${authBackdrop()}<section class="auth-content ef-brackets"><h1>ProtoOrigin</h1><p class="muted">${t("请在 ProtoOrigin 桌面应用中打开。密钥库不会在普通网页中解锁。", "Open this interface in the ProtoOrigin desktop app.")}</p></section></main>`;
+    app.innerHTML = `<main class="auth">${authBackdrop()}<section class="auth-content ef-brackets"><h1>ProtoOrigin</h1><p class="muted">${t("请在 ProtoOrigin 桌面应用中打开。协议库不会在普通网页中解锁。", "Open this interface in the ProtoOrigin desktop app.")}</p></section></main>`;
     mountTerrains(app);
     return;
   }
@@ -2089,8 +2224,8 @@ async function start() {
     if (node) node.innerHTML = syncFooter();
     toast(
       t(
-        "同步暂时失败，本机内容已保留。请到「设备与同步」查看状态。",
-        "Sync failed temporarily. Local data is retained. Check Devices & sync for details.",
+        "同步暂时失败，本机内容已保留。请前往「终端与同步」查看详情。",
+        "Sync failed temporarily. Local data is retained. Check Terminals & sync for details.",
       ),
     );
   });
@@ -2174,6 +2309,64 @@ function closeContextMenu() {
   document.querySelector("#context-menu")?.remove();
 }
 
+function positionContextMenu(menu, x, y) {
+  document.body.append(menu);
+  const rect = menu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 10);
+  const top = Math.min(y, window.innerHeight - rect.height - 10);
+  menu.style.left = Math.max(8, left) + "px";
+  menu.style.top = Math.max(8, top) + "px";
+}
+
+function openCategoryContextMenu(catId, x, y) {
+  closeContextMenu();
+  const isUncategorized = catId === "uncategorized";
+  const cat = isUncategorized ? null : categories.find((entry) => entry.id === catId);
+  if (!isUncategorized && !cat) return;
+  const title = isUncategorized ? uncategorizedTitle() : cat.name;
+  const menu = document.createElement("div");
+  menu.id = "context-menu";
+  menu.className = "context-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `<div class="context-menu-head"><span>${esc(title)}</span></div>
+    <button type="button" role="menuitem" data-cat-ctx="rename">${icon("edit")}<span>${t("重命名", "Rename")}</span></button>
+    ${
+      isUncategorized
+        ? uncategorizedName
+          ? `<div class="context-menu-sep" role="separator"></div>
+             <button type="button" role="menuitem" data-cat-ctx="reset">${icon("backup")}<span>${t("恢复默认名称", "Reset default name")}</span></button>`
+          : ""
+        : `<div class="context-menu-sep" role="separator"></div>
+           <button type="button" role="menuitem" class="danger" data-cat-ctx="delete">${icon("trash")}<span>${t("删除分类", "Delete category")}</span></button>`
+    }`;
+  positionContextMenu(menu, x, y);
+  menu.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-cat-ctx]");
+    if (!btn) return;
+    const action = btn.dataset.catCtx;
+    closeContextMenu();
+    run(async () => {
+      if (action === "rename") {
+        await leave(async () =>
+          categoryModal(
+            isUncategorized
+              ? { id: "uncategorized", name: uncategorizedName || "" }
+              : cat,
+          ),
+        );
+      } else if (action === "reset") {
+        await leave(async () => {
+          await invoke("category_save", { id: "uncategorized", name: "" });
+          await load();
+          render();
+        });
+      } else if (action === "delete" && cat) {
+        await leave(async () => confirmDeleteCategory(cat));
+      }
+    });
+  });
+}
+
 function openContextMenu(item, x, y) {
   closeContextMenu();
   const menu = document.createElement("div");
@@ -2192,12 +2385,7 @@ function openContextMenu(item, x, y) {
            <div class="context-menu-sep" role="separator"></div>
            <button type="button" role="menuitem" class="danger" data-ctx="trash" data-id="${esc(item.id)}">${icon("trash")}<span>${t("移入回收站", "Move to trash")}</span></button>`
     }`;
-  document.body.append(menu);
-  const rect = menu.getBoundingClientRect();
-  const left = Math.min(x, window.innerWidth - rect.width - 10);
-  const top = Math.min(y, window.innerHeight - rect.height - 10);
-  menu.style.left = Math.max(8, left) + "px";
-  menu.style.top = Math.max(8, top) + "px";
+  positionContextMenu(menu, x, y);
 
   menu.addEventListener("click", (ev) => {
     const btn = ev.target.closest("button[data-ctx]");
@@ -2237,12 +2425,32 @@ function openContextMenu(item, x, y) {
   });
 }
 
-app.addEventListener("contextmenu", (e) => {
-  const card = e.target.closest("[data-item]");
-  if (!card || !status.unlocked || view !== "vault") return;
-  const item = items.find((entry) => entry.id === card.dataset.item);
-  if (!item) return;
+document.addEventListener("contextmenu", (e) => {
   e.preventDefault();
+  if (!status.unlocked || view !== "vault") {
+    closeContextMenu();
+    return;
+  }
+  const pill = e.target?.closest?.(".cat-pill[data-cat]");
+  if (pill) {
+    const id = pill.dataset.cat;
+    if (id === "uncategorized" || categories.some((c) => c.id === id)) {
+      openCategoryContextMenu(id, e.clientX, e.clientY);
+    } else {
+      closeContextMenu();
+    }
+    return;
+  }
+  const card = e.target?.closest?.("[data-item]");
+  if (!card) {
+    closeContextMenu();
+    return;
+  }
+  const item = items.find((entry) => entry.id === card.dataset.item);
+  if (!item) {
+    closeContextMenu();
+    return;
+  }
   openContextMenu(item, e.clientX, e.clientY);
 });
 

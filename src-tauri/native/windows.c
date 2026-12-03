@@ -132,3 +132,10 @@ bool po_watch_session(HWND hwnd, void *owner, void (*callback)(void *)) {
     session.lock = callback;
     return true;
 }
+
+bool po_system_prefers_english(void) {
+    WCHAR name[LOCALE_NAME_MAX_LENGTH];
+    if (GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) <= 0) return false;
+    return (name[0] == L'e' || name[0] == L'E') && (name[1] == L'n' || name[1] == L'N') &&
+           (name[2] == L'\0' || name[2] == L'-' || name[2] == L'_');
+}

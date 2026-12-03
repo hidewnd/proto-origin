@@ -4,7 +4,8 @@ impl Vault {
     pub fn command(&mut self, action: &str, args: &Value) -> Result<Value> {
         match action {
             "list" => {
-                let categories = self.categories()?;
+                let (categories, category_order) = self.ordered_categories()?;
+                let uncategorized_name = self.uncategorized_name()?;
                 let selected = args["category"].as_str().unwrap_or("all");
                 let query = args["query"].as_str().unwrap_or("").to_lowercase();
                 let mut items = vec![];
@@ -73,7 +74,12 @@ impl Vault {
                 }
                 items.sort_by_key(|item| item["name"].as_str().unwrap_or_default().to_lowercase());
                 Ok(
-                    json!({"items":items,"categories":categories.into_iter().map(|c|json!({"id":c.id,"name":c.name})).collect::<Vec<_>>()}),
+                    json!({
+                        "items": items,
+                        "categories": categories.into_iter().map(|c| json!({"id": c.id, "name": c.name})).collect::<Vec<_>>(),
+                        "category_order": category_order,
+                        "uncategorized_name": uncategorized_name,
+                    }),
                 )
             }
             "detail" => {
@@ -198,9 +204,34 @@ impl Vault {
                 Ok(json!({"removed": removed}))
             }
             "category_save" => {
+                if args["id"].as_str() == Some("uncategorized") {
+                    let name = args["name"].as_str().unwrap_or("").trim();
+                    if name.chars().count() > 100 {
+                        bail!("分类名称不能超过 100 个字符");
+                    }
+                    let sealed = if name.is_empty() {
+                        None
+                    } else {
+                        Some(self.seal("meta/uncategorized_name", name.as_bytes())?)
+                    };
+                    let tx = self.conn.transaction()?;
+                    match sealed {
+                        None => {
+                            tx.execute("DELETE FROM meta WHERE key='uncategorized_name'", [])?;
+                        }
+                        Some(sealed) => {
+                            set_meta(&tx, "uncategorized_name", &sealed)?;
+                        }
+                    }
+                    tx.commit()?;
+                    return Ok(json!({"id": "uncategorized"}));
+                }
                 let name = required(args, "name")?;
                 if name.trim().is_empty() {
                     bail!("分类名称不能为空");
+                }
+                if name.chars().count() > 100 {
+                    bail!("分类名称不能超过 100 个字符");
                 }
                 let id = match args["id"].as_str() {
                     Some(id) => {
@@ -222,6 +253,22 @@ impl Vault {
                 tx.commit()?;
                 Ok(json!({"id":id}))
             }
+            "category_reorder" => {
+                let raw_order = args["order"]
+                    .as_array()
+                    .context("缺少分类排序列表")?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                let categories = self.categories()?;
+                let normalized = Self::normalize_category_order(&raw_order, &categories);
+                let sealed =
+                    self.seal("meta/category_order", &serde_json::to_vec(&normalized)?)?;
+                let tx = self.conn.transaction()?;
+                set_meta(&tx, "category_order", &sealed)?;
+                tx.commit()?;
+                Ok(Value::Null)
+            }
             "category_delete" => {
                 let id = required(args, "id")?;
                 let mut category = self
@@ -239,6 +286,14 @@ impl Vault {
                         }
                     }
                 }
+                let saved_order = self.category_order()?;
+                let sealed_order = if saved_order.is_empty() {
+                    None
+                } else {
+                    let filtered: Vec<String> =
+                        saved_order.into_iter().filter(|entry| entry != id).collect();
+                    Some(self.seal("meta/category_order", &serde_json::to_vec(&filtered)?)?)
+                };
                 let tx = self.conn.transaction()?;
                 write_record(&tx, &self.key, &self.id, id, &Record::Category(category))?;
                 for item in affected {
@@ -249,6 +304,9 @@ impl Vault {
                         &item.id,
                         &Record::Item(item.clone()),
                     )?;
+                }
+                if let Some(sealed) = sealed_order {
+                    set_meta(&tx, "category_order", &sealed)?;
                 }
                 tx.commit()?;
                 Ok(Value::Null)

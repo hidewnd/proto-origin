@@ -27,6 +27,41 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn tray_menu(app: &AppHandle, english: bool) -> Result<Menu<tauri::Wry>> {
+    let open = MenuItem::with_id(
+        app,
+        "tray-open",
+        if english { "Open" } else { "打开主窗口" },
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(
+        app,
+        "tray-quit",
+        if english { "Quit" } else { "退出" },
+        true,
+        None::<&str>,
+    )?;
+    Ok(Menu::with_items(app, &[&open, &quit])?)
+}
+
+fn update_tray_language(app: &AppHandle, english: bool) {
+    let handle = app.clone();
+    // 托盘菜单与提示更新涉及原生 UI 对象，需派发到主线程执行。
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = handle.tray_by_id("main") {
+            if let Ok(menu) = tray_menu(&handle, english) {
+                let _ = tray.set_menu(Some(menu));
+            }
+            let _ = tray.set_tooltip(Some(if english {
+                "ProtoOrigin"
+            } else {
+                "协议源石 · ProtoOrigin"
+            }));
+        }
+    });
+}
+
 struct Runtime {
     engine: Arc<Mutex<Engine>>,
     sync: Arc<SyncService>,
@@ -279,6 +314,10 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
     ) {
         let _ = runtime.wake.try_send(());
     }
+    if action == "preferences" && args.get("language").is_some() {
+        let english = guard(&runtime.engine)?.prefers_english();
+        update_tray_language(app, english);
+    }
     Ok(result)
 }
 
@@ -344,12 +383,15 @@ pub fn run() {
                     .data_directory(root.join("webview"))
                     .build()?;
             }
-            let open =
-                MenuItem::with_id(app, "tray-open", "打开主窗口 / Open", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "tray-quit", "退出 / Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let engine = Engine::new(root.clone())?;
+            let english = engine.prefers_english();
+            let menu = tray_menu(app.handle(), english)?;
             let tray = TrayIconBuilder::with_id("main")
-                .tooltip("协议源石 · ProtoOrigin")
+                .tooltip(if english {
+                    "ProtoOrigin"
+                } else {
+                    "协议源石 · ProtoOrigin"
+                })
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "tray-open" => show_main_window(app),
@@ -377,7 +419,7 @@ pub fn run() {
                     })
             };
             tray.build(app)?;
-            let engine = Arc::new(Mutex::new(Engine::new(root.clone())?));
+            let engine = Arc::new(Mutex::new(engine));
             let core = engine.clone();
             let events = app.handle().clone();
             let ipc = ipc::serve(ipc::socket_path(&root)?, move |token, tool, args| {

@@ -136,6 +136,14 @@ fn open_startup_vault(root: &Path, instance: &str) -> Result<Vault> {
 }
 
 impl Engine {
+    pub fn prefers_english(&self) -> bool {
+        match self.settings.preferences.language.as_str() {
+            "en" => true,
+            "zh" => false,
+            _ => native::system_prefers_english(),
+        }
+    }
+
     pub(crate) fn export_recovery(&self, path: &Path) -> Result<()> {
         self.creation
             .as_ref()

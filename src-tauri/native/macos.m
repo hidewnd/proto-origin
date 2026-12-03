@@ -126,3 +126,10 @@ void po_watch_session(NSWindow *window, void *owner, POLockCallback callback) {
     [workspace addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:nil usingBlock:lock];
     [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(__unused NSNotification *n){ po_clear_clipboard(); }];
 }
+
+bool po_system_prefers_english(void) {
+    @autoreleasepool {
+        NSString *lang = NSLocale.preferredLanguages.firstObject;
+        return lang && [[lang lowercaseString] hasPrefix:@"en"];
+    }
+}
