@@ -135,18 +135,13 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 ### 发布桌面更新
 
-使用 Tauri CLI `2.13.0` 或更新版本生成更新签名密钥，并安全备份。将生成的 base64 公钥内容放入 GitHub 仓库变量 `PROTOORIGIN_UPDATER_PUBKEY`，私钥内容放入 Actions Secret `TAURI_SIGNING_PRIVATE_KEY`；密钥有密码时，将密码放入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。已安装的应用信任对应公钥，后续版本需继续使用同一签名密钥。
+正式私钥保存在签名用的 Mac 上。从 v0.3.3 开始，已安装的客户端信任 `~/.tauri/protoorigin.key.pub` 中的公钥。
 
-```sh
-cargo install tauri-cli --version 2.13.0 --locked
-cargo tauri signer generate -w ~/.tauri/protoorigin.key
-```
-
-公钥变量填写 `protoorigin.key.pub` 的文件内容，私钥 Secret 填写 `protoorigin.key` 的文件内容。
-
-将 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/Info.plist` 中的桌面版本保持一致。推送 `v0.3.3` 这类正式版本标签后，**Desktop release** 工作流会测试并构建两端，使用包含版本号的签名签署完整更新包，再按构建时嵌入的公钥校验。DMG、便携 ZIP、macOS 更新归档、签名及 `latest.json` 全部上传到草稿 Release 后才正式发布。上传失败时，可在 Release 仍为草稿期间重跑。
-
-更新签名用于验证下载包的来源；操作系统代码签名和 macOS 公证沿用现有分发配置。[Tauri 更新文档](https://v2.tauri.app/plugin/updater/)
+1. 将 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 和 `src-tauri/Info.plist` 中的桌面版本号设为同一值。构建 macOS Universal 应用和 Windows x64 便携 ZIP 前，在两个构建环境中都把 `PROTOORIGIN_UPDATER_PUBKEY` 设为该公钥文件的内容。
+2. 在 Mac 上将本版 DMG 和 Windows ZIP 放入同一个发布目录。用 `COPYFILE_DISABLE=1 tar -czf "ProtoOrigin-${version}-macOS-Universal.app.tar.gz" -C dist ProtoOrigin.app` 归档完整应用，并将归档放入该目录。`version` 使用不带 `v` 前缀的版本号。
+3. 将 `TAURI_SIGNING_PRIVATE_KEY_PATH` 设为本机加密私钥的路径。使用 Tauri CLI 2.13.0 或更新版本，对 macOS 更新归档和 Windows ZIP 分别执行 `cargo tauri signer sign --app-version "$version" "$package"`。签名密码保存在这台 Mac 的登录钥匙串中。
+4. 安装 Python 3.11 或更新版本及 `minisign` 后，在仓库根目录执行 `python3 scripts/release.py manifest "v$version" --directory "$release_dir" --notes "$notes_file"`。脚本校验两个更新包的签名，在发布目录生成 `latest.json`。
+5. 用 Safari 打开 GitHub Releases，选择指向已验证提交的版本标签，创建发布草稿。上传 DMG、macOS 更新归档、Windows ZIP、两份 `.sig` 签名和 `latest.json`。六个附件全部上传完成后，选中 **Latest** 并发布。
 
 ### 个人中继（Docker 部署）
 

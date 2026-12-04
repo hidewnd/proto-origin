@@ -144,18 +144,13 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 ### Publishing desktop updates
 
-Generate and securely back up a Tauri updater signing key using Tauri CLI `2.13.0` or later. Store the generated base64 public key in the GitHub repository variable `PROTOORIGIN_UPDATER_PUBKEY`, the private key contents in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`, and its password in `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` when applicable. Keep the signing key for future releases because installed apps trust its public key.
+Keep the release signing key on the signing Mac. Apps installed from v0.3.3 onward trust the public key in `~/.tauri/protoorigin.key.pub`.
 
-```sh
-cargo install tauri-cli --version 2.13.0 --locked
-cargo tauri signer generate -w ~/.tauri/protoorigin.key
-```
-
-Use the contents of `protoorigin.key.pub` for the public key variable and `protoorigin.key` for the private key secret.
-
-Set the same desktop version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `src-tauri/Info.plist`. A pushed stable tag such as `v0.3.3` starts **Desktop release**. The workflow tests and builds both platforms, signs each complete update package with its version, and verifies the signatures against the public key embedded in those builds. It uploads the DMG, portable ZIP, macOS update archive, signatures, and `latest.json` to a draft release, then publishes it after all files are ready. A failed upload can be retried while the release is still a draft.
-
-Updater signatures authenticate downloaded packages. OS-level signing and macOS notarization follow the existing distribution setup. [Tauri updater documentation](https://v2.tauri.app/plugin/updater/)
+1. Match the release version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `src-tauri/Info.plist`. Before building the macOS Universal app and the Windows x64 portable ZIP, set `PROTOORIGIN_UPDATER_PUBKEY` in both build environments to the contents of the public key file.
+2. On the Mac, collect the DMG and Windows ZIP for that version in one release directory. Archive the complete app with `COPYFILE_DISABLE=1 tar -czf "ProtoOrigin-${version}-macOS-Universal.app.tar.gz" -C dist ProtoOrigin.app`, using the version without the `v` prefix. Place the archive in the same directory.
+3. Set `TAURI_SIGNING_PRIVATE_KEY_PATH` to the local path of the encrypted signing key. Use Tauri CLI 2.13.0 or later to run `cargo tauri signer sign --app-version "$version" "$package"` for the macOS update archive and the Windows ZIP. Use the signing password stored in the Mac login keychain.
+4. With Python 3.11 or later and `minisign` installed, run `python3 scripts/release.py manifest "v$version" --directory "$release_dir" --notes "$notes_file"` from the repository root. The script verifies both signed packages and writes `latest.json`.
+5. Open GitHub Releases in Safari and draft a release for the version tag at the tested commit. Upload the DMG, macOS update archive, Windows ZIP, both `.sig` files, and `latest.json`. Publish it as **Latest** after all six uploads finish.
 
 ### Relay Server (Docker)
 
