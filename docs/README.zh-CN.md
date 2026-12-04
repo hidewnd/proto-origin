@@ -4,7 +4,7 @@
 
 <p align="center"><strong>支持离线使用的 macOS 与 Windows x64 个人密钥管理器 —— 基于 Tauri 2 与 Rust 构建，提供个人中继端到端密文同步与面向 AI 客户端的字段级 MCP 桥接。</strong></p>
 
-<p align="center"><a href="#安装与部署"><img src="https://img.shields.io/badge/version-v0.3.2-blue.svg" alt="版本" /></a> <a href="#安装与部署"><img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%20x64-lightgrey.svg" alt="平台" /></a> <a href="#从源码构建"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="技术栈" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="许可证" /></a></p>
+<p align="center"><a href="#安装与部署"><img src="https://img.shields.io/badge/version-v0.3.3-blue.svg" alt="版本" /></a> <a href="#安装与部署"><img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%20x64-lightgrey.svg" alt="平台" /></a> <a href="#从源码构建"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="技术栈" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="许可证" /></a></p>
 
 <p align="center"><a href="../README.md">English</a> | <strong>简体中文</strong></p>
 
@@ -30,17 +30,23 @@
 
 ### macOS（通用构建）
 
-- 打开 `dist/ProtoOrigin-0.3.2-macOS-Universal.dmg`，将 **ProtoOrigin** 拖入“应用程序”，也可以直接打开 `dist/ProtoOrigin.app`。
+- 打开 `dist/ProtoOrigin-0.3.3-macOS-Universal.dmg`，将 **ProtoOrigin** 拖入“应用程序”，也可以直接打开 `dist/ProtoOrigin.app`。
 - 通用构建支持 Apple Silicon 和 Intel，最低系统版本为 `macOS 12`，采用本机 ad hoc 签名。
 - 个人库及设备设置存放在 `~/Library/Application Support/com.protoorigin.desktop/`。
 
 ### Windows x64（便携版）
 
-- 解压 `dist/ProtoOrigin-0.3.2-Windows-x64.zip` 到你有写入权限的目录。
+- 解压 `dist/ProtoOrigin-0.3.3-Windows-x64.zip` 到你有写入权限的目录。
 - 两个 EXE 保持同级，双击 `protoorigin.exe` 启动。密钥库、设备设置、本机凭据和 WebView2 数据都在 EXE 同级的 `data\` 中。
 - **升级**：升级前先退出旧版，首次启动会把旧目录 `%LOCALAPPDATA%\com.protoorigin.desktop` 的应用数据复制到新目录，同时保留旧文件。
 - **迁移**：移动安装位置时请一并移动两个 EXE 和 `data\`；跨机器恢复请使用加密备份与恢复密钥。
 - 此便携包未签名。缺少 WebView2 Runtime 时可从[微软官网下载](https://developer.microsoft.com/microsoft-edge/webview2/#download)。
+
+### 程序更新
+
+应用启动后及托盘运行期间会检查 GitHub Releases，也可在“关于”页手动检查。发现新版本后，点击“更新并重启”即可下载完整签名包并安装。Windows 会在原目录替换两个 EXE，并保留 `data\`；若 MCP 客户端仍在使用桥接程序，需要先断开连接。macOS 会替换应用包。
+
+`0.3.2` 用户需要先手动升级一次到包含更新功能的版本。本地构建时，需设置编译环境变量 `PROTOORIGIN_UPDATER_PUBKEY`，以便检查和安装签名版本。
 
 ### 后台运行与托盘恢复
 
@@ -126,6 +132,21 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ./scripts/build-macos.sh --universal
 ./scripts/package-dmg.sh
 ```
+
+### 发布桌面更新
+
+使用 Tauri CLI `2.13.0` 或更新版本生成更新签名密钥，并安全备份。将生成的 base64 公钥内容放入 GitHub 仓库变量 `PROTOORIGIN_UPDATER_PUBKEY`，私钥内容放入 Actions Secret `TAURI_SIGNING_PRIVATE_KEY`；密钥有密码时，将密码放入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。已安装的应用信任对应公钥，后续版本需继续使用同一签名密钥。
+
+```sh
+cargo install tauri-cli --version 2.13.0 --locked
+cargo tauri signer generate -w ~/.tauri/protoorigin.key
+```
+
+公钥变量填写 `protoorigin.key.pub` 的文件内容，私钥 Secret 填写 `protoorigin.key` 的文件内容。
+
+将 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/Info.plist` 中的桌面版本保持一致。推送 `v0.3.3` 这类正式版本标签后，**Desktop release** 工作流会测试并构建两端，使用包含版本号的签名签署完整更新包，再按构建时嵌入的公钥校验。DMG、便携 ZIP、macOS 更新归档、签名及 `latest.json` 全部上传到草稿 Release 后才正式发布。上传失败时，可在 Release 仍为草稿期间重跑。
+
+更新签名用于验证下载包的来源；操作系统代码签名和 macOS 公证沿用现有分发配置。[Tauri 更新文档](https://v2.tauri.app/plugin/updater/)
 
 ### 个人中继（Docker 部署）
 

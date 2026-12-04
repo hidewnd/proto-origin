@@ -5,6 +5,9 @@ pub mod native;
 mod paths;
 mod state;
 pub mod sync;
+#[cfg(any(windows, test))]
+mod update_portable;
+mod updates;
 pub mod vault;
 
 pub use app::run;

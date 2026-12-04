@@ -1,4 +1,46 @@
 /* Arknights: Endfield Industrial Design System — ProtoOrigin */
+#update-notice {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 90;
+  max-width: min(460px, calc(100vw - 48px));
+  padding: 16px 20px;
+  border: 1px solid var(--outline);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+
+#update-notice[hidden] {
+  display: none;
+}
+
+#update-notice .actions {
+  margin-bottom: 0;
+}
+
+.update-controls {
+  margin-top: 20px;
+}
+
+.update-controls button + button {
+  margin-left: 8px;
+}
+
+.update-controls p {
+  overflow-wrap: anywhere;
+}
+
+.update-notes {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 35vh;
+  overflow-y: auto;
+}
+
 @font-face {
   font-family: "EndfieldScript";
   src: url("./fonts/EndfieldByButan.ttf") format("truetype");

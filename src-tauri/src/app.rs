@@ -42,6 +42,16 @@ fn tray_menu(app: &AppHandle, english: bool) -> Result<Menu<tauri::Wry>> {
         true,
         None::<&str>,
     )?;
+    let available = app.state::<crate::updates::Updates>().status()?;
+    if let Some(version) = available["version"].as_str() {
+        let title = if english {
+            format!("Version {version} available")
+        } else {
+            format!("可更新至 {version}")
+        };
+        let update = MenuItem::with_id(app, "tray-update", title, true, None::<&str>)?;
+        return Ok(Menu::with_items(app, &[&open, &update, &quit])?);
+    }
     Ok(Menu::with_items(app, &[&open, &quit])?)
 }
 
@@ -60,6 +70,13 @@ fn update_tray_language(app: &AppHandle, english: bool) {
             }));
         }
     });
+}
+
+pub(crate) fn refresh_update_tray(app: &AppHandle) {
+    let runtime = app.state::<Runtime>();
+    if let Ok(engine) = guard(&runtime.engine) {
+        update_tray_language(app, engine.prefers_english());
+    };
 }
 
 struct Runtime {
@@ -327,6 +344,11 @@ async fn dispatch(
     action: String,
     args: Value,
 ) -> std::result::Result<Value, String> {
+    if action.starts_with("update_") {
+        return crate::updates::dispatch(&app, &action, &args)
+            .await
+            .map_err(|e| format!("{e:#}"));
+    }
     if matches!(
         action.as_str(),
         "copy" | "copy_token" | "copy_mcp_config" | "locked_view_ready"
@@ -375,6 +397,12 @@ pub fn run() {
         context
     };
     let app = tauri::Builder::default()
+        .plugin(
+            tauri_plugin_updater::Builder::new()
+                .pubkey(crate::updates::PUBLIC_KEY)
+                .build(),
+        )
+        .manage(crate::updates::Updates::default())
         .setup(|app| {
             let root = native::app_root()?;
             #[cfg(windows)]
@@ -394,6 +422,10 @@ pub fn run() {
                 })
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray-update" => {
+                        show_main_window(app);
+                        let _ = app.emit("show-update", ());
+                    }
                     "tray-open" => show_main_window(app),
                     "tray-quit" => app.exit(0),
                     _ => {}
@@ -460,6 +492,7 @@ pub fn run() {
                 wake,
                 _ipc: ipc,
             });
+            crate::updates::start(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

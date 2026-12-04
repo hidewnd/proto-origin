@@ -1,0 +1,120 @@
+name: Desktop release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+env:
+  PROTOORIGIN_UPDATER_PUBKEY: ${{ vars.PROTOORIGIN_UPDATER_PUBKEY }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate release version and public key
+        shell: bash
+        run: python scripts/release.py check-version "$GITHUB_REF_NAME"
+      - name: Install Rust and Tauri signer
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo install tauri-cli --version 2.13.0 --locked
+          cargo tauri signer sign --help | grep -- --app-version
+      - name: Test desktop core and portable update behavior
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - name: Exercise Windows replacement and rollback
+        if: matrix.platform == 'windows'
+        run: python scripts/test-portable-update.py
+      - name: Build macOS universal app and DMG
+        if: matrix.platform == 'macos'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          ./scripts/build-macos.sh --universal
+          ./scripts/package-dmg.sh
+          version="${GITHUB_REF_NAME#v}"
+          COPYFILE_DISABLE=1 tar -czf "dist/ProtoOrigin-$version-macOS-Universal.app.tar.gz" -C dist ProtoOrigin.app
+      - name: Build Windows portable ZIP
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - name: Sign update package with its version
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          version="${GITHUB_REF_NAME#v}"
+          if [ '${{ matrix.platform }}' = macos ]; then
+            package="dist/ProtoOrigin-$version-macOS-Universal.app.tar.gz"
+          else
+            package="dist/ProtoOrigin-$version-Windows-x64.zip"
+          fi
+          cargo tauri signer sign --app-version "$version" "$package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*.app.tar.gz
+            dist/*.zip
+            dist/*.sig
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: dist
+      - name: Install signature verifier
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes minisign
+      - name: Prepare draft and release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --json isDraft > release-state.json 2>/dev/null; then
+            python -c 'import json; assert json.load(open("release-state.json"))["isDraft"], "Release is already published"'
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "ProtoOrigin $GITHUB_REF_NAME" --generate-notes
+          fi
+          gh release view "$GITHUB_REF_NAME" --json body --jq .body > "$RUNNER_TEMP/release-notes.txt"
+      - name: Verify every signature and generate latest.json
+        run: python scripts/release.py manifest "$GITHUB_REF_NAME" --notes "$RUNNER_TEMP/release-notes.txt"
+      - name: Publish completed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

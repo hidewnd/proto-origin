@@ -4,7 +4,7 @@
 
 <p align="center"><strong>Offline-first personal secret manager for macOS and Windows x64 — built with Tauri 2, Rust, end-to-end encrypted relay sync, and field-level MCP access for AI clients.</strong></p>
 
-<p align="center"><a href="#installation"><img src="https://img.shields.io/badge/version-v0.3.2-blue.svg" alt="Version" /></a> <a href="#installation"><img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%20x64-lightgrey.svg" alt="Platform" /></a> <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="Stack" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License" /></a></p>
+<p align="center"><a href="#installation"><img src="https://img.shields.io/badge/version-v0.3.3-blue.svg" alt="Version" /></a> <a href="#installation"><img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%20x64-lightgrey.svg" alt="Platform" /></a> <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="Stack" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License" /></a></p>
 
 <p align="center"><strong>English</strong> | <a href="docs/README.zh-CN.md">简体中文</a></p>
 
@@ -30,18 +30,24 @@
 
 ### macOS (Universal)
 
-- Open `dist/ProtoOrigin-0.3.2-macOS-Universal.dmg` and drag **ProtoOrigin** into **Applications**, or launch `dist/ProtoOrigin.app` directly.
+- Open `dist/ProtoOrigin-0.3.3-macOS-Universal.dmg` and drag **ProtoOrigin** into **Applications**, or launch `dist/ProtoOrigin.app` directly.
 - Universal binary supporting Apple Silicon and Intel (`macOS 12+`), ad-hoc signed locally.
 - Local vaults and device settings are stored in `~/Library/Application Support/com.protoorigin.desktop/`.
 
 ### Windows x64 (Portable)
 
-- Extract `dist/ProtoOrigin-0.3.2-Windows-x64.zip` into a directory where you have write permissions.
+- Extract `dist/ProtoOrigin-0.3.3-Windows-x64.zip` into a directory where you have write permissions.
 - Keep both `.exe` files in the same directory and double-click `protoorigin.exe` to launch.
 - Vaults, device settings, local credentials, and WebView2 data are stored in a `data\` folder next to the executables.
 - **Upgrading**: Exit the previous version first. On first launch, the portable build copies existing app data from `%LOCALAPPDATA%\com.protoorigin.desktop` into `data\` while keeping the old files intact.
 - **Relocating**: Move both `.exe` files together with `data\`. To migrate across machines, use an encrypted backup and recovery key.
 - This portable build is unsigned. If **WebView2 Runtime** is missing, download it from [Microsoft Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/#download).
+
+### App updates
+
+ProtoOrigin checks GitHub Releases at startup and while running in the tray. Open **About** to check manually. When an update is available, choose **Update and restart** to download the complete signed package and install it. Windows updates replace both executables in their existing directory and keep the `data\` folder. Disconnect MCP clients if they are still using the bridge executable. macOS updates replace the application bundle.
+
+Version `0.3.2` needs one manual upgrade to a build that includes the updater. Locally built apps need `PROTOORIGIN_UPDATER_PUBKEY` set at build time to check and install signed releases.
 
 ### Background & Tray Behavior
 
@@ -135,6 +141,21 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ./scripts/build-macos.sh --universal
 ./scripts/package-dmg.sh
 ```
+
+### Publishing desktop updates
+
+Generate and securely back up a Tauri updater signing key using Tauri CLI `2.13.0` or later. Store the generated base64 public key in the GitHub repository variable `PROTOORIGIN_UPDATER_PUBKEY`, the private key contents in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`, and its password in `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` when applicable. Keep the signing key for future releases because installed apps trust its public key.
+
+```sh
+cargo install tauri-cli --version 2.13.0 --locked
+cargo tauri signer generate -w ~/.tauri/protoorigin.key
+```
+
+Use the contents of `protoorigin.key.pub` for the public key variable and `protoorigin.key` for the private key secret.
+
+Set the same desktop version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `src-tauri/Info.plist`. A pushed stable tag such as `v0.3.3` starts **Desktop release**. The workflow tests and builds both platforms, signs each complete update package with its version, and verifies the signatures against the public key embedded in those builds. It uploads the DMG, portable ZIP, macOS update archive, signatures, and `latest.json` to a draft release, then publishes it after all files are ready. A failed upload can be retried while the release is still a draft.
+
+Updater signatures authenticate downloaded packages. OS-level signing and macOS notarization follow the existing distribution setup. [Tauri updater documentation](https://v2.tauri.app/plugin/updater/)
 
 ### Relay Server (Docker)
 

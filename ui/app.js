@@ -265,7 +265,7 @@ function modal(title, body, buttons) {
         if (e instanceof LifecycleCanceled) return;
         if (d.isConnected) d.querySelector(".error").textContent = String(e);
       } finally {
-        b.disabled = false;
+        b.disabled = d.dataset.busy === "true";
       }
     };
     d.querySelector(".actions").append(b);
@@ -273,6 +273,117 @@ function modal(title, body, buttons) {
   d.addEventListener("close", () => d.remove());
   d.showModal();
   return d;
+}
+
+const updates = {
+  available: null,
+  dismissed: null,
+  checking: false,
+  installing: false,
+  ready: false,
+  requested: false,
+  message: "",
+  failed: false,
+};
+
+// 更新属于应用生命周期，切换或锁定密钥库时仍需接收下载结果。
+const invokeUpdate = (action, args = {}) =>
+  window.__TAURI__.core.invoke("dispatch", { action, args });
+
+function renderUpdates() {
+  const controls = document.querySelector("#update-controls");
+  if (controls) {
+    controls.innerHTML = `${button(updates.checking ? t("正在检查…", "Checking…") : t("检查更新", "Check for updates"), "update-check", "secondary")}
+      ${updates.available ? button(t(`更新至 ${esc(updates.available.version)}`, `Update to ${esc(updates.available.version)}`), "update-open", "primary") : ""}
+      <p class="${updates.failed ? "error" : "muted"}" role="status">${esc(updates.message)}</p>`;
+    controls.querySelector('[data-action="update-check"]').disabled = updates.checking || updates.installing;
+    const install = controls.querySelector('[data-action="update-open"]');
+    if (install) install.disabled = updates.installing;
+  }
+  const notice = document.querySelector("#update-notice");
+  if (!notice) return;
+  const safeView = ["welcome", "unlock", "password-unlock", "entry-options", "vault", "settings", "backup", "about", "mcp", "sync"].includes(view);
+  if (updates.requested && updates.ready && safeView && !document.hidden && !updates.installing &&
+      updates.available && !document.querySelector("dialog[open]")) {
+    updates.requested = false;
+    queueMicrotask(() => run(openUpdate));
+  }
+  notice.hidden = !updates.ready || document.hidden || !safeView || updates.installing ||
+    !updates.available || updates.dismissed === updates.available.version;
+  if (notice.hidden) return;
+  notice.innerHTML = `<span>${esc(t(`发现新版本 ${updates.available.version}`, `Version ${updates.available.version} is available`))}</span><div class="actions"><button type="button" class="secondary" data-update-open>${t("查看更新", "View update")}</button><button type="button" class="ghost" data-update-later>${t("稍后", "Later")}</button></div>`;
+  notice.querySelector("[data-update-open]").onclick = () => run(openUpdate);
+  notice.querySelector("[data-update-later]").onclick = () => {
+    updates.dismissed = updates.available.version;
+    renderUpdates();
+  };
+}
+
+async function checkUpdates() {
+  if (updates.checking || updates.installing) return;
+  updates.checking = true;
+  updates.message = t("正在连接 GitHub Releases…", "Connecting to GitHub Releases…");
+  updates.failed = false;
+  renderUpdates();
+  try {
+    updates.available = await invokeUpdate("update_check");
+    updates.dismissed = null;
+    updates.message = updates.available
+      ? t(`发现新版本 ${updates.available.version}`, `Version ${updates.available.version} is available`)
+      : t("当前已是最新版本。", "You are up to date.");
+  } catch (cause) {
+    updates.failed = true;
+    updates.message = t("检查更新失败，请重试。", "Could not check for updates. Try again.") + ` ${String(cause)}`;
+  } finally {
+    updates.checking = false;
+    renderUpdates();
+  }
+}
+
+async function openUpdate() {
+  if (!updates.available || updates.installing || document.querySelector("#update-dialog")) return;
+  const previousEditor = editing;
+  await leave(async () => {
+    const update = updates.available;
+    if (!update) return;
+    if (previousEditor && !editing) render();
+    const dialog = modal(
+      esc(t(`更新至 ${update.version}`, `Update to ${update.version}`)),
+      `<p class="update-notes">${esc(update.notes || t("此版本未提供更新说明。", "No release notes provided."))}</p><p class="muted">${onWindows()
+        ? t("更新将退出并重新启动程序。请先断开 AI 客户端的 MCP 连接，以便更新桥接程序。", "The app will quit and restart. Disconnect MCP in your AI clients so the bridge can be updated.")
+        : t("更新完成后将重新启动程序。", "The app will restart after the update.")}</p><p data-update-progress role="status"></p>`,
+      [
+        [t("稍后", "Later"), "ghost", () => {
+          updates.dismissed = update.version;
+          renderUpdates();
+        }],
+        [t("更新并重启", "Update and restart"), "primary", async (node) => {
+          if (updates.installing) return false;
+          updates.installing = true;
+          node.dataset.busy = "true";
+          renderUpdates();
+          node.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+          node.querySelector("[data-update-progress]").textContent = t("正在下载并验证更新，请稍候…", "Downloading and verifying the update. Please wait…");
+          try {
+            await invokeUpdate("update_install", { version: update.version });
+            node.querySelector("[data-update-progress]").textContent = t("更新已就绪，正在重新启动…", "Update ready. Restarting…");
+            return false;
+          } catch (cause) {
+            updates.installing = false;
+            delete node.dataset.busy;
+            node.querySelector("[data-update-progress]").textContent = "";
+            node.querySelectorAll("button").forEach((button) => { button.disabled = false; });
+            renderUpdates();
+            throw cause;
+          }
+        }],
+      ],
+    );
+    dialog.id = "update-dialog";
+    dialog.addEventListener("cancel", (event) => {
+      if (updates.installing) event.preventDefault();
+    });
+  });
 }
 
 async function leave(next) {
@@ -319,7 +430,10 @@ function resetSensitive() {
   sessionEpoch++;
   renderId++;
   clearConnections();
-  document.querySelectorAll("dialog").forEach((d) => d.remove());
+  document.querySelectorAll("dialog").forEach((d) => {
+    // 安装弹窗只含公开版本信息，锁屏后仍需保留忙碌保护和下载错误。
+    if (d.id !== "update-dialog" || d.dataset.busy !== "true") d.remove();
+  });
   editing = null;
   editTemplate = null;
   templateQuery = "";
@@ -586,6 +700,7 @@ function render() {
   if (view === "unlock" || view === "password-unlock")
     app.querySelector("#unlock-form input, #unlock-form .primary")?.focus();
   scheduleExpiry();
+  renderUpdates();
 }
 
 function syncFooter() {
@@ -1319,8 +1434,10 @@ async function about() {
         <div><dt>${t("当前平台", "Platform")}</dt><dd>${onWindows() ? "Windows" : "macOS"}</dd></div>
         <div class="about-meta-repo"><dt>${t("开源仓库", "Open-source repository")}</dt><dd class="about-repo"><a class="about-link" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${REPO_URL}</a><button type="button" class="icon-button about-copy" data-action="copy-repo" title="${t("复制仓库地址", "Copy repository URL")}" aria-label="${t("复制仓库地址", "Copy repository URL")}">${icon("copy")}</button></dd></div>
       </dl>
+      <div id="update-controls" class="update-controls"></div>
     </section>
     <section class="panel"><h2>${t("操作日志", "Activity log")}</h2><p class="muted">${t("显示当前协议库在这台终端上最近的 200 条操作。", "Shows the 200 most recent operations for this vault on this terminal.")}</p><div id="operation-log" aria-live="polite">${t("正在读取…", "Loading…")}</div></section>`;
+  renderUpdates();
   const log = page.querySelector("#operation-log");
   const names = {
     create_finish: ["初始化协议库", "Initialized vault"], backup_restore: ["恢复备份", "Restored backup"],
@@ -1400,6 +1517,8 @@ async function advanced(page) {
 }
 
 const actions = {
+  "update-check": checkUpdates,
+  "update-open": openUpdate,
   "copy-repo": async () => {
     await navigator.clipboard.writeText(REPO_URL);
     toast(t("已复制开源仓库地址", "Repository URL copied"));
@@ -2206,6 +2325,31 @@ async function start() {
     mountTerrains(app);
     return;
   }
+  const notice = document.createElement("aside");
+  notice.id = "update-notice";
+  notice.setAttribute("aria-live", "polite");
+  notice.hidden = true;
+  document.body.append(notice);
+  await window.__TAURI__.event.listen("update-available", ({ payload }) => {
+    updates.available = payload;
+    updates.failed = false;
+    updates.message = payload
+      ? t(`发现新版本 ${payload.version}`, `Version ${payload.version} is available`)
+      : t("当前已是最新版本。", "You are up to date.");
+    if (!payload) {
+      updates.requested = false;
+      if (!updates.installing) document.querySelector("#update-dialog")?.close();
+    }
+    renderUpdates();
+  });
+  await window.__TAURI__.event.listen("show-update", () => {
+    if (updates.ready && !updates.available) return;
+    updates.requested = true;
+    renderUpdates();
+  });
+  document.addEventListener("visibilitychange", renderUpdates);
+  document.addEventListener("close", renderUpdates, true);
+  window.addEventListener("focus", renderUpdates);
   await window.__TAURI__.event.listen("locked", () => {
     resetSensitive();
     status = { unlocked: false, preferences: status.preferences };
@@ -2265,6 +2409,14 @@ async function start() {
   });
   await home();
   if (!status.unlocked) await invoke("locked_view_ready");
+  updates.ready = true;
+  // 后台检查可能先于页面订阅完成，从同一份后端缓存补读结果。
+  try {
+    updates.available = await invokeUpdate("update_status");
+  } catch (cause) {
+    console.error("ProtoOrigin: could not read update status", cause);
+  }
+  renderUpdates();
 }
 
 function confirmTrashItem(itemId, itemName = "") {
