@@ -223,11 +223,10 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
             let _ = runtime.wake.try_send(());
             Value::Null
         }
-        "sync_status" | "sync_bind" | "sync_now" | "sync_unbind" | "devices" | "device_revoke"
-        | "pair_start" | "pair_status" | "pair_requests" | "pair_decide" | "pair_claim"
-        | "pair_cancel" | "conflicts" | "conflict_field" | "resolve" => {
-            runtime.sync.command(&runtime.engine, action, args)?
-        }
+        "sync_status" | "sync_bind" | "sync_now" | "sync_unbind" | "relay_probe" | "devices"
+        | "device_revoke" | "pair_start" | "pair_status" | "pair_poll" | "pair_requests"
+        | "pair_decide" | "pair_claim" | "pair_cancel" | "conflicts" | "conflict_field"
+        | "resolve" => runtime.sync.command(&runtime.engine, action, args)?,
         "recovery_export" => {
             let path = rfd::FileDialog::new()
                 .set_title("保存恢复密钥凭证 / Save recovery key credential")
@@ -313,6 +312,9 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
     if action == "lock" {
         let _ = app.emit("locked", ());
     }
+    if action == "sync_unbind" {
+        let _ = app.emit("changed", ());
+    }
     if matches!(
         action,
         "save"
@@ -351,7 +353,7 @@ async fn dispatch(
     }
     if matches!(
         action.as_str(),
-        "copy" | "copy_token" | "copy_mcp_config" | "locked_view_ready"
+        "copy" | "copy_token" | "mcp_copy_token" | "copy_mcp_config" | "locked_view_ready"
     ) {
         // 剪贴板访问在主线程内完成，锁屏不必等待持锁线程同步切回主线程。
         let (send, recv) = tauri::async_runtime::channel(1);
@@ -455,13 +457,35 @@ pub fn run() {
             let core = engine.clone();
             let events = app.handle().clone();
             let ipc = ipc::serve(ipc::socket_path(&root)?, move |token, tool, args| {
-                let mut state = guard(&core)?;
-                let was_open = state.vault.is_some();
-                let result = state.access(token, tool, args);
-                if was_open && state.vault.is_none() {
-                    let _ = events.emit("locked", ());
+                // 两阶段调度：短时持锁完成鉴权与解密，远程 SSH/HTTP 转发在锁外执行避免阻塞桌面界面。
+                let plan = {
+                    let mut state = guard(&core)?;
+                    let was_open = state.vault.is_some();
+                    let prepared = state.prepare_access(token, tool, args);
+                    if was_open && state.vault.is_none() {
+                        let _ = events.emit("locked", ());
+                    }
+                    prepared?
+                };
+                match plan {
+                    crate::grants::AccessPlan::Ready(val) => Ok(val),
+                    crate::grants::AccessPlan::Forward {
+                        grant_id,
+                        tool,
+                        target_summary,
+                        job,
+                    } => {
+                        let res = crate::forward::execute(job);
+                        let outcome = match &res {
+                            Ok(_) => "ok",
+                            Err(e) => crate::grants::audit_outcome(&e.to_string()),
+                        };
+                        if let Ok(state) = guard(&core) {
+                            state.record_forward_audit(&grant_id, tool, outcome, &target_summary);
+                        }
+                        res
+                    }
                 }
-                result
             })?;
             let sync = Arc::new(SyncService::new());
             let (wake, signals) = mpsc::sync_channel(1);

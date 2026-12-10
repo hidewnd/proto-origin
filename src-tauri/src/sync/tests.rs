@@ -66,6 +66,15 @@ fn reconciliation_conflicts_mask_merge_and_explicit_discard() {
     let shown = conflicts::command(&mut v, "conflicts", &json!({})).unwrap();
     assert!(shown[0]["local"]["fields"][0]["value"].is_null());
     assert!(shown[0]["remote"]["fields"][0]["value"].is_null());
+    let diffs: Vec<&str> = shown[0]["diff"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(diffs.contains(&"name"));
+    assert!(diffs.contains(&"token"));
+    assert!(!diffs.contains(&"notes"));
     assert_eq!(
         conflicts::command(
             &mut v,
@@ -309,5 +318,114 @@ fn permanent_deletion_replaces_lost_receipt_payload_and_rebases_past_cursor() ->
                 .get::<_, i64>(0))?,
         5
     );
+    Ok(())
+}
+
+#[test]
+fn fingerprint_normalization_and_invite_roundtrip() {
+    let device = Identity::generate(uuid());
+    let fp = device.fingerprint().unwrap();
+    let grouped: String = fp
+        .to_uppercase()
+        .as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect::<Vec<_>>()
+        .join(" - ");
+    assert_eq!(normalize_fingerprint(&grouped).unwrap(), fp);
+    assert!(normalize_fingerprint("deadbeef").is_err());
+    assert!(normalize_fingerprint(&"g".repeat(64)).is_err());
+
+    let invite = make_invite("https://relay.example.com:8743/", &fp).unwrap();
+    assert!(invite.starts_with("po1:"));
+    let (relay, parsed_fp) = parse_invite(&format!("  {invite}\n")).unwrap();
+    assert_eq!(relay, "https://relay.example.com:8743");
+    assert_eq!(parsed_fp, fp);
+
+    // 非 HTTPS、错误前缀或损坏内容必须被拒绝。
+    assert!(make_invite("http://relay.example.com", &fp).is_err());
+    assert!(parse_invite("https://relay.example.com").is_err());
+    assert!(parse_invite("po1:not-valid-base64!!!").is_err());
+    let bad_ver = format!(
+        "po1:{}",
+        B64.encode(serde_json::to_vec(&json!({"v": 2, "u": "https://relay.example.com", "f": fp})).unwrap())
+    );
+    assert!(parse_invite(&bad_ver).is_err());
+}
+
+#[test]
+fn verify_delivery_packet_enforces_signature_and_bindings() {
+    let approver = Identity::generate(uuid());
+    let applicant = Identity::generate(uuid());
+    let (app_s, app_b) = applicant.public().unwrap();
+    let (apv_s, apv_b) = approver.public().unwrap();
+    let pairing = Pairing {
+        identity: applicant,
+        url: "https://relay.example.com".into(),
+        start_op: uuid(),
+        claim_op: uuid(),
+        cancel_op: uuid(),
+        label: "MacBook".into(),
+        epoch: "epoch-1".into(),
+        vault: "vault-1".into(),
+        expires_at: 2_000_000_000,
+        expected_approver_fp: Some(approver.fingerprint().unwrap()),
+    };
+    let packet = serde_json::to_vec(&json!({
+        "id": pairing.identity.id,
+        "vault": pairing.vault,
+        "epoch": pairing.epoch,
+        "origin": pairing.url,
+        "recipient_sign_pk": app_s,
+        "recipient_box_pk": app_b,
+        "approver_sign_pk": apv_s,
+        "approver_box_pk": apv_b,
+        "sealed": B64.encode(b"ciphertext"),
+    }))
+    .unwrap();
+    let mut signed = b"protoorigin-delivery-v1\0".to_vec();
+    signed.extend_from_slice(&packet);
+    let sig = B64.encode(approver.signing().unwrap().sign(&signed).to_bytes());
+    let response = json!({
+        "status": "approved",
+        "approver_sign_pk": apv_s,
+        "approver_box_pk": apv_b,
+        "packet": B64.encode(&packet),
+        "signature": sig,
+    });
+    let (actual_fp, _) = verify_delivery_packet(&pairing, &response).unwrap();
+    assert_eq!(actual_fp, approver.fingerprint().unwrap());
+
+    // 篡改签名必须失败。
+    let mut tampered = response.clone();
+    tampered["signature"] = json!(B64.encode([0u8; 64]));
+    assert!(verify_delivery_packet(&pairing, &tampered).is_err());
+}
+
+#[test]
+fn vault_sealed_sync_identity_roundtrip_and_aad_isolation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let v = Vault::prepare("identity-seal-password")?.finish(root.path())?;
+    assert!(read_identity_from_vault(&v)?.is_none());
+
+    let id = Identity::generate(uuid());
+    let expected_fp = id.fingerprint()?;
+    let expected_token = id.token.clone();
+    save_identity_in_vault(&v, &id)?;
+
+    // 落盘密文不能明文包含设备 token。
+    let raw_meta = meta(&v, "sync_identity")?.context("应写入加密后的 sync_identity")?;
+    assert!(!raw_meta.contains(&expected_token));
+
+    let loaded = read_identity_from_vault(&v)?.context("应能解密同步身份")?;
+    assert_eq!(loaded.id, id.id);
+    assert_eq!(loaded.token, expected_token);
+    assert_eq!(loaded.fingerprint()?, expected_fp);
+
+    // 另一独立库无法解密此同步身份密文。
+    let other_root = tempfile::tempdir()?;
+    let other = Vault::prepare("other-password")?.finish(other_root.path())?;
+    vault::set_meta(&other.conn, "sync_identity", &raw_meta)?;
+    assert!(read_identity_from_vault(&other).is_err());
     Ok(())
 }

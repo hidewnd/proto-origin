@@ -4,7 +4,7 @@
 
 <p align="center"><strong>支持离线使用的 macOS 与 Windows x64 个人密钥管理器 —— 基于 Tauri 2 与 Rust 构建，提供个人中继端到端密文同步与面向 AI 客户端的字段级 MCP 桥接。</strong></p>
 
-<p align="center"><a href="#安装与部署"><img src="https://img.shields.io/badge/version-v0.3.3-blue.svg" alt="版本" /></a> <a href="#安装与部署"><img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%20x64-lightgrey.svg" alt="平台" /></a> <a href="#从源码构建"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="技术栈" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="许可证" /></a></p>
+<p align="center"><a href="#安装与部署"><img src="https://img.shields.io/badge/version-v0.3.4-blue.svg" alt="版本" /></a> <a href="#安装与部署"><img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%20x64-lightgrey.svg" alt="平台" /></a> <a href="#从源码构建"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="技术栈" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="许可证" /></a></p>
 
 <p align="center"><a href="../README.md">English</a> | <strong>简体中文</strong></p>
 
@@ -30,13 +30,13 @@
 
 ### macOS（通用构建）
 
-- 打开 `dist/ProtoOrigin-0.3.3-macOS-Universal.dmg`，将 **ProtoOrigin** 拖入“应用程序”，也可以直接打开 `dist/ProtoOrigin.app`。
+- 打开 `dist/ProtoOrigin-0.3.4-macOS-Universal.dmg`，将 **ProtoOrigin** 拖入“应用程序”，也可以直接打开 `dist/ProtoOrigin.app`。
 - 通用构建支持 Apple Silicon 和 Intel，最低系统版本为 `macOS 12`，采用本机 ad hoc 签名。
 - 个人库及设备设置存放在 `~/Library/Application Support/com.protoorigin.desktop/`。
 
 ### Windows x64（便携版）
 
-- 解压 `dist/ProtoOrigin-0.3.3-Windows-x64.zip` 到你有写入权限的目录。
+- 解压 `dist/ProtoOrigin-0.3.4-Windows-x64.zip` 到你有写入权限的目录。
 - 两个 EXE 保持同级，双击 `protoorigin.exe` 启动。密钥库、设备设置、本机凭据和 WebView2 数据都在 EXE 同级的 `data\` 中。
 - **升级**：升级前先退出旧版，首次启动会把旧目录 `%LOCALAPPDATA%\com.protoorigin.desktop` 的应用数据复制到新目录，同时保留旧文件。
 - **迁移**：移动安装位置时请一并移动两个 EXE 和 `data\`；跨机器恢复请使用加密备份与恢复密钥。

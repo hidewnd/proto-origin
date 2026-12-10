@@ -104,7 +104,9 @@ fn mcp_config(client: &str, bridge: &str) -> Result<String> {
         ));
     }
     let config = match client {
-        "generic" | "cherry" => json!({"mcpServers":{"protoorigin":{"command":bridge,"args":[]}}}),
+        "generic" | "cherry" | "antigravity" | "claude_desktop" | "chatgpt" => {
+            json!({"mcpServers":{"protoorigin":{"command":bridge,"args":[]}}})
+        }
         "cursor" => {
             json!({"mcpServers":{"protoorigin":{"type":"stdio","command":bridge,"args":[],"env":{"PROTOORIGIN_MCP_TOKEN":"${env:PROTOORIGIN_MCP_TOKEN}"}}}})
         }
@@ -250,7 +252,12 @@ impl Engine {
                 >= Duration::from_secs(60 * self.settings.preferences.idle_minutes.clamp(1, 60))
                 || native::screen_locked())
     }
-    pub fn access(&mut self, token: &str, tool: &str, args: &Value) -> Result<Value> {
+    pub fn prepare_access(
+        &mut self,
+        token: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Result<grants::AccessPlan> {
         if self.needs_lock() {
             self.lock()?;
         }
@@ -262,11 +269,7 @@ impl Engine {
                         crate::vault::db_path(&self.root, instance)?,
                         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
                     )?;
-                    let tool = match tool {
-                        "list_authorized_items" | "read_fields" => tool,
-                        _ => "unknown",
-                    };
-                    conn.execute("INSERT INTO access_audit(at,grant_id,tool,result) VALUES(?1,NULL,?2,'locked')",rusqlite::params![crate::vault::now(),tool])?;
+                    grants::record_audit(&conn, crate::vault::now(), None, tool, "locked", None);
                     Ok(())
                 })();
                 if result.is_err() {
@@ -275,7 +278,72 @@ impl Engine {
             }
             bail!("VAULT_LOCKED");
         };
-        grants::access(vault, token, tool, args, crate::vault::now())
+        let askpass_bin = mcp_bridge_path()
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        grants::prepare_access(
+            vault,
+            token,
+            tool,
+            args,
+            crate::vault::now(),
+            &self.root,
+            askpass_bin,
+        )
+    }
+    pub fn record_forward_audit(
+        &self,
+        grant_id: &str,
+        tool: &str,
+        outcome: &str,
+        detail: &str,
+    ) {
+        if let Some(vault) = &self.vault {
+            grants::record_audit(
+                &vault.conn,
+                crate::vault::now(),
+                Some(grant_id),
+                tool,
+                outcome,
+                Some(detail),
+            );
+        } else if let Some(instance) = &self.settings.current {
+            if let Ok(path) = crate::vault::db_path(&self.root, instance) {
+                if let Ok(conn) = rusqlite::Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                ) {
+                    grants::record_audit(
+                        &conn,
+                        crate::vault::now(),
+                        Some(grant_id),
+                        tool,
+                        outcome,
+                        Some(detail),
+                    );
+                }
+            }
+        }
+    }
+    pub fn access(&mut self, token: &str, tool: &str, args: &Value) -> Result<Value> {
+        match self.prepare_access(token, tool, args)? {
+            grants::AccessPlan::Ready(val) => Ok(val),
+            grants::AccessPlan::Forward {
+                grant_id,
+                tool,
+                target_summary,
+                job,
+            } => {
+                let res = crate::forward::execute(job);
+                let outcome = match &res {
+                    Ok(_) => "ok",
+                    Err(e) => grants::audit_outcome(&e.to_string()),
+                };
+                self.record_forward_audit(&grant_id, tool, outcome, &target_summary);
+                res
+            }
+        }
     }
     pub(crate) fn cleanup_trash(&mut self) -> Result<usize> {
         match self.vault.as_mut() {
@@ -485,9 +553,68 @@ impl Engine {
         state.record_operation("auto_unlock");
         Ok(Value::Null)
     }
+    fn delete_vault(&mut self, index: u64) -> Result<Value> {
+        let vaults = Vault::catalog(&self.root)?;
+        let target_index = usize::try_from(index).context("本机找不到所选库")?;
+        let instance = vaults
+            .get(target_index)
+            .and_then(|v| v["instance"].as_str())
+            .context("本机找不到所选库")?
+            .to_owned();
+        let deleting_open = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.instance == instance);
+        let deleting_current = self.settings.current.as_deref() == Some(instance.as_str());
+        // 删除当前已解锁库前先关闭 SQLite 句柄并释放内存密钥，避免 Windows 文件占用并使旧会话立即失效。
+        if deleting_open {
+            self.vault = None;
+            self.creation = None;
+            self.restore = None;
+            self.fresh_token_hash = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        Vault::delete(&self.root, &instance)?;
+        let remaining = Vault::catalog(&self.root)?;
+        let mut next = self.settings.clone();
+        next.auto_instances.remove(&instance);
+        if deleting_current {
+            next.current = remaining
+                .get(target_index)
+                .or_else(|| remaining.last())
+                .and_then(|v| v["instance"].as_str())
+                .map(str::to_owned);
+            next.require_password = true;
+            self.creation = None;
+            self.restore = None;
+            self.startup_notice = None;
+            if !deleting_open {
+                self.generation = self.generation.wrapping_add(1);
+            }
+        }
+        next.save(&self.root)?;
+        self.settings = next;
+        // 清理已删实例在系统钥匙串或 DPAPI 中的启动解锁凭据与旧版同步身份。
+        let _ = native::secret_delete(&auto_account(&instance));
+        let _ = native::secret_delete(&format!("sync/{instance}"));
+        Ok(json!({
+            "deleted_current": deleting_current,
+            "was_unlocked": deleting_open,
+            "vault_count": remaining.len(),
+        }))
+    }
     pub(crate) fn command(&mut self, action: &str, args: &Value) -> Result<Value> {
         let result = match action {
             "status" => self.status(),
+            "vault_summary" => self
+                .vault
+                .as_ref()
+                .context("请先解锁密钥库")?
+                .summary(),
+            "vault_delete" => {
+                let index = args["index"].as_u64().context("请选择一个本地库")?;
+                self.delete_vault(index)
+            }
             "operation_log" => self
                 .vault
                 .as_ref()
@@ -570,7 +697,7 @@ impl Engine {
                     || !["system", "light", "dark"].contains(&p.theme.as_str())
                     || !["standard", "compact"].contains(&p.density.as_str())
                     || !(1..=60).contains(&p.idle_minutes)
-                    || ![0, 10, 180, 1440].contains(&p.grant_minutes)
+                    || ![0, 5, 10, 60, 180, 1440].contains(&p.grant_minutes)
                     || p.trash_days > 3650
                 {
                     bail!("显示或安全设置无效");
@@ -595,17 +722,39 @@ impl Engine {
                     Ok(json!(text))
                 }
             }
-            "mcp_list" | "mcp_issue" | "mcp_revoke" | "audit" | "audit_clear" => {
+            "mcp_policy_get" | "mcp_policy_save" | "mcp_list" | "mcp_issue" | "mcp_revoke"
+            | "mcp_delete" | "mcp_prune" | "audit" | "audit_clear" => {
                 let result =
                     grants::command(self.vault.as_mut().context("请先解锁密钥库")?, action, args)?;
                 if action == "mcp_issue" {
                     self.fresh_token_hash =
                         Some(Sha256::digest(arg(&result, "token")?.as_bytes()).into());
                 }
-                if action == "mcp_revoke" {
+                if matches!(action, "mcp_revoke" | "mcp_delete" | "mcp_prune") {
                     self.fresh_token_hash = None;
                 }
                 Ok(result)
+            }
+            "mcp_copy_token" => {
+                let vault = self.vault.as_ref().context("请先解锁密钥库")?;
+                let token = grants::active_token(vault, arg(args, "id")?, crate::vault::now())?;
+                let text = Zeroizing::new(if args["prompt"] == true {
+                    if self.prefers_english() {
+                        format!(
+                            "Use the ProtoOrigin MCP tools with temporary auth_code: {}",
+                            token.as_str()
+                        )
+                    } else {
+                        format!(
+                            "请调用 ProtoOrigin MCP 工具完成操作，临时授权码（auth_code）：{}",
+                            token.as_str()
+                        )
+                    }
+                } else {
+                    token.as_str().to_owned()
+                });
+                native::copy(&text)?;
+                Ok(Value::Null)
             }
             "copy_token" => {
                 let token = arg(args, "token")?;
@@ -613,7 +762,20 @@ impl Engine {
                 if self.vault.is_none() || self.fresh_token_hash != Some(hash) {
                     bail!("请在签发授权的当前窗口复制");
                 }
-                native::copy(token)?;
+                let text = if args["prompt"] == true {
+                    if self.prefers_english() {
+                        format!(
+                            "Use the ProtoOrigin MCP tools with temporary auth_code: {token}"
+                        )
+                    } else {
+                        format!(
+                            "请调用 ProtoOrigin MCP 工具完成操作，临时授权码（auth_code）：{token}"
+                        )
+                    }
+                } else {
+                    token.to_owned()
+                };
+                native::copy(&text)?;
                 Ok(Value::Null)
             }
             "copy" => {
@@ -647,8 +809,11 @@ impl Engine {
                     | "category_delete"
                     | "change_password"
                     | "preferences"
+                    | "mcp_policy_save"
                     | "mcp_issue"
                     | "mcp_revoke"
+                    | "mcp_delete"
+                    | "mcp_prune"
                     | "audit_clear"
             )
         {

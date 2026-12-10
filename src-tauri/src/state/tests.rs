@@ -584,7 +584,16 @@ fn mcp_config_preserves_platform_paths_and_only_exports_token_references() -> Re
             codex.lines().nth(3),
             Some("env_vars = [\"PROTOORIGIN_MCP_TOKEN\"]")
         );
-        for client in ["generic", "cherry", "cursor", "claude", "vscode"] {
+        for client in [
+            "generic",
+            "cherry",
+            "antigravity",
+            "claude_desktop",
+            "chatgpt",
+            "cursor",
+            "claude",
+            "vscode",
+        ] {
             let text = mcp_config(client, bridge)?;
             let value: Value = serde_json::from_str(&text)?;
             let servers = if client == "vscode" {
@@ -605,5 +614,99 @@ fn mcp_config_preserves_platform_paths_and_only_exports_token_references() -> Re
     let cursor: Value = serde_json::from_str(&mcp_config("cursor", bridge)?)?;
     assert_eq!(cursor["mcpServers"]["protoorigin"]["type"], "stdio");
     assert!(mcp_config("unsupported", "/tmp/protoorigin-mcp").is_err());
+    Ok(())
+}
+
+#[test]
+fn vault_summary_and_delete_cover_locked_unlocked_and_last_vault_paths() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut engine = new_unlocked(root.path())?;
+    let first = engine.vault.as_ref().unwrap().instance.clone();
+
+    // 校验已解锁摘要计数（有效条目、回收站、分类、同步绑定状态）。
+    engine.command("category_save", &json!({"name":"生产环境"}))?;
+    let item1 = engine.command("save", &json!({"item":{"kind":"token","name":"Item A","fields":[{"id":"token","label":"Token","mode":"secret","value":"secret-a"}]}}))?;
+    let item2 = engine.command("save", &json!({"item":{"kind":"token","name":"Item B","fields":[{"id":"token","label":"Token","mode":"secret","value":"secret-b"}]}}))?;
+    engine.command("trash", &json!({"id":item2["id"],"trashed":true}))?;
+    let summary = engine.command("vault_summary", &json!({}))?;
+    assert_eq!(summary["active"], 1);
+    assert_eq!(summary["trashed"], 1);
+    assert_eq!(summary["categories"], 1);
+    assert_eq!(summary["sync_bound"], false);
+    assert_eq!(summary["sync_pending"], 0);
+    assert!(item1["id"].is_string());
+
+    // 新建第二个协议库并激活，保留第一个库处于锁定状态。
+    let second_creation = Vault::prepare("second-qa-only-password")?;
+    let second_vault = second_creation.finish(root.path())?;
+    let second = second_vault.instance.clone();
+    engine.activate(second_vault)?;
+    engine.settings.auto_instances.insert(first.clone());
+    engine.settings.auto_instances.insert(second.clone());
+    engine.settings.save(root.path())?;
+
+    let catalog = Vault::catalog(root.path())?;
+    assert_eq!(catalog.len(), 2);
+    let first_index = catalog.iter().position(|v| v["instance"] == first).unwrap();
+    let second_index = catalog.iter().position(|v| v["instance"] == second).unwrap();
+    assert_eq!(engine.status()?["current_index"], second_index);
+
+    // 越界索引必须拒绝，且不影响当前解锁会话。
+    assert!(engine.command("vault_delete", &json!({"index": 9})).is_err());
+    assert!(engine.vault.is_some());
+    assert_eq!(Vault::catalog(root.path())?.len(), 2);
+
+    // 在解锁第二个库的状态下删除非当前库（第一个库）：当前库保持解锁，目标库文件及自动解锁记录清除。
+    let first_db = crate::vault::db_path(root.path(), &first)?;
+    assert!(first_db.exists());
+    let deleted_other = engine.command("vault_delete", &json!({"index": first_index}))?;
+    assert_eq!(deleted_other["deleted_current"], false);
+    assert_eq!(deleted_other["was_unlocked"], false);
+    assert_eq!(deleted_other["vault_count"], 1);
+    assert!(!first_db.exists());
+    assert!(!first_db.with_extension("sqlite-wal").exists());
+    assert!(!engine.settings.auto_instances.contains(&first));
+    assert_eq!(engine.vault.as_ref().unwrap().instance, second);
+    assert_eq!(engine.status()?["vault_count"], 1);
+    assert_eq!(engine.status()?["current_index"], 0);
+
+    // 再创建第三个库，测试删除“当前已解锁库”时安全落锁并切换到剩余库且强制验证密码。
+    let third_creation = Vault::prepare("third-qa-only-password")?;
+    let third_vault = third_creation.finish(root.path())?;
+    let third = third_vault.instance.clone();
+    engine.activate(third_vault)?;
+    let catalog = Vault::catalog(root.path())?;
+    let third_index = catalog.iter().position(|v| v["instance"] == third).unwrap();
+    let third_db = crate::vault::db_path(root.path(), &third)?;
+    let prev_gen = engine.generation;
+
+    let deleted_current = engine.command("vault_delete", &json!({"index": third_index}))?;
+    assert_eq!(deleted_current["deleted_current"], true);
+    assert_eq!(deleted_current["was_unlocked"], true);
+    assert_eq!(deleted_current["vault_count"], 1);
+    assert!(engine.vault.is_none());
+    assert!(engine.generation > prev_gen);
+    assert!(engine.settings.require_password);
+    assert!(!third_db.exists());
+    assert_eq!(engine.settings.current.as_deref(), Some(second.as_str()));
+    assert!(engine.command("vault_summary", &json!({})).is_err());
+
+    // 剩余的第二个库仍可正常通过其主密码解锁。
+    engine.command("unlock", &json!({"password": "second-qa-only-password"}))?;
+    assert_eq!(engine.vault.as_ref().unwrap().instance, second);
+
+    // 锁定后删除最后一个库：返回空状态且不泄露任何标识。
+    engine.lock()?;
+    let second_db = crate::vault::db_path(root.path(), &second)?;
+    let deleted_last = engine.command("vault_delete", &json!({"index": 0}))?;
+    assert_eq!(deleted_last["deleted_current"], true);
+    assert_eq!(deleted_last["was_unlocked"], false);
+    assert_eq!(deleted_last["vault_count"], 0);
+    assert!(!second_db.exists());
+    assert!(!engine.settings.auto_instances.contains(&second));
+    let empty = engine.status()?;
+    assert_eq!(empty["vault_count"], 0);
+    assert!(empty["current_index"].is_null());
+    assert!(engine.settings.current.is_none());
     Ok(())
 }

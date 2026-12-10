@@ -221,7 +221,7 @@ input[type="checkbox"]:not(.ef-switch) {
   margin: 0;
   flex: 0 0 auto;
   border: 1.5px solid var(--outline);
-  border-radius: var(--radius-sm);
+  border-radius: 4px;
   background: var(--panel);
   cursor: pointer;
   display: inline-grid;
@@ -1021,17 +1021,6 @@ body.dark .auth-content {
   justify-content: space-between;
 }
 
-.entry-switch {
-  display: flex;
-  align-items: end;
-  gap: 8px;
-  margin-bottom: 18px;
-}
-
-.entry-switch label {
-  flex: 1;
-}
-
 .auth-options-foot {
   display: flex;
   align-items: center;
@@ -1464,9 +1453,37 @@ body:not(.dark) .theme-to-light {
   padding: 4px 0;
 }
 
-.shell:not(.rail-expanded) .dock-choice::before {
+.shell:not(.rail-expanded) .dock-choice[data-vault-number]::before {
   content: attr(data-vault-number);
   font-weight: 700;
+}
+
+.dock-choices-sep {
+  height: 1px;
+  background: var(--line);
+  margin: 4px 2px;
+}
+
+.dock-choice-action {
+  justify-content: flex-start;
+  gap: 7px;
+  color: var(--muted);
+}
+
+.dock-choice-action:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.dock-choice-action .glyph {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.shell:not(.rail-expanded) .dock-choice-action {
+  justify-content: center;
+  padding: 5px 0;
 }
 
 /* =========================================================
@@ -2741,9 +2758,16 @@ dialog {
   border: 1px solid var(--outline);
   border-top: 3px solid var(--accent);
   border-radius: var(--radius-md);
-  padding: 26px;
+  padding: 0;
   width: min(480px, 90vw);
+  max-height: calc(100vh - 56px);
   box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+dialog[open] {
+  display: flex;
+  flex-direction: column;
 }
 
 dialog::backdrop {
@@ -2751,10 +2775,71 @@ dialog::backdrop {
   backdrop-filter: blur(4px);
 }
 
-dialog h2 {
-  font-size: 19px;
+.dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 22px 14px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+
+.dialog-head h2 {
+  font-size: 18px;
   font-weight: 750;
-  margin-bottom: 12px;
+  margin: 0;
+  line-height: 1.3;
+}
+
+.dialog-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  margin: 0;
+  flex: none;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s var(--ease), color 0.15s var(--ease), border-color 0.15s var(--ease);
+}
+
+.dialog-close:hover:not(:disabled) {
+  background: var(--soft);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.dialog-close:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.dialog-body {
+  padding: 18px 22px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.dialog-foot {
+  padding: 14px 22px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  flex: none;
+}
+
+.dialog-foot .error:empty,
+.dialog-foot .connection-error:empty {
+  display: none;
 }
 
 dialog .actions {
@@ -2762,7 +2847,13 @@ dialog .actions {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 22px;
+  margin-top: 8px;
+}
+
+.dialog-foot > .actions:first-child,
+.dialog-foot > .error:empty + .actions,
+.dialog-foot > .connection-error:empty + .connection-actions {
+  margin-top: 0;
 }
 
 #toast {
@@ -3699,6 +3790,288 @@ dialog[open] {
   padding: 5px 14px;
   font-size: 12px;
   min-height: 29px;
+}
+
+.auth-vault-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--soft);
+  font-size: 12.5px;
+}
+
+.auth-vault-current {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.auth-vault-current .glyph {
+  width: 15px;
+  height: 15px;
+  color: var(--marker);
+  flex: none;
+}
+
+.auth-vault-manage {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.entry-vaults {
+  margin-bottom: 16px;
+  display: grid;
+  gap: 8px;
+}
+
+.entry-vaults-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.entry-vault-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.entry-vault-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--soft);
+}
+
+.entry-vault-row.is-current {
+  border-color: var(--outline);
+  background: var(--panel);
+}
+
+.entry-vault-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.entry-vault-name .glyph {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+  flex: none;
+}
+
+.entry-vault-row.is-current .entry-vault-name .glyph {
+  color: var(--marker);
+}
+
+.entry-vault-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.entry-vault-actions button {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.vault-count-pill {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.vault-manage-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.vault-manage-toolbar p {
+  margin: 0;
+}
+
+.vault-manage-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vault-manage-quick button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  padding: 6px 12px;
+}
+
+.vault-manage-quick button .glyph {
+  width: 14px;
+  height: 14px;
+}
+
+.vault-manage-list {
+  display: grid;
+  gap: 10px;
+  padding: 14px 0 8px;
+}
+
+.vault-manage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--soft);
+}
+
+.vault-manage-row.is-current {
+  border-color: var(--outline);
+  background: var(--panel);
+}
+
+.vault-manage-info {
+  flex: 1 1 260px;
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+}
+
+.vault-manage-info p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.vault-manage-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.vault-manage-title .glyph {
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  flex: none;
+}
+
+.vault-manage-row.is-current .vault-manage-title .glyph {
+  color: var(--marker);
+}
+
+.vault-manage-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.vault-manage-actions button {
+  white-space: nowrap;
+  font-size: 12.5px;
+  padding: 6px 12px;
+}
+
+.vault-manage-actions .danger:hover:not(:disabled),
+.entry-vault-actions .danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+}
+
+.vault-delete-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: 14px;
+}
+
+.vault-delete-target .glyph {
+  width: 17px;
+  height: 17px;
+  color: var(--marker);
+  flex: none;
+}
+
+.vault-delete-stats {
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--soft);
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.vault-delete-warn {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border: 1px solid rgba(198, 56, 50, 0.28);
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.vault-delete-backup {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 10px 0 14px;
+}
+
+label.vault-delete-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+label.vault-delete-confirm input[type="checkbox"] {
+  margin-top: 2px;
+  flex: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -39,8 +39,20 @@ fn response(
             let message = error.to_string();
             let code = match message.as_str() {
                 "LOCKED" | "VAULT_LOCKED" => "VAULT_LOCKED",
-                "AUTH_INVALID" | "AUTH_REVOKED" | "AUTH_EXPIRED" | "INACCESSIBLE"
-                | "UNKNOWN_TOOL" => &message,
+                "AUTH_INVALID"
+                | "AUTH_REVOKED"
+                | "AUTH_EXPIRED"
+                | "INACCESSIBLE"
+                | "UNKNOWN_TOOL"
+                | "SECRET_ISOLATED"
+                | "FORWARD_DISABLED"
+                | "PROTOCOL_DISABLED"
+                | "UNSUPPORTED_PROTOCOL"
+                | "HOST_NOT_ALLOWED"
+                | "HOST_NOT_PINNED"
+                | "INVALID_REQUEST"
+                | "FORWARD_TIMEOUT"
+                | "FORWARD_FAILED" => &message,
                 _ => "REQUEST_FAILED",
             };
             json!({"error":code})

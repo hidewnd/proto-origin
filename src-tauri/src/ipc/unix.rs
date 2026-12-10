@@ -59,22 +59,27 @@ pub fn serve(
     listener.set_nonblocking(true)?;
     let stopped = Arc::new(AtomicBool::new(false));
     let stop = stopped.clone();
+    let callback = Arc::new(callback);
     let thread = thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    // BSD 上 accept 可继承监听器的非阻塞标记；等到客户端整行写完再解析。
-                    if stream.set_nonblocking(false).is_err() {
-                        continue;
-                    }
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                    let request = read_frame(&mut BufReader::new(&stream));
-                    let response = response(request, &callback);
-                    if let Ok(mut bytes) = serde_json::to_vec(&response) {
-                        bytes.push(b'\n');
-                        let _ = stream.write_all(&bytes);
-                    }
+                    let callback = callback.clone();
+                    // 每次连接独立线程处理，避免安全转发等待远端 SSH/HTTP 时阻塞其他本地查询。
+                    thread::spawn(move || {
+                        // BSD 上 accept 可继承监听器的非阻塞标记；等到客户端整行写完再解析。
+                        if stream.set_nonblocking(false).is_err() {
+                            return;
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let request = read_frame(&mut BufReader::new(&stream));
+                        let response = response(request, callback.as_ref());
+                        if let Ok(mut bytes) = serde_json::to_vec(&response) {
+                            bytes.push(b'\n');
+                            let _ = stream.write_all(&bytes);
+                        }
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(30))
@@ -92,7 +97,8 @@ pub fn serve(
 
 pub fn request(path: &Path, token: &str, tool: &str, args: &Value) -> Result<Value> {
     let mut stream = UnixStream::connect(path).context("DESKTOP_NOT_RUNNING")?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    // 安全转发工具最长允许 120 秒远端执行，客户端读超时留足余量。
+    stream.set_read_timeout(Some(Duration::from_secs(130)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.write_all(&encode_request(token, tool, args)?)?;
     decode_response(read_frame(&mut BufReader::new(stream))?)

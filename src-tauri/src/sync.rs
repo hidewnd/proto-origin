@@ -105,6 +105,9 @@ struct Pairing {
     vault: String,
     #[serde(default)]
     expires_at: i64,
+    /// 通过授权端接入码加入时锁定的完整 256 位授权端公钥指纹。
+    #[serde(default)]
+    expected_approver_fp: Option<String>,
 }
 struct Bound {
     generation: u64,
@@ -137,6 +140,70 @@ fn fingerprint(s: &str, b: &str) -> Result<String> {
     h.update(bytes32(b)?);
     Ok(hex::encode(h.finalize()))
 }
+/// 规范化公钥指纹：忽略空白、连字符和冒号并转为小写，严格校验完整 64 位十六进制（256 位）。
+fn normalize_fingerprint(raw: &str) -> Result<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.len() != 64 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("请输入完整的 64 位十六进制公钥指纹");
+    }
+    Ok(cleaned)
+}
+/// 生成不含任何密钥材料的配对接入码，仅封装中继 HTTPS 地址和授权端完整 256 位公钥指纹。
+fn make_invite(relay: &str, fp: &str) -> Result<String> {
+    let payload = serde_json::to_vec(&json!({
+        "v": 1,
+        "u": url(relay)?,
+        "f": normalize_fingerprint(fp)?,
+    }))?;
+    Ok(format!("po1:{}", B64.encode(payload)))
+}
+/// 解析配对接入码，返回规范化后的 `(relay_url, approver_fingerprint)`。
+fn parse_invite(raw: &str) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    let encoded = trimmed
+        .strip_prefix("po1:")
+        .context("接入码格式无效，请从已授权终端重新复制")?;
+    let bytes = B64
+        .decode(encoded)
+        .context("接入码内容损坏，请重新复制")?;
+    let value: Value = serde_json::from_slice(&bytes).context("接入码内容损坏，请重新复制")?;
+    if value["v"] != 1 {
+        bail!("不支持的接入码版本，请升级客户端后重试");
+    }
+    let relay = url(text(&value, "u")?)?;
+    let fp = normalize_fingerprint(text(&value, "f")?)?;
+    Ok((relay, fp))
+}
+fn verify_delivery_packet(p: &Pairing, result: &Value) -> Result<(String, Value)> {
+    let approver_sign = text(result, "approver_sign_pk")?;
+    let approver_box = text(result, "approver_box_pk")?;
+    let actual_fp = fingerprint(approver_sign, approver_box)?;
+    let packet = Zeroizing::new(B64.decode(text(result, "packet")?)?);
+    let mut signed = b"protoorigin-delivery-v1\0".to_vec();
+    signed.extend_from_slice(&packet);
+    let signature = Signature::from_slice(&B64.decode(text(result, "signature")?)?)?;
+    VerifyingKey::from_bytes(&bytes32(approver_sign)?)?
+        .verify(&signed, &signature)
+        .context("配对交付签名无效")?;
+    let packet: Value = serde_json::from_slice(&packet)?;
+    let (s, b) = p.identity.public()?;
+    if packet["id"] != p.identity.id
+        || packet["vault"] != p.vault
+        || packet["epoch"] != p.epoch
+        || packet["origin"] != p.url
+        || packet["recipient_sign_pk"] != s
+        || packet["recipient_box_pk"] != b
+        || packet["approver_sign_pk"] != approver_sign
+        || packet["approver_box_pk"] != approver_box
+    {
+        bail!("配对交付身份或中继不匹配");
+    }
+    Ok((actual_fp, packet))
+}
 fn meta(v: &Vault, k: &str) -> Result<Option<String>> {
     Ok(v.conn
         .query_row("SELECT value FROM meta WHERE key=?1", [k], |r| r.get(0))
@@ -158,19 +225,35 @@ fn current<'a>(e: &'a mut Engine, b: &Bound) -> Result<&'a mut Vault> {
 fn identity_account(instance: &str) -> String {
     format!("sync/{instance}")
 }
-fn read_identity(instance: &str) -> Result<Identity> {
+fn identity_aad(instance: &str) -> String {
+    format!("sync_identity/{instance}")
+}
+fn read_legacy_identity(instance: &str) -> Result<Identity> {
     let raw = Zeroizing::new(
         crate::native::secret_get(&identity_account(instance))?
             .context("同步设备凭据缺失，请重新绑定")?,
     );
     Ok(serde_json::from_str(&raw)?)
 }
-fn save_identity(instance: &str, id: &Identity) -> Result<()> {
-    let raw = Zeroizing::new(serde_json::to_string(id)?);
-    crate::native::secret_set(&identity_account(instance), &raw)
+fn read_identity_from_vault(v: &Vault) -> Result<Option<Identity>> {
+    let Some(sealed) = meta(v, "sync_identity")? else {
+        return Ok(None);
+    };
+    let plain = Zeroizing::new(vault::unseal_with(
+        &v.key,
+        &v.id,
+        &identity_aad(&v.instance),
+        &sealed,
+    )?);
+    Ok(Some(serde_json::from_slice(&plain)?))
+}
+fn save_identity_in_vault(v: &Vault, id: &Identity) -> Result<()> {
+    let raw = Zeroizing::new(serde_json::to_vec(id)?);
+    let sealed = v.seal(&identity_aad(&v.instance), &raw)?;
+    vault::set_meta(&v.conn, "sync_identity", &sealed)
 }
 fn url(raw: &str) -> Result<String> {
-    let mut u = reqwest::Url::parse(raw).context("中继地址无效")?;
+    let mut u = reqwest::Url::parse(raw.trim()).context("中继地址无效")?;
     if u.scheme() != "https"
         || u.host_str().is_none()
         || !u.username().is_empty()
@@ -281,16 +364,37 @@ impl SyncService {
         if action == "sync_status" {
             return self.status(engine);
         }
+        if action == "relay_probe" {
+            return self.relay_probe(args);
+        }
         if action == "pair_status" {
             return match crate::native::secret_get("pairing")? {
                 None => Ok(Value::Null),
                 Some(raw) => {
                     let p: Pairing = serde_json::from_str(&Zeroizing::new(raw))?;
-                    Ok(
-                        json!({"id":p.identity.id,"fingerprint":p.identity.fingerprint()?,"expires_at":p.expires_at}),
-                    )
+                    if p.expires_at > 0 && vault::now() >= p.expires_at {
+                        let _ = crate::native::secret_delete("pairing");
+                        return Ok(Value::Null);
+                    }
+                    Ok(json!({
+                        "id": p.identity.id,
+                        "url": p.url,
+                        "label": p.label,
+                        "fingerprint": p.identity.fingerprint()?,
+                        "expires_at": p.expires_at,
+                        "fp_pinned": p.expected_approver_fp.is_some(),
+                        "expected_approver_fp": p.expected_approver_fp,
+                    }))
                 }
             };
+        }
+        if action == "pair_poll" {
+            let generation = lock(engine)?.generation;
+            let _gate = self.gate.lock().map_err(|_| anyhow!("同步服务不可用"))?;
+            if lock(engine)?.generation != generation {
+                bail!("密钥库已锁定或切换");
+            }
+            return self.pair_poll();
         }
         if matches!(action, "conflicts" | "conflict_field") {
             let mut e = lock(engine)?;
@@ -323,7 +427,7 @@ impl SyncService {
         result
     }
     fn bound(&self, engine: &Arc<Mutex<Engine>>) -> Result<Bound> {
-        let (generation, instance, url, epoch, vault) = {
+        let (generation, instance, url, epoch, vault, stored) = {
             let e = lock(engine)?;
             let v = e.vault.as_ref().context("请先解锁密钥库")?;
             (
@@ -332,36 +436,73 @@ impl SyncService {
                 meta(v, "relay_url")?.context("尚未绑定中继")?,
                 meta(v, "epoch")?.context("同步代次缺失")?,
                 v.id.clone(),
+                read_identity_from_vault(v)?,
             )
         };
-        // 钥匙串可能等待系统解锁或访问确认，不能占用控制锁屏的核心锁。
-        let identity = read_identity(&instance)?;
+        // 旧版库首次解锁时在锁外读取一次系统钥匙串，迁移至库内 AEAD 密文后不再触发钥匙串弹窗。
+        let (identity, migrated) = match stored {
+            Some(id) => (id, false),
+            None => (read_legacy_identity(&instance)?, true),
+        };
         let b = Bound {
             generation,
-            instance,
+            instance: instance.clone(),
             url,
             epoch,
             vault,
             identity,
         };
-        let mut e = lock(engine)?;
-        let v = current(&mut e, &b)?;
-        if meta(v, "device_fp")?.is_none() {
-            vault::set_meta(&v.conn, "device_fp", &b.identity.fingerprint()?)?;
+        {
+            let mut e = lock(engine)?;
+            let v = current(&mut e, &b)?;
+            if migrated {
+                save_identity_in_vault(v, &b.identity)?;
+            }
+            if meta(v, "device_fp")?.is_none() {
+                vault::set_meta(&v.conn, "device_fp", &b.identity.fingerprint()?)?;
+            }
+        }
+        if migrated {
+            let _ = crate::native::secret_delete(&identity_account(&instance));
         }
         Ok(b)
     }
     fn status(&self, engine: &Arc<Mutex<Engine>>) -> Result<Value> {
+        let default_label = crate::native::default_device_label();
         let e = lock(engine)?;
         let Some(v) = e.vault.as_ref() else {
-            return Ok(json!({"bound":false,"pending":0,"conflicts":0}));
+            return Ok(json!({"bound":false,"pending":0,"conflicts":0,"default_label":default_label}));
         };
         let relay = meta(v, "relay_url")?;
-        let mut result = json!({"bound":relay.is_some(),"url":relay,"device_id":meta(v,"device_id")?,"epoch":meta(v,"epoch")?,"pending":v.conn.query_row("SELECT count(*) FROM pending",[],|r|r.get::<_,i64>(0))?,"conflicts":v.conn.query_row("SELECT count(*) FROM conflicts",[],|r|r.get::<_,i64>(0))?,"last_success":meta(v,"last_success")?.and_then(|s|s.parse::<i64>().ok()),"message":meta(v,"sync_message")?});
-        if relay.is_some() {
-            result["device_fp"] = json!(meta(v, "device_fp")?);
+        let mut result = json!({"bound":relay.is_some(),"url":relay,"device_id":meta(v,"device_id")?,"epoch":meta(v,"epoch")?,"pending":v.conn.query_row("SELECT count(*) FROM pending",[],|r|r.get::<_,i64>(0))?,"conflicts":v.conn.query_row("SELECT count(*) FROM conflicts",[],|r|r.get::<_,i64>(0))?,"last_success":meta(v,"last_success")?.and_then(|s|s.parse::<i64>().ok()),"message":meta(v,"sync_message")?,"default_label":default_label});
+        if let Some(relay_url) = relay.as_deref() {
+            let fp = meta(v, "device_fp")?;
+            result["device_fp"] = json!(fp);
+            if let Some(fp_str) = fp.as_deref() {
+                if let Ok(invite) = make_invite(relay_url, fp_str) {
+                    result["invite"] = json!(invite);
+                }
+            }
         }
         Ok(result)
+    }
+    fn relay_probe(&self, args: &Value) -> Result<Value> {
+        let (relay, approver_fp) = match args.get("invite").and_then(Value::as_str).map(str::trim) {
+            Some(inv) if !inv.is_empty() => {
+                let (u, f) = parse_invite(inv)?;
+                (u, Some(f))
+            }
+            _ => (url(text(args, "url")?)?, None),
+        };
+        let client = crate::native::relay_client(&relay)?;
+        let state = health(&client, &relay)?;
+        Ok(json!({
+            "url": relay,
+            "ready": state["ready"] == true,
+            "bound": state["bound"] == true,
+            "epoch": state["epoch"],
+            "approver_fp": approver_fp,
+        }))
     }
     fn run(&self, engine: &Arc<Mutex<Engine>>, action: &str, args: &Value) -> Result<Value> {
         if action == "sync_unbind" {
@@ -444,22 +585,40 @@ impl SyncService {
     }
     fn bind(&self, engine: &Arc<Mutex<Engine>>, args: &Value) -> Result<Value> {
         let relay = url(text(args, "url")?)?;
+        let bootstrap = text(args, "bootstrap")?.trim();
+        if bootstrap.is_empty() {
+            bail!("BOOTSTRAP_INVALID");
+        }
+        let label = args
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(crate::native::default_device_label);
         let client = crate::native::relay_client(&relay)?;
-        let (generation, instance, id) = {
+        let (generation, instance, id, stored_identity) = {
             let e = lock(engine)?;
             let v = e.vault.as_ref().context("请先解锁密钥库")?;
             if meta(v, "relay_url")?.is_some() {
                 bail!("请先解绑当前中继");
             }
-            (e.generation, v.instance.clone(), v.id.clone())
+            (
+                e.generation,
+                v.instance.clone(),
+                v.id.clone(),
+                read_identity_from_vault(v)?,
+            )
         };
         let state = health(&client, &relay)?;
         let epoch = text(&state, "epoch")?;
-        let saved = crate::native::secret_get(&identity_account(&instance))?
-            .map(|raw| serde_json::from_str::<Identity>(&Zeroizing::new(raw)))
-            .transpose()?;
+        let saved = match stored_identity {
+            Some(id) => Some(id),
+            None => crate::native::secret_get(&identity_account(&instance))?
+                .map(|raw| serde_json::from_str::<Identity>(&Zeroizing::new(raw)))
+                .transpose()?,
+        };
         let identity = Identity::for_binding(saved, &relay, epoch, state["bound"] == true)?;
-        save_identity(&instance, &identity)?;
         {
             let e = lock(engine)?;
             if e.generation != generation
@@ -467,7 +626,9 @@ impl SyncService {
             {
                 bail!("密钥库已锁定或切换");
             }
+            save_identity_in_vault(e.vault.as_ref().context("请先解锁密钥库")?, &identity)?;
         }
+        let _ = crate::native::secret_delete(&identity_account(&instance));
         let (s, b) = identity.public()?;
         let response = request(
             &client,
@@ -476,9 +637,9 @@ impl SyncService {
             "/bindings",
             Some(&identity),
             Some(
-                &json!({"op":identity.bind_op,"vault":id,"device_id":identity.id,"label":text(args,"label")?,"sign_pk":s,"box_pk":b}),
+                &json!({"op":identity.bind_op,"vault":id,"device_id":identity.id,"label":label,"sign_pk":s,"box_pk":b}),
             ),
-            Some(text(args, "bootstrap")?),
+            Some(bootstrap),
         )?;
         if response["vault"] != id {
             bail!("中继绑定了不同的密钥库");
@@ -827,17 +988,67 @@ impl SyncService {
         Ok(())
     }
     fn pair_start(&self, args: &Value) -> Result<Value> {
-        let relay = url(text(args, "url")?)?;
+        let (relay, expected_approver_fp) = match args
+            .get("invite")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(inv) => {
+                let (u, fp) = parse_invite(inv)?;
+                (u, Some(fp))
+            }
+            None => {
+                let u = url(text(args, "url")?)?;
+                let fp = match args
+                    .get("expected_approver_fp")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(normalize_fingerprint(raw)?),
+                    None => None,
+                };
+                (u, fp)
+            }
+        };
         let client = crate::native::relay_client(&relay)?;
-        health(&client, &relay)?;
-        let label = text(args, "label")?.to_owned();
+        let state = health(&client, &relay)?;
+        if state["bound"] != true {
+            bail!("NOT_BOUND");
+        }
+        let label = args
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(crate::native::default_device_label);
+        let now = vault::now();
         let mut p = match crate::native::secret_get("pairing")? {
             Some(raw) => {
                 let p: Pairing = serde_json::from_str(&Zeroizing::new(raw))?;
-                if p.url != relay || p.label != label {
+                if p.expires_at > 0 && now >= p.expires_at {
+                    Pairing {
+                        identity: Identity::generate(uuid()),
+                        url: relay,
+                        start_op: uuid(),
+                        claim_op: uuid(),
+                        cancel_op: uuid(),
+                        label,
+                        epoch: String::new(),
+                        vault: String::new(),
+                        expires_at: 0,
+                        expected_approver_fp,
+                    }
+                } else if p.url != relay
+                    || p.label != label
+                    || p.expected_approver_fp != expected_approver_fp
+                {
                     bail!("请先取消现有配对请求");
+                } else {
+                    p
                 }
-                p
             }
             None => Pairing {
                 identity: Identity::generate(uuid()),
@@ -849,6 +1060,7 @@ impl SyncService {
                 epoch: String::new(),
                 vault: String::new(),
                 expires_at: 0,
+                expected_approver_fp,
             },
         };
         crate::native::secret_set("pairing", &Zeroizing::new(serde_json::to_string(&p)?))?;
@@ -871,13 +1083,79 @@ impl SyncService {
         p.epoch = text(&result, "epoch")?.to_owned();
         p.vault = text(&result, "vault")?.to_owned();
         crate::native::secret_set("pairing", &Zeroizing::new(serde_json::to_string(&p)?))?;
-        Ok(
-            json!({"id":p.identity.id,"fingerprint":p.identity.fingerprint()?,"expires_at":result["expires_at"]}),
-        )
+        Ok(json!({
+            "id": p.identity.id,
+            "url": p.url,
+            "label": p.label,
+            "fingerprint": p.identity.fingerprint()?,
+            "expires_at": p.expires_at,
+            "fp_pinned": p.expected_approver_fp.is_some(),
+            "expected_approver_fp": p.expected_approver_fp,
+        }))
+    }
+    fn pair_poll(&self) -> Result<Value> {
+        let Some(raw) = crate::native::secret_get("pairing")? else {
+            return Ok(json!({"status": "none"}));
+        };
+        let p: Pairing = serde_json::from_str(&Zeroizing::new(raw))?;
+        if p.expires_at > 0 && vault::now() >= p.expires_at {
+            let _ = crate::native::secret_delete("pairing");
+            return Ok(json!({"status": "expired"}));
+        }
+        let client = crate::native::relay_client(&p.url)?;
+        let result = match request(
+            &client,
+            &p.url,
+            Method::POST,
+            &format!("/pairings/{}/claim", p.identity.id),
+            None,
+            Some(&json!({"op":p.claim_op,"proof":p.identity.proof("claim",&p.claim_op,None)?})),
+            None,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let code = e.to_string();
+                if code == "PAIRING_EXPIRED" {
+                    let _ = crate::native::secret_delete("pairing");
+                    return Ok(json!({"status": "expired"}));
+                }
+                if code == "PAIRING_CANCELLED" {
+                    let _ = crate::native::secret_delete("pairing");
+                    return Ok(json!({"status": "cancelled"}));
+                }
+                if code == "PAIRING_NOT_FOUND" {
+                    let _ = crate::native::secret_delete("pairing");
+                    return Ok(json!({"status": "not_found"}));
+                }
+                return Err(e);
+            }
+        };
+        if result["status"] == "pending" {
+            return Ok(json!({"status": "pending", "expires_at": p.expires_at}));
+        }
+        if result["status"] == "rejected" {
+            let _ = crate::native::secret_delete("pairing");
+            return Ok(json!({"status": "rejected"}));
+        }
+        if result["status"] != "approved" {
+            bail!("配对状态无效");
+        }
+        let (actual_fp, _) = verify_delivery_packet(&p, &result)?;
+        if let Some(expected) = p.expected_approver_fp.as_deref() {
+            if actual_fp != expected {
+                bail!("FINGERPRINT_MISMATCH");
+            }
+        }
+        Ok(json!({
+            "status": "approved",
+            "fp_pinned": p.expected_approver_fp.is_some(),
+            "approver_fingerprint": actual_fp,
+            "expires_at": p.expires_at,
+        }))
     }
     fn pair_cancel(&self) -> Result<Value> {
         let Some(raw) = crate::native::secret_get("pairing")? else {
-            return Ok(Value::Null);
+            return Ok(json!({"already_claimed": false}));
         };
         let p: Pairing = serde_json::from_str(&Zeroizing::new(raw))?;
         let client = crate::native::relay_client(&p.url)?;
@@ -890,13 +1168,19 @@ impl SyncService {
             Some(&json!({"op":p.cancel_op,"proof":p.identity.proof("cancel",&p.cancel_op,None)?})),
             None,
         );
+        let mut already_claimed = false;
         if let Err(e) = result {
-            if !["PAIRING_EXPIRED", "PAIRING_CANCELLED"].contains(&e.to_string().as_str()) {
+            let code = e.to_string();
+            if code == "ALREADY_CLAIMED" {
+                already_claimed = true;
+            } else if !["PAIRING_EXPIRED", "PAIRING_CANCELLED", "PAIRING_NOT_FOUND"]
+                .contains(&code.as_str())
+            {
                 return Err(e);
             }
         }
         crate::native::secret_delete("pairing")?;
-        Ok(Value::Null)
+        Ok(json!({"already_claimed": already_claimed}))
     }
     fn pair_claim(&self, engine: &Arc<Mutex<Engine>>, args: &Value) -> Result<Value> {
         let reconcile_existing = match args.get("reconcile_existing") {
@@ -930,17 +1214,29 @@ impl SyncService {
         {
             bail!("主密码为空或两次输入不一致");
         }
-        let expected = text(args, "fingerprint")?;
-        if expected.len() != 64
-            || !expected
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            bail!("请输入批准设备的完整小写指纹");
-        }
         let raw =
             Zeroizing::new(crate::native::secret_get("pairing")?.context("没有待领取的配对请求")?);
         let p: Pairing = serde_json::from_str(&raw)?;
+        let supplied_fp = match args
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(normalize_fingerprint(raw)?),
+            None => None,
+        };
+        let expected = match (&p.expected_approver_fp, supplied_fp) {
+            (Some(pinned), Some(given)) => {
+                if pinned != &given {
+                    bail!("FINGERPRINT_MISMATCH");
+                }
+                pinned.clone()
+            }
+            (Some(pinned), None) => pinned.clone(),
+            (None, Some(given)) => given,
+            (None, None) => bail!("请输入批准设备的完整指纹"),
+        };
         let client = crate::native::relay_client(&p.url)?;
         if let Some(instance) = &existing_instance {
             let e = lock(engine)?;
@@ -979,30 +1275,9 @@ impl SyncService {
         if result["status"] != "approved" {
             bail!("配对状态无效");
         }
-        let approver_sign = text(&result, "approver_sign_pk")?;
-        let approver_box = text(&result, "approver_box_pk")?;
-        if fingerprint(approver_sign, approver_box)? != expected {
+        let (actual_fp, packet) = verify_delivery_packet(&p, &result)?;
+        if actual_fp != expected {
             bail!("FINGERPRINT_MISMATCH");
-        }
-        let packet = Zeroizing::new(B64.decode(text(&result, "packet")?)?);
-        let mut signed = b"protoorigin-delivery-v1\0".to_vec();
-        signed.extend_from_slice(&packet);
-        let signature = Signature::from_slice(&B64.decode(text(&result, "signature")?)?)?;
-        VerifyingKey::from_bytes(&bytes32(approver_sign)?)?
-            .verify(&signed, &signature)
-            .context("配对交付签名无效")?;
-        let packet: Value = serde_json::from_slice(&packet)?;
-        let (s, b) = p.identity.public()?;
-        if packet["id"] != p.identity.id
-            || packet["vault"] != p.vault
-            || packet["epoch"] != p.epoch
-            || packet["origin"] != p.url
-            || packet["recipient_sign_pk"] != s
-            || packet["recipient_box_pk"] != b
-            || packet["approver_sign_pk"] != approver_sign
-            || packet["approver_box_pk"] != approver_box
-        {
-            bail!("配对交付身份或中继不匹配");
         }
         let sealed = B64.decode(text(&packet, "sealed")?)?;
         let plain = Zeroizing::new(
@@ -1047,7 +1322,6 @@ impl SyncService {
                 }
                 applied
             };
-            save_identity(&instance, &identity)?;
             let mut e = lock(engine)?;
             if e.generation != generation {
                 bail!("密钥库已锁定或切换，请重新领取");
@@ -1056,12 +1330,17 @@ impl SyncService {
             if v.instance != instance {
                 bail!("密钥库已切换");
             }
+            let identity_sealed = v.seal(
+                &identity_aad(&v.instance),
+                &Zeroizing::new(serde_json::to_vec(&identity)?),
+            )?;
             let tx = v.conn.transaction()?;
             for (k, value) in [
                 ("relay_url", p.url.as_str()),
                 ("device_id", identity.id.as_str()),
                 ("device_fp", &identity.fingerprint()?),
                 ("epoch", p.epoch.as_str()),
+                ("sync_identity", identity_sealed.as_str()),
             ] {
                 vault::set_meta(&tx, k, value)?;
             }
@@ -1070,6 +1349,8 @@ impl SyncService {
                 vault::set_meta(&tx, "reconcile", "1")?;
             }
             tx.commit()?;
+            drop(e);
+            let _ = crate::native::secret_delete(&identity_account(&instance));
         } else {
             let root = {
                 let e = lock(engine)?;
@@ -1079,7 +1360,7 @@ impl SyncService {
                 e.root.clone()
             };
             let v = Vault::join(&root, delivery["material"].take(), &password)?;
-            save_identity(&v.instance, &identity)?;
+            save_identity_in_vault(&v, &identity)?;
             for (k, value) in [
                 ("relay_url", p.url.as_str()),
                 ("device_id", identity.id.as_str()),
@@ -1142,7 +1423,7 @@ impl SyncService {
                 None,
             );
         }
-        let expected = text(args, "fingerprint")?;
+        let expected = normalize_fingerprint(text(args, "fingerprint")?)?;
         let payload = if let Some(raw) = existing {
             let value: Value = serde_json::from_str(&raw)?;
             if value["approve"] != true || value["fingerprint"] != expected {
