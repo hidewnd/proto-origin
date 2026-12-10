@@ -17,7 +17,12 @@ async def main():
         async with ClientSession(read, write) as session:
             initialized = await session.initialize()
             tools = await session.list_tools()
-            assert {tool.name for tool in tools.tools} == {'read_fields', 'list_authorized_items'}
+            assert {tool.name for tool in tools.tools} == {
+                'read_fields',
+                'list_authorized_items',
+                'forward_ssh',
+                'forward_http',
+            }
             print(json.dumps({'ready': True, 'sdk': importlib.metadata.version('mcp'),
                               'protocol': initialized.protocolVersion, 'host_pid': os.getpid()}), flush=True)
             while line := await asyncio.to_thread(sys.stdin.readline):

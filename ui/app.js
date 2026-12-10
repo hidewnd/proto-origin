@@ -32,6 +32,7 @@ let status = { preferences: {} },
   dirty = false,
   recovery = "",
   restore = null,
+  currentVaultSummary = null,
   renderId = 0;
 
 // 锁定、导航导致的旧会话结果属于生命周期取消，不是用户操作失败。
@@ -248,8 +249,13 @@ async function run(fn) {
 
 function modal(title, body, buttons) {
   const d = document.createElement("dialog");
-  d.innerHTML = `<h2>${title}</h2>${body}<p class="error" role="alert"></p><div class="actions"></div>`;
+  d.innerHTML = `<div class="dialog-head"><h2>${title}</h2><button type="button" class="dialog-close" aria-label="${esc(t("关闭窗口", "Close dialog"))}" title="${esc(t("关闭", "Close"))}">×</button></div><div class="dialog-body">${body}</div><div class="dialog-foot"><p class="error" role="alert"></p><div class="actions"></div></div>`;
   document.body.append(d);
+  const closeBtn = d.querySelector(".dialog-close");
+  closeBtn.onclick = () => {
+    if (d.dataset.busy === "true") return;
+    d.close();
+  };
   for (const [label, cls, fn] of buttons) {
     const b = document.createElement("button");
     b.textContent = label;
@@ -441,6 +447,7 @@ function resetSensitive() {
   dirty = false;
   recovery = "";
   restore = null;
+  currentVaultSummary = null;
   query = "";
   category = "all";
   syncFailed = false;
@@ -625,7 +632,7 @@ function render() {
     );
   } else if (view === "unlock" && onWindows() && (status.windows_hello || startupPin)) {
     const action = status.windows_hello ? "unlock_hello" : "unlock_startup_hello";
-    auth(`<form id="unlock-form" class="stack" data-unlock="${action}">
+    auth(`${authVaultBanner()}<form id="unlock-form" class="stack" data-unlock="${action}">
       <button type="submit" class="primary">
         <svg aria-hidden="true" focusable="false" width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
           <circle cx="6" cy="3" r="1.6"/><circle cx="12" cy="3" r="1.6"/><circle cx="18" cy="3" r="1.6"/>
@@ -637,20 +644,35 @@ function render() {
       </button>
     </form>`);
   } else if (view === "unlock" || view === "password-unlock") {
-    auth(`<form id="unlock-form" class="stack">
+    auth(`${authVaultBanner()}<form id="unlock-form" class="stack">
       ${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="current-password" autofocus')}
       ${status.notice ? `<p class="muted" role="status">${t("本次需要输入密码。", "Enter your password this time.")}</p>` : ""}
       <button class="primary">${t("解锁协议库 ↗", "Unlock vault ↗")}</button>
       ${view === "password-unlock" ? button(t("返回", "Back"), "back", "ghost") : ""}
     </form>`);
   } else if (view === "entry-options") {
-    auth(`<h1 tabindex="-1">${t("更多选项", "More options")}</h1>
+    auth(`<h1 tabindex="-1">${t("协议库与更多选项", "Vaults & more options")}</h1>
       ${
-        status.vault_count > 1
-          ? `<form id="entry-switch-form" class="entry-switch">
-        <label>${t("切换协议库", "Switch protocol vault")}<select name="vault">
-          ${Array.from({ length: status.vault_count }, (_, i) => `<option value="${i}" ${i === status.current_index ? "selected" : ""}>${vaultLabel(i)}${i === status.current_index ? t("（当前）", " (current)") : ""}</option>`).join("")}
-        </select></label><button class="secondary">${t("切换至此库", "Use this vault")}</button></form>`
+        status.vault_count > 0
+          ? `<div class="entry-vaults">
+        <div class="entry-vaults-head">
+          <span class="field-label">${t("本机协议库", "Local protocol vaults")}</span>
+          <span class="muted">${t(`共 ${status.vault_count} 个`, `${status.vault_count} total`)}</span>
+        </div>
+        <ul class="entry-vault-list" aria-label="${t("本机协议库列表", "Local protocol vaults")}">
+          ${Array.from({ length: status.vault_count }, (_, i) => {
+            const current = i === status.current_index;
+            const label = vaultLabel(i);
+            return `<li class="entry-vault-row ${current ? "is-current" : ""}">
+              <span class="entry-vault-name">${icon(current ? "safe" : "lock")}<strong>${esc(label)}</strong>${current ? `<span class="badge ok">${t("当前", "Current")}</span>` : ""}</span>
+              <span class="entry-vault-actions">
+                ${current ? "" : `<button type="button" class="secondary" data-entry-switch="${i}">${t("切换", "Switch")}</button>`}
+                <button type="button" class="ghost danger" data-delete-vault="${i}" aria-label="${esc(t(`删除 ${label}`, `Delete ${label}`))}">${t("删除", "Delete")}</button>
+              </span>
+            </li>`;
+          }).join("")}
+        </ul>
+      </div>`
           : ""
       }
       <div class="auth-actions">
@@ -693,6 +715,7 @@ function render() {
     else if (view === "settings") settings();
     else if (view === "backup") backup();
     else if (view === "about") about();
+    else if (view === "join") joinPage();
     else advanced(view);
   }
   bindForms();
@@ -727,26 +750,46 @@ function categoryPill(id, title, glyph, sortable = false) {
   return `<button type="button" data-cat="${esc(id)}" ${sortable ? 'data-cat-sortable="1"' : ""} class="cat-pill ${active ? "active" : ""}" ${active ? 'aria-current="page"' : ""}>${icon(glyph)}<span>${esc(title)}</span></button>`;
 }
 
+function authVaultBanner() {
+  if (!(status.vault_count > 1) || status.current_index == null) return "";
+  const label = vaultLabel(status.current_index);
+  return `<div class="auth-vault-bar">
+    <span class="auth-vault-current">${icon("safe")}<strong>${esc(label)}</strong><span class="muted">${status.current_index + 1}/${status.vault_count}</span></span>
+    ${button(t("切换 / 管理", "Switch / Manage"), "entry-options", "ghost auth-vault-manage")}
+  </div>`;
+}
+
 function vaultDock() {
-  const switchLabel = t("切换协议库", "Switch vault");
+  const multi = status.vault_count > 1;
+  const currentLabel = vaultLabel(status.current_index ?? 0);
+  const switchLabel = multi
+    ? `${currentLabel} · ${t("切换或管理协议库", "Switch or manage vaults")}`
+    : `${currentLabel} · ${t("管理协议库", "Manage vaults")}`;
   const lockLabel = t("锁定协议库", "Lock vault");
   const toggleLabel = railExpanded
     ? t("收起导航轨", "Collapse rail")
     : t("展开导航轨", "Expand rail");
   const chooser =
-    status.vault_count > 1
+    status.vault_count > 0
       ? `<div class="dock-vault-row">
-      <strong class="dock-current">${vaultLabel(status.current_index)}</strong>
-      <button type="button" id="vault-switch" class="dock-switch" aria-controls="vault-choices" aria-expanded="false" aria-label="${switchLabel}" title="${switchLabel}"><span>${t("切换", "Switch")}</span>${icon("down")}</button>
+      <strong class="dock-current" title="${esc(currentLabel)}">${esc(currentLabel)}</strong>
+      <button type="button" id="vault-switch" class="dock-switch" aria-controls="vault-choices" aria-expanded="false" aria-label="${esc(switchLabel)}" title="${esc(switchLabel)}"><span>${multi ? t("切换", "Switch") : t("管理", "Manage")}</span>${icon("down")}</button>
     </div>
-    <ul id="vault-choices" class="dock-choices" aria-label="${t("协议库列表", "Protocol vaults")}" hidden>
+    <ul id="vault-choices" class="dock-choices" aria-label="${t("协议库管理", "Protocol vaults")}" hidden>
       ${Array.from({ length: status.vault_count }, (_, index) => {
         const current = index === status.current_index;
         const label = vaultLabel(index);
-        return `<li><button type="button" class="dock-choice" data-vault-number="${index + 1}" aria-label="${label}" title="${label}" ${current ? 'aria-current="true" disabled' : ""}>
-          <span class="dock-choice-name">${label}</span>${current ? '<span class="dock-check" aria-hidden="true">✓</span>' : ""}
+        return `<li><button type="button" class="dock-choice" data-vault-number="${index + 1}" aria-label="${esc(label)}" title="${esc(label)}" ${current ? 'aria-current="true" disabled' : ""}>
+          <span class="dock-choice-name">${esc(label)}</span>${current ? '<span class="dock-check" aria-hidden="true">✓</span>' : ""}
         </button></li>`;
       }).join("")}
+      <li class="dock-choices-sep" role="separator"></li>
+      <li><button type="button" class="dock-choice dock-choice-action" data-action="manage-vaults" aria-label="${t("管理协议库", "Manage vaults")}" title="${t("管理协议库", "Manage vaults")}">
+        ${icon("safe")}<span class="dock-choice-name">${t("管理协议库", "Manage vaults")}</span>
+      </button></li>
+      <li><button type="button" class="dock-choice dock-choice-action" data-action="create" aria-label="${t("新建协议库", "New vault")}" title="${t("新建协议库", "New vault")}">
+        ${icon("plus")}<span class="dock-choice-name">${t("新建协议库", "New vault")}</span>
+      </button></li>
     </ul>`
       : "";
   return `<footer class="vault-dock">${chooser}
@@ -762,7 +805,7 @@ function vaultDock() {
     </div></footer>`;
 }
 
-function setVaultChoicesOpen(open) {
+function setVaultChoicesOpen(open, restoreFocus = true) {
   const trigger = app.querySelector("#vault-switch");
   const choices = app.querySelector("#vault-choices");
   if (!trigger || !choices) return;
@@ -772,7 +815,7 @@ function setVaultChoicesOpen(open) {
     choices
       .querySelector('[aria-current="true"]')
       ?.scrollIntoView({ block: "nearest" });
-  else trigger.focus();
+  else if (restoreFocus) trigger.focus();
 }
 
 function vaultTopbar() {
@@ -1384,7 +1427,9 @@ function settings() {
         ["compact", t("紧凑", "Compact")],
       ])}
       ${preferenceSelect("grant_minutes", t("新授权默认期限", "Default new grant duration"), [
+        [5, t("5 分钟", "5 minutes")],
         [10, t("10 分钟", "10 minutes")],
+        [60, t("1 小时", "1 hour")],
         [180, t("3 小时", "3 hours")],
         [1440, t("24 小时", "24 hours")],
         [0, t("无限制", "Unlimited")],
@@ -1404,8 +1449,40 @@ function settings() {
         ? t("关闭后正常启动可自动解锁。锁库后，首页使用 Windows Hello PIN 解锁。", "When disabled, the vault opens automatically on a normal restart. After locking, use your Windows Hello PIN.")
         : t("关闭后使用 macOS 钥匙串。手动锁定或锁屏后仍须输入密码。", "Uses macOS Keychain when disabled. Manual and screen locking still require your password.")}</span></label><input id="verify-start" class="ef-switch" type="checkbox" role="switch" ${status.preferences.verify_start !== false ? "checked" : ""}></div>
       <div class="setting-row"><div><strong style="font-size:13px">${t("本机主密码", "Local master password")}</strong><p class="muted">${t("修改不影响其他设备。旧备份仍使用导出时的密码。", "Other devices are unaffected. Existing backups retain their original password.")}</p></div>${button(t("修改密码", "Change password"), "change-password", "secondary")}</div>`}
-    </div>`;
+    </div>
+    <section id="vault-management" class="panel settings-panel">
+      <div class="settings-section-head">
+        <span class="settings-section-code">03</span>
+        <h3>${t("协议库管理", "Protocol vaults")}</h3>
+        <span class="vault-count-pill">${t(`共 ${status.vault_count} 个本地库`, `${status.vault_count} local ${status.vault_count === 1 ? "vault" : "vaults"}`)}</span>
+      </div>
+      <div class="vault-manage-toolbar">
+        <p class="muted">${t("本机支持独立维护多个协议库。切换会先锁定当前库；删除仅移除当前终端本地副本，不影响加密备份、协议中继或其他已同步终端。", "Manage multiple independent vaults on this terminal. Switching locks the current vault; deleting only removes the local copy here.")}</p>
+        <div class="vault-manage-quick">
+          ${button(icon("plus") + t("初始化新协议库", "Initialize new vault"), "create", "secondary")}
+          ${button(icon("backup") + t("从备份恢复", "Restore backup"), "restore", "secondary")}
+          ${button(icon("sync") + t("接入已有协议库", "Join existing vault"), "join", "secondary")}
+        </div>
+      </div>
+      <div class="vault-manage-list">
+        ${Array.from({ length: status.vault_count }, (_, index) => {
+          const current = index === status.current_index;
+          const label = vaultLabel(index);
+          return `<div class="vault-manage-row ${current ? "is-current" : ""}">
+            <div class="vault-manage-info">
+              <div class="vault-manage-title">${icon(current ? "safe" : "lock")}<strong>${esc(label)}</strong><span class="badge ${current ? "ok" : ""}">${current ? t("当前使用", "Current") : t("已锁定", "Locked")}</span></div>
+              <p class="muted" ${current ? 'id="current-vault-summary"' : ""}>${current ? formatVaultSummary(currentVaultSummary) : t("切换至此库将锁定当前会话；删除仅移除本机数据库与启动凭据。", "Switching locks the current session; deleting removes only this terminal’s local database and startup credentials.")}</p>
+            </div>
+            <div class="vault-manage-actions">
+              ${current ? button(t("导出备份", "Export backup"), "vault-quick-export", "secondary") : `<button type="button" class="secondary" data-switch-vault="${index}">${t("切换至此库", "Switch")}</button>`}
+              <button type="button" class="danger" data-delete-vault="${index}">${t("删除", "Delete")}</button>
+            </div>
+          </div>`;
+        }).join("")}
+      </div>
+    </section>`;
   applyTheme();
+  loadCurrentVaultSummary();
   document.querySelector("#retention-form").onsubmit = (event) => {
     event.preventDefault();
     const days = event.currentTarget.querySelector("input").valueAsNumber;
@@ -1447,7 +1524,9 @@ async function about() {
     trash_empty: ["清空回收站", "Emptied trash"], trash_expire: ["清理超过保留期的条目", "Deleted items past retention"],
     category_save: ["保存分类", "Saved category"], category_delete: ["删除分类", "Deleted category"],
     change_password: ["修改主密码", "Changed master password"], preferences: ["更新终端设置", "Updated terminal settings"],
+    mcp_policy_save: ["更新 MCP 字段与转发策略", "Updated MCP policy"],
     mcp_issue: ["签发 MCP 授权", "Issued MCP grant"], mcp_revoke: ["吊销 MCP 授权", "Revoked MCP grant"],
+    mcp_delete: ["删除失效 MCP 授权记录", "Deleted inactive MCP grant"], mcp_prune: ["清理失效 MCP 授权记录", "Pruned inactive MCP grants"],
     audit_clear: ["清除 MCP 访问记录", "Cleared MCP access history"], auto_unlock: ["修改启动验证设置", "Changed startup unlock setting"],
     backup_export: ["导出加密备份", "Exported encrypted backup"],
   };
@@ -1485,6 +1564,174 @@ function backup() {
     <div class="panel"><div class="row between"><div><h2>${t("导出加密备份", "Export encrypted backup")}</h2><p class="muted">${t("包含当前库的分类、条目及回收站。设备绑定、MCP 授权和访问记录不会导出。", "Includes categories, items and trash. Device bindings, MCP grants and audit history are excluded.")}</p></div><span class="item-icon" aria-hidden="true">↥</span></div>${button(t("选择保存位置并导出", "Choose destination & export"), "export", "primary")}<p id="export-result" class="muted" role="status"></p></div><div class="panel"><h2>${t("从备份恢复", "Restore a backup")}</h2><p class="muted">${status.windows_hello ? t("此库用完整备份和恢复密钥换机。在新设备上重新选择解锁方式。", "Move this vault with its encrypted backup and recovery key. Choose a new local unlock method on the other device.") : t("需要完整备份，以及导出时的主密码或匹配的恢复密钥。恢复创建独立副本，不覆盖现有库。", "Requires a complete backup and its original password or matching recovery key. Restore creates a separate copy.")}</p>${button(t("选择并校验备份", "Choose and verify backup"), "restore", "secondary")}</div><p class="notice" style="margin-top:20px">${t("恢复密钥不能单独还原条目。请将恢复材料与备份分开保管，并定期导出最新副本。", "A recovery key alone cannot restore items. Store it separately and export fresh backups regularly.")}</p>`;
 }
 
+function formatVaultSummary(summary) {
+  if (!summary) return t("正在读取当前库摘要…", "Loading vault summary…");
+  const syncText = summary.sync_bound
+    ? summary.sync_pending > 0
+      ? t(`已绑定同步（待同步 ${summary.sync_pending}）`, `Sync bound (${summary.sync_pending} pending)`)
+      : t("已绑定同步", "Sync bound")
+    : t("仅本机存储", "Local only");
+  return t(
+    `有效条目 ${summary.active} · 回收站 ${summary.trashed} · 分类 ${summary.categories} · ${syncText}`,
+    `${summary.active} active · ${summary.trashed} in trash · ${summary.categories} categories · ${syncText}`,
+  );
+}
+
+async function loadCurrentVaultSummary() {
+  const id = renderId;
+  const epoch = sessionEpoch;
+  try {
+    const summary = await invoke("vault_summary");
+    if (id !== renderId || epoch !== sessionEpoch) return;
+    currentVaultSummary = summary;
+    const node = document.querySelector("#current-vault-summary");
+    if (node?.isConnected) node.textContent = formatVaultSummary(summary);
+  } catch (e) {
+    if (e instanceof LifecycleCanceled) return;
+    const node = document.querySelector("#current-vault-summary");
+    if (node?.isConnected)
+      node.textContent = t("当前已解锁。", "Currently unlocked.");
+  }
+}
+
+function joinPage() {
+  document.querySelector("#page").innerHTML =
+    `<header class="ef-page-head">
+      <div class="ef-page-head-main">
+        <div class="ef-spine"></div>
+        <div>
+          <span class="ef-tag"><span class="ef-tag-arrow">↘</span>VAULT // JOIN</span>
+          <h1>${t("接入已有协议库", "Join an existing vault")}</h1>
+          <p class="muted">${t("使用其他已授权终端生成的接入码加入同步组，可选择新建独立库或核对当前库差异。", "Use a pairing code from an authorized terminal to join as a separate vault or reconcile with this vault.")}</p>
+        </div>
+      </div>
+      <div class="row"><button type="button" class="secondary" data-page="settings">← ${t("返回设置", "Back to settings")}</button></div>
+    </header>
+    <div id="connection-page"></div>`;
+  advanced("join");
+}
+
+async function switchToVault(index) {
+  if (!status.unlocked) {
+    if (index !== status.current_index) await invoke("select", { index });
+    await home();
+    return;
+  }
+  await leave(async () => {
+    resetSensitive();
+    try {
+      await invoke("select", { index });
+    } finally {
+      await home();
+    }
+  });
+}
+
+async function confirmDeleteVault(index) {
+  const isCurrentUnlocked = Boolean(status.unlocked && index === status.current_index);
+  const label = vaultLabel(index);
+  let summary = isCurrentUnlocked ? currentVaultSummary : null;
+  if (isCurrentUnlocked && !summary) {
+    try {
+      summary = await invoke("vault_summary");
+      currentVaultSummary = summary;
+    } catch (e) {
+      if (e instanceof LifecycleCanceled) return;
+    }
+  }
+
+  let detailsHtml = "";
+  if (isCurrentUnlocked) {
+    const syncNotice = summary?.sync_bound
+      ? summary.sync_pending > 0
+        ? `<p class="vault-delete-warn">${t(`当前库还有 ${summary.sync_pending} 项本地修改尚未同步到中继，删除后这些未同步修改将会丢失。远程中继和其他已同步设备上的数据不会被删除。`, `This vault has ${summary.sync_pending} unsynced local changes that will be lost. Data on the remote relay and other synced devices will not be deleted.`)}</p>`
+        : `<p class="muted">${t("当前库已绑定同步。删除仅移除当前终端本地副本，不会删除远程协议中继或其他已同步设备上的数据。", "This vault is bound to sync. Deleting only removes this terminal’s local copy and does not affect the relay or other synced devices.")}</p>`
+      : `<p class="vault-delete-warn">${t("该协议库当前仅保存在本机。若未提前导出加密备份，删除后所有凭据与回收站内容将永久丢失且无法找回。", "This vault is stored only on this terminal. Without an encrypted backup, all items and trash contents will be permanently lost.")}</p>`;
+    detailsHtml = `
+      ${summary ? `<div class="vault-delete-stats">${esc(formatVaultSummary(summary))}</div>` : ""}
+      ${syncNotice}
+      <div class="vault-delete-backup">
+        <button type="button" class="secondary" data-delete-export>${t("先导出加密备份", "Export encrypted backup first")}</button>
+        <span class="muted" data-delete-export-state role="status"></span>
+      </div>`;
+  } else {
+    detailsHtml = `<p class="muted">${t("该协议库当前处于锁定状态，无法预览库内条目数量。删除将彻底移除当前终端上的本地数据库文件及本机自动解锁凭据，且无法撤销。", "This vault is currently locked, so its contents cannot be previewed. Deleting permanently removes its local database file and startup unlock credentials from this terminal.")}</p>
+      <p class="muted">${t("已导出的加密备份、远程协议中继以及其他已同步设备不受影响。", "Exported backups, remote relays, and other synced terminals are not affected.")}</p>`;
+  }
+
+  const stateTag = isCurrentUnlocked
+    ? `<span class="badge ok">${t("当前已解锁", "Unlocked")}</span>`
+    : index === status.current_index
+      ? `<span class="badge">${t("当前已锁定", "Locked · current")}</span>`
+      : `<span class="badge">${t("已锁定", "Locked")}</span>`;
+
+  const body = `<div class="vault-delete-target">${icon(isCurrentUnlocked ? "safe" : "lock")}<strong>${esc(label)}</strong>${stateTag}</div>
+    ${detailsHtml}
+    <label class="vault-delete-confirm">
+      <input type="checkbox" data-delete-confirm>
+      <span>${t("我已知晓此操作将彻底删除该协议库的本机数据且无法恢复", "I understand this permanently deletes this vault’s local data and cannot be undone")}</span>
+    </label>`;
+
+  const dialog = modal(
+    t(`删除「${label}」？`, `Delete “${label}”?`),
+    body,
+    [
+      [t("取消", "Cancel"), "ghost", () => {}],
+      [
+        t("彻底删除协议库", "Delete vault permanently"),
+        "danger",
+        async () => {
+          const result = await invoke("vault_delete", { index });
+          if (result.was_unlocked) {
+            resetSensitive();
+            await home();
+            toast(t(`已删除「${label}」`, `Deleted “${label}”`));
+          } else if (status.unlocked) {
+            await refresh();
+            render();
+            toast(t(`已删除「${label}」`, `Deleted “${label}”`));
+          } else {
+            await refresh();
+            if (!status.vault_count) view = "welcome";
+            render();
+            toast(t(`已删除「${label}」`, `Deleted “${label}”`));
+          }
+        },
+      ],
+    ],
+  );
+
+  const confirmBox = dialog.querySelector("[data-delete-confirm]");
+  const deleteBtn = dialog.querySelector(".actions .danger");
+  if (confirmBox && deleteBtn) {
+    deleteBtn.disabled = true;
+    confirmBox.addEventListener("change", () => {
+      deleteBtn.disabled = !confirmBox.checked;
+    });
+  }
+  const exportBtn = dialog.querySelector("[data-delete-export]");
+  const exportState = dialog.querySelector("[data-delete-export-state]");
+  if (exportBtn) {
+    exportBtn.addEventListener("click", async () => {
+      exportBtn.disabled = true;
+      const errNode = dialog.querySelector(".error");
+      if (errNode) errNode.textContent = "";
+      try {
+        const saved = await invoke("backup_export");
+        if (saved && exportState?.isConnected) {
+          exportState.textContent = t("✓ 已导出加密备份", "✓ Backup exported");
+        }
+      } catch (e) {
+        if (!(e instanceof LifecycleCanceled) && errNode?.isConnected) {
+          errNode.textContent = String(e);
+        }
+      } finally {
+        if (exportBtn.isConnected) exportBtn.disabled = false;
+      }
+    });
+  }
+}
+
 async function advanced(page) {
   const id = renderId;
   const epoch = sessionEpoch;
@@ -1499,6 +1746,8 @@ async function advanced(page) {
         t,
         escape: esc,
         fieldLabel: (item, field) => fieldName(field, library.forItem(item)),
+        templates: library.entries,
+        templateGroups: groups,
         toast: (message) => {
           if (id === renderId && epoch === sessionEpoch) toast(message);
         },
@@ -1562,10 +1811,32 @@ const actions = {
       render();
     });
   },
+  "manage-vaults": async () => {
+    setVaultChoicesOpen(false, false);
+    await leave(async () => {
+      sessionEpoch++;
+      clearConnections();
+      view = "settings";
+      editing = null;
+      selected = null;
+      render();
+      requestAnimationFrame(() =>
+        document
+          .querySelector("#vault-management")
+          ?.scrollIntoView({ behavior: "smooth", block: "start" }),
+      );
+    });
+  },
+  "vault-quick-export": async () => {
+    const result = await invoke("backup_export");
+    if (result) toast(t("加密备份已导出", "Encrypted backup exported"));
+  },
   join: async () => {
-    clearConnections();
-    view = "join";
-    render();
+    await leave(async () => {
+      clearConnections();
+      view = "join";
+      render();
+    });
   },
   back: async () => {
     if (view === "restore-preview") await invoke("cancel_setup");
@@ -1775,15 +2046,15 @@ app.addEventListener("click", (e) => {
       setVaultChoicesOpen(b.getAttribute("aria-expanded") === "false");
     } else if (b.dataset.vaultNumber) {
       const index = Number(b.dataset.vaultNumber) - 1;
-      setVaultChoicesOpen(false);
-      await leave(async () => {
-        resetSensitive();
-        try {
-          await invoke("select", { index });
-        } finally {
-          await home();
-        }
-      });
+      setVaultChoicesOpen(false, false);
+      await switchToVault(index);
+    } else if (b.dataset.switchVault != null) {
+      await switchToVault(Number(b.dataset.switchVault));
+    } else if (b.dataset.entrySwitch != null) {
+      await switchToVault(Number(b.dataset.entrySwitch));
+    } else if (b.dataset.deleteVault != null) {
+      const index = Number(b.dataset.deleteVault);
+      await leave(async () => confirmDeleteVault(index));
     } else if (b.dataset.template) {
       switchTemplate(b.dataset.template);
     } else if (b.dataset.cat) {
@@ -2197,7 +2468,7 @@ function bindForms() {
     });
   }
   for (const form of app.querySelectorAll(
-    "#unlock-form,#entry-switch-form,#create-form,#recovery-form,#restore-form,#restore-finish,#edit-form",
+    "#unlock-form,#create-form,#recovery-form,#restore-form,#restore-finish,#edit-form",
   ))
     form.onsubmit = async (e) => {
       e.preventDefault();
@@ -2216,10 +2487,6 @@ function bindForms() {
           if (pinAction) await invoke(pinAction);
           else await invoke("unlock", { password: data.password });
           form.reset();
-          await home();
-        } else if (form.id === "entry-switch-form") {
-          const index = form.elements.vault.selectedIndex;
-          if (index !== status.current_index) await invoke("select", { index });
           await home();
         } else if (form.id === "create-form") {
           const r = hello ? await invoke("create_hello") : await invoke("create_prepare", data);
@@ -2289,11 +2556,6 @@ function bindForms() {
               "无法打开本地数据。请重试，或从“更多选项”恢复备份。",
               "Could not open local data. Try again or restore a backup from More options.",
             );
-        } else if (form.id === "entry-switch-form" && form.isConnected) {
-          node.textContent = t(
-            "未能切换，请返回后重试。",
-            "Could not switch. Go back and try again.",
-          );
         } else if (node && form.isConnected) node.textContent = String(e);
         else error(e);
       } finally {
@@ -2608,6 +2870,10 @@ document.addEventListener("contextmenu", (e) => {
 
 document.addEventListener("pointerdown", (e) => {
   if (!e.target.closest("#context-menu")) closeContextMenu();
+  if (!e.target.closest("#vault-switch, #vault-choices")) {
+    const choices = app.querySelector("#vault-choices");
+    if (choices && !choices.hidden) setVaultChoicesOpen(false, false);
+  }
 });
 window.addEventListener("blur", closeContextMenu);
 app.addEventListener("scroll", closeContextMenu, true);

@@ -57,6 +57,49 @@ fn field(record: &Value, key: &str) -> Result<Value> {
         .context("字段不存在")?["value"]
         .clone())
 }
+fn diff_fields(local: Option<&Value>, remote: Option<&Value>) -> Vec<String> {
+    let (Some(l), Some(r)) = (local, remote) else {
+        return vec![];
+    };
+    if l["type"] != r["type"] {
+        return vec![];
+    }
+    let mut diffs = Vec::new();
+    if l["type"] == "category" {
+        for key in ["name", "deleted"] {
+            if l["data"][key] != r["data"][key] {
+                diffs.push(key.to_owned());
+            }
+        }
+        return diffs;
+    }
+    for key in ["name", "alias", "category", "notes", "expires", "trashed"] {
+        if l["data"][key] != r["data"][key] {
+            diffs.push(key.to_owned());
+        }
+    }
+    let l_fields = l["data"]["fields"].as_array();
+    let r_fields = r["data"]["fields"].as_array();
+    let mut ids = Vec::new();
+    for list in [l_fields, r_fields].into_iter().flatten() {
+        for item in list {
+            if let Some(id) = item["id"].as_str() {
+                if !ids.iter().any(|existing: &String| existing == id) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    for id in ids {
+        let left = l_fields.and_then(|list| list.iter().find(|f| f["id"] == id));
+        let right = r_fields.and_then(|list| list.iter().find(|f| f["id"] == id));
+        // 在服务端直接比较未脱敏的密文/字段值，仅向前端返回“哪些字段不同”，不泄露密文。
+        if left != right {
+            diffs.push(id);
+        }
+    }
+    diffs
+}
 pub(super) fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value> {
     if action == "conflicts" {
         let ids = {
@@ -71,8 +114,9 @@ pub(super) fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value
             let (r, _, source) = remote(v, &id)?;
             let l = local(v, &id)?;
             let kind = l.as_ref().or(r.as_ref()).context("冲突记录缺失")?["type"].clone();
+            let diff = diff_fields(l.as_ref(), r.as_ref());
             result.push(
-                json!({"id":id,"kind":kind,"local":masked(l),"remote":masked(r),"source":source}),
+                json!({"id":id,"kind":kind,"local":masked(l),"remote":masked(r),"source":source,"diff":diff}),
             );
         }
         return Ok(json!(result));

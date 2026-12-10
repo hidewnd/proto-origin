@@ -26,7 +26,10 @@ mod templates;
 pub use backup::Restore;
 pub use crypto::{seal_with, unseal_with};
 use crypto::{PasswordWrap, RecoveryWrap};
-pub use templates::item_templates;
+pub use templates::{
+    catalog as template_catalog, is_secret_type_field_key, is_valid_type_field_key, item_templates,
+    template_by_id, COMMON_FIELD_KEYS, CUSTOM_SECRET_KEY, CUSTOM_TEXT_KEY,
+};
 
 pub struct Vault {
     pub conn: Connection,
@@ -247,6 +250,26 @@ impl Vault {
             .map(|(_, instance, id, windows_hello)| json!({"instance": instance, "id": id, "windows_hello": windows_hello}))
             .collect())
     }
+    pub fn delete(root: &Path, instance: &str) -> Result<()> {
+        let path = db_path(root, instance)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                bail!("本机找不到所选库");
+            }
+            Err(e) => return Err(e).context("无法删除本地协议库文件"),
+        }
+        // 清理 SQLite WAL/SHM/Journal 伴随文件，文件不存在时忽略。
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let companion = PathBuf::from(format!("{}{suffix}", path.display()));
+            if let Err(e) = fs::remove_file(&companion) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("ProtoOrigin: could not remove companion file: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
     fn install(
         root: &Path,
         id: &str,
@@ -412,28 +435,70 @@ impl Vault {
     }
     pub fn field(&self, id: &str, field: &str) -> Result<Option<String>> {
         let item = self.item(id)?;
+        self.item_field_value(&item, field)
+    }
+    pub fn item_field_value(&self, item: &Item, field: &str) -> Result<Option<String>> {
         Ok(match field {
-            "name" => Some(item.name),
-            "alias" => item.alias,
-            "notes" => item.notes,
+            "name" => Some(item.name.clone()),
+            "alias" => item.alias.clone(),
+            "notes" => item.notes.clone(),
             "expires" => item.expires.map(|v| v.to_string()),
-            "category" => match item.category {
+            "category" => match &item.category {
                 None => None,
-                Some(id) => self
-                    .categories()?
-                    .into_iter()
-                    .find(|c| c.id == id)
-                    .map(|c| c.name),
+                Some(id) => self.category_name(id)?,
             },
             _ => {
                 let field = item
-                    .fields
-                    .iter()
-                    .find(|f| f.id == field)
+                    .find_field_by_key(field)
                     .ok_or_else(|| anyhow!("字段不存在"))?;
                 item.projected_value(field).map(str::to_owned)
             }
         })
+    }
+    pub fn items(&self) -> Result<Vec<Item>> {
+        let mut result = vec![];
+        for (id, body, _) in self.all_records()? {
+            if let Record::Item(item) = self.decode(&id, &body)? {
+                result.push(item);
+            }
+        }
+        Ok(result)
+    }
+    pub fn summary(&self) -> Result<Value> {
+        let items = self.items()?;
+        let active = items.iter().filter(|item| !item.trashed).count();
+        let trashed = items.len() - active;
+        let categories = self.categories()?.len();
+        let sync_bound = self.meta_opt("relay_url")?.is_some();
+        let sync_pending: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
+        Ok(json!({
+            "active": active,
+            "trashed": trashed,
+            "categories": categories,
+            "sync_bound": sync_bound,
+            "sync_pending": sync_pending,
+        }))
+    }
+    pub fn category_name(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .categories()?
+            .into_iter()
+            .find(|c| c.id == id)
+            .map(|c| c.name))
+    }
+    pub fn category_exists(&self, id: &str) -> Result<bool> {
+        Ok(self.categories()?.iter().any(|c| c.id == id))
+    }
+    pub fn meta_opt(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+    pub fn set_meta_value(&self, key: &str, value: &str) -> Result<()> {
+        set_meta(&self.conn, key, value)
     }
     fn all_records(&self) -> Result<Vec<(String, String, i64)>> {
         let mut stmt = self

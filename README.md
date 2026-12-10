@@ -4,7 +4,7 @@
 
 <p align="center"><strong>Offline-first personal secret manager for macOS and Windows x64 — built with Tauri 2, Rust, end-to-end encrypted relay sync, and field-level MCP access for AI clients.</strong></p>
 
-<p align="center"><a href="#installation"><img src="https://img.shields.io/badge/version-v0.3.3-blue.svg" alt="Version" /></a> <a href="#installation"><img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%20x64-lightgrey.svg" alt="Platform" /></a> <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="Stack" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License" /></a></p>
+<p align="center"><a href="#installation"><img src="https://img.shields.io/badge/version-v0.3.4-blue.svg" alt="Version" /></a> <a href="#installation"><img src="https://img.shields.io/badge/platform-macOS%2012%2B%20%7C%20Windows%20x64-lightgrey.svg" alt="Platform" /></a> <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="Stack" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License" /></a></p>
 
 <p align="center"><strong>English</strong> | <a href="docs/README.zh-CN.md">简体中文</a></p>
 
@@ -30,13 +30,13 @@
 
 ### macOS (Universal)
 
-- Open `dist/ProtoOrigin-0.3.3-macOS-Universal.dmg` and drag **ProtoOrigin** into **Applications**, or launch `dist/ProtoOrigin.app` directly.
+- Open `dist/ProtoOrigin-0.3.4-macOS-Universal.dmg` and drag **ProtoOrigin** into **Applications**, or launch `dist/ProtoOrigin.app` directly.
 - Universal binary supporting Apple Silicon and Intel (`macOS 12+`), ad-hoc signed locally.
 - Local vaults and device settings are stored in `~/Library/Application Support/com.protoorigin.desktop/`.
 
 ### Windows x64 (Portable)
 
-- Extract `dist/ProtoOrigin-0.3.3-Windows-x64.zip` into a directory where you have write permissions.
+- Extract `dist/ProtoOrigin-0.3.4-Windows-x64.zip` into a directory where you have write permissions.
 - Keep both `.exe` files in the same directory and double-click `protoorigin.exe` to launch.
 - Vaults, device settings, local credentials, and WebView2 data are stored in a `data\` folder next to the executables.
 - **Upgrading**: Exit the previous version first. On first launch, the portable build copies existing app data from `%LOCALAPPDATA%\com.protoorigin.desktop` into `data\` while keeping the old files intact.

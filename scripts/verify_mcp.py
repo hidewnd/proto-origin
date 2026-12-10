@@ -39,7 +39,7 @@ def main():
                 with connection, connection.makefile("rb") as incoming:
                     request = json.loads(incoming.readline())
                     state["calls"].append(request)
-                    assert request["token"] in ("SYNTHETIC-TEST-ONLY", "")
+                    assert request["token"] in ("SYNTHETIC-TEST-ONLY", "po_dynamic_code_fixture", "")
                     if not request["token"]:
                         response = {"error": "AUTH_INVALID"}
                     elif state["error"]:
@@ -75,18 +75,33 @@ def main():
             bridge.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
             bridge.stdin.flush()
             tools = rpc("tools/list")["result"]["tools"]
-            assert {tool["name"] for tool in tools} == {"list_authorized_items", "read_fields"}
+            assert {tool["name"] for tool in tools} == {
+                "list_authorized_items",
+                "read_fields",
+                "forward_ssh",
+                "forward_http",
+            }
             result = rpc("tools/call", {"name": "list_authorized_items", "arguments": {}})["result"]
             assert not result["isError"]
             assert json.loads(result["content"][0]["text"])["items"][0]["item_ref"] == "test-item"
-            for error in ["VAULT_LOCKED", "AUTH_EXPIRED", "AUTH_REVOKED", "AUTH_INVALID", "INACCESSIBLE"]:
+            for error in [
+                "VAULT_LOCKED",
+                "AUTH_EXPIRED",
+                "AUTH_REVOKED",
+                "AUTH_INVALID",
+                "INACCESSIBLE",
+                "SECRET_ISOLATED",
+                "FORWARD_DISABLED",
+                "HOST_NOT_ALLOWED",
+            ]:
                 state["error"] = error
                 result = rpc("tools/call", {"name": "read_fields", "arguments": {"item_ref": "test-item", "field_ids": ["token"]}})["result"]
                 assert result["isError"] and json.loads(result["content"][0]["text"])["error"] == error
+            state["error"] = None
             assert rpc("tools/call", {"name": "delete_everything", "arguments": {}})["error"]["code"] == -32602
             assert rpc("resources/list")["error"]["code"] == -32601
             assert rpc("ping")["result"] == {}
-            assert len(state["calls"]) == 6
+            assert len(state["calls"]) == 9
             bridge.stdin.close()
             assert bridge.wait(timeout=5) == 0
             assert bridge.stderr.read() == b""
@@ -101,8 +116,14 @@ def main():
             missing_call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_authorized_items", "arguments": {}}}
             result = subprocess.run([binary], input=(json.dumps(missing_call) + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=missing_env, timeout=5, check=True)
             assert json.loads(json.loads(result.stdout)["result"]["content"][0]["text"])["error"] == "AUTH_INVALID"
-            assert len(state["calls"]) == 7 and state["calls"][-1]["token"] == "", "missing token must reach core for audit"
-            print("PASS: four protocol versions + fallback, missing-token IPC audit forwarding, notifications, two read-only tools, lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
+            assert len(state["calls"]) == 10 and state["calls"][-1]["token"] == "", "missing token must reach core for audit"
+            dynamic_call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_authorized_items", "arguments": {"auth_code": "po_dynamic_code_fixture", "query": "server"}}}
+            result = subprocess.run([binary], input=(json.dumps(dynamic_call) + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=missing_env, timeout=5, check=True)
+            assert not json.loads(result.stdout)["result"]["isError"]
+            assert state["calls"][-1]["token"] == "po_dynamic_code_fixture"
+            assert "auth_code" not in state["calls"][-1]["args"]
+            assert state["calls"][-1]["args"]["query"] == "server"
+            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, four MCP tools, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
         finally:
             if bridge.poll() is None:
                 bridge.kill()

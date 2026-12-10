@@ -42,6 +42,40 @@ pub(crate) fn system_prefers_english() -> bool {
     unsafe { po_system_prefers_english() }
 }
 
+/// 读取当前系统的易读主机名作为默认终端代号，去掉局域网 `.local` 后缀并截断长度。
+pub(crate) fn default_device_label() -> String {
+    #[cfg(unix)]
+    let raw = {
+        let mut buf = [0u8; 256];
+        let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) == 0 };
+        if ok {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..end]).trim().to_owned()
+        } else {
+            String::new()
+        }
+    };
+    #[cfg(windows)]
+    let raw = std::env::var("COMPUTERNAME")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let cleaned = raw
+        .strip_suffix(".local")
+        .or_else(|| raw.strip_suffix(".lan"))
+        .unwrap_or(&raw)
+        .trim();
+    if cleaned.is_empty() {
+        #[cfg(target_os = "macos")]
+        return "Mac".to_owned();
+        #[cfg(windows)]
+        return "Windows PC".to_owned();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        return "Desktop".to_owned();
+    }
+    cleaned.chars().take(64).collect()
+}
+
 pub(crate) fn battery_status() -> Result<serde_json::Value> {
     let mut charging = false;
     // 两端原生接口均用 -1 表示没有电池，读取失败单独上报。

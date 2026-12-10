@@ -87,7 +87,7 @@ pub fn serve(
                     Ok(Err(_)) => break,
                     Ok(Ok(())) => {}
                 }
-                let _ = timeout(Duration::from_secs(3), async {
+                let _ = timeout(Duration::from_secs(130), async {
                     let reply = response(read_frame(&mut pipe).await, &callback);
                     let mut bytes = serde_json::to_vec(&reply)?;
                     bytes.push(b'\n');
@@ -115,7 +115,7 @@ pub fn request(path: &Path, token: &str, tool: &str, args: &Value) -> Result<Val
         .enable_all()
         .build()?
         .block_on(async {
-            timeout(Duration::from_secs(10), async {
+            timeout(Duration::from_secs(130), async {
                 let mut pipe = loop {
                     match ClientOptions::new().open(path) {
                         Ok(pipe) => break pipe,

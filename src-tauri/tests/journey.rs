@@ -336,8 +336,17 @@ fn two_clients_https_mcp_backup_journey() -> Result<()> {
         let payload =
             json!({"op":op,"vault":v.id,"epoch":epoch,"id":record,"base":base,"body":body});
         v.conn.execute("INSERT INTO meta(key,value) VALUES('sync_inflight',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[payload.to_string()])?;
-        let identity: Value =
-            serde_json::from_str(&native::secret_get(&format!("sync/{}", v.instance))?.unwrap())?;
+        let sealed_identity: String = v.conn.query_row(
+            "SELECT value FROM meta WHERE key='sync_identity'",
+            [],
+            |r| r.get(0),
+        )?;
+        let identity: Value = serde_json::from_slice(&protoorigin::vault::unseal_with(
+            &v.key,
+            &v.id,
+            &format!("sync_identity/{}", v.instance),
+            &sealed_identity,
+        )?)?;
         (payload, identity, v.instance.clone())
     };
     let response = native::relay_client(&url)?
@@ -451,6 +460,20 @@ fn two_clients_https_mcp_backup_journey() -> Result<()> {
     );
     c.lock().unwrap().vault.as_mut().unwrap().key[0] ^= 1;
     assert_eq!(wrong_key.unwrap_err().to_string(), "EXISTING_KEY_MISMATCH");
+    let sealed_restored: Option<String> = c
+        .lock()
+        .unwrap()
+        .vault
+        .as_ref()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='sync_identity'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert!(sealed_restored.is_none());
     assert!(native::secret_get(&format!("sync/{restored_instance}"))?.is_none());
     assert_eq!(sc.command(&c, "sync_status", &json!({}))?["bound"], false);
     assert_eq!(field(&c, &id)?, "QA edited on B");

@@ -2,28 +2,64 @@ use super::*;
 use std::sync::OnceLock;
 
 #[derive(Deserialize)]
-pub(super) struct Template {
+pub struct Template {
     pub id: String,
     tag: Option<String>,
     pub fields: Vec<TemplateField>,
     pub required: Vec<Vec<String>>,
 }
 #[derive(Deserialize)]
-pub(super) struct TemplateField {
+pub struct TemplateField {
     pub key: String,
     pub label: [String; 2],
     pub mode: String,
     slot: Option<String>,
 }
 
+pub const COMMON_FIELD_KEYS: &[&str] = &["name", "alias", "category", "notes", "expires"];
+pub const CUSTOM_TEXT_KEY: &str = "custom_text";
+pub const CUSTOM_SECRET_KEY: &str = "custom_secret";
+
 pub fn item_templates() -> Value {
     serde_json::from_str(include_str!("../../../ui/templates.json"))
         .expect("bundled item templates must be valid JSON")
 }
-fn catalog() -> &'static [Template] {
+pub fn catalog() -> &'static [Template] {
     static CATALOG: OnceLock<Vec<Template>> = OnceLock::new();
     CATALOG
         .get_or_init(|| serde_json::from_value(item_templates()).expect("bundled template schema"))
+}
+
+pub fn template_by_id(id: &str) -> Option<&'static Template> {
+    catalog().iter().find(|t| t.id == id)
+}
+
+/// 判断给定类型与规范字段键是否合法（供 MCP 类型/字段级统一授权校验）。
+pub fn is_valid_type_field_key(template_id: &str, key: &str) -> bool {
+    let Some(template) = template_by_id(template_id) else {
+        return false;
+    };
+    if COMMON_FIELD_KEYS.contains(&key) {
+        return true;
+    }
+    if template.fields.iter().any(|f| f.key == key) {
+        return true;
+    }
+    // 自定义类型及模板的附加自定义字段统一使用 custom_text / custom_secret 类别键控制。
+    key == CUSTOM_TEXT_KEY || key == CUSTOM_SECRET_KEY
+}
+
+/// 判断规范字段键是否属于敏感密文字段。
+pub fn is_secret_type_field_key(template_id: &str, key: &str) -> bool {
+    if key == CUSTOM_SECRET_KEY {
+        return true;
+    }
+    template_by_id(template_id).is_some_and(|template| {
+        template
+            .fields
+            .iter()
+            .any(|f| f.key == key && f.mode == "secret")
+    })
 }
 
 // 仅识别保留 UUID v8 段；随机首尾仍是字段身份，删除重建不会复用旧授权。
@@ -50,7 +86,7 @@ impl Field {
     }
 }
 impl Item {
-    pub(super) fn template(&self) -> Option<&'static Template> {
+    pub fn template(&self) -> Option<&'static Template> {
         if self.kind != "custom" {
             return catalog().iter().find(|t| t.id == self.kind);
         }
@@ -65,7 +101,31 @@ impl Item {
         }
         catalog().iter().find(|t| Some(t.id.as_str()) == family)
     }
-    pub(super) fn projected_value<'a>(&self, field: &'a Field) -> Option<&'a str> {
+    pub fn template_id(&self) -> &'static str {
+        self.template().map(|t| t.id.as_str()).unwrap_or("custom")
+    }
+    /// 将条目内具体字段映射为所属类型的规范字段键；非模板自定义字段返回 None。
+    pub fn canonical_field_key<'a>(&self, field: &'a Field) -> Option<&'a str> {
+        if self.kind != "custom" {
+            return Some(field.id.as_str());
+        }
+        let template = self.template()?;
+        let (role_template, role_field) = role(&field.id)?;
+        if role_template.id == template.id {
+            Some(role_field.key.as_str())
+        } else {
+            None
+        }
+    }
+    pub fn find_field_by_key<'a>(&'a self, key: &str) -> Option<&'a Field> {
+        if let Some(exact) = self.fields.iter().find(|f| f.id == key) {
+            return Some(exact);
+        }
+        self.fields
+            .iter()
+            .find(|f| self.canonical_field_key(f) == Some(key))
+    }
+    pub fn projected_value<'a>(&self, field: &'a Field) -> Option<&'a str> {
         let value = field.value.as_deref()?;
         // 旧 custom 的 Some("") 仍是有效值；只有长度为零的模板可选字段才是缺失，空格和换行属于用户原文。
         if value.is_empty() {
