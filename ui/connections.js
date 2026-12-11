@@ -1,4 +1,6 @@
 // 该模块只持有当前连接页；导航或锁定时销毁整页并停止所有轮询，避免一次性码和已显示密值留在 DOM。
+import { renderQrSvg } from "./qr.js";
+
 let current = null;
 
 export function clearConnections() {
@@ -1115,12 +1117,12 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
   }
 
   function openJoinModal(defaultLabel, canReconcile, { defaultReconcile = false } = {}) {
-    modal(t("接入已有协议库", "Join an existing vault"), ({ form, actions, close, dialog }) => {
+    modal(t("接入已有协议库", "Join an existing vault"), ({ form, actions, close, dialog, body }) => {
       // 向导自带表单与操作按钮，隐藏通用弹窗外层空表单并托管清理。
       form.hidden = true;
       actions.hidden = true;
       const host = document.createElement("div");
-      dialog.insertBefore(host, form);
+      body.insertBefore(host, form);
       let wizardCtl = null;
       let joined = false;
       dialog.addEventListener(
@@ -1315,18 +1317,33 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
   }
 
   function openAddTerminalModal(sync, onChanged) {
-    modal(t("添加新终端", "Add a new terminal"), ({ form, actions, dialog }) => {
+    modal(t("添加新终端", "Add a new terminal"), ({ form, actions, dialog, body: modalBody }) => {
       form.hidden = true;
       const body = document.createElement("div");
       body.className = "sync-add-modal";
-      dialog.insertBefore(body, form);
+      modalBody.insertBefore(body, form);
 
-      // 步骤 1：复制接入码
+      // 步骤 1：扫码配对或复制接入码
       const step1 = document.createElement("section");
       step1.className = "sync-add-step";
-      step1.innerHTML = `<div class="sync-add-step-head"><span class="sync-step-num">1</span><div><h3>${h(t("复制接入码到新终端", "Copy pairing code to the new terminal"))}</h3><p class="muted">${h(t("在新终端打开「接入已有协议库」并粘贴此接入码。它仅包含中继地址和本机公钥指纹，不含任何密钥或密码。", "Open Join an existing vault on the new terminal and paste this code. It contains only the relay URL and public key fingerprint — no secrets."))}</p></div></div>`;
+      step1.innerHTML = `<div class="sync-add-step-head"><span class="sync-step-num">1</span><div><h3>${h(t("扫码配对或复制接入码", "Scan QR code or copy pairing code"))}</h3><p class="muted">${h(t("在 iOS 端「同步 → 配对设备」直接扫描下方二维码，或在桌面新终端「接入已有协议库」粘贴接入码。它仅含中继地址和本机公钥指纹，不含任何密钥或密码。", "Scan the QR code in iOS (Sync → Pair Device) or paste this code in Join an existing vault on desktop. It contains only the relay URL and public key fingerprint — no secrets."))}</p></div></div>`;
 
       if (sync.invite) {
+        const panel = document.createElement("div");
+        panel.className = "sync-invite-panel";
+
+        const qrCard = document.createElement("div");
+        qrCard.className = "sync-qr-card";
+        const qrFrame = document.createElement("div");
+        qrFrame.className = "sync-qr-frame";
+        qrFrame.innerHTML = renderQrSvg(sync.invite, { size: 156 });
+        const qrCap = document.createElement("span");
+        qrCap.className = "sync-qr-caption";
+        qrCap.textContent = t("iOS 扫码配对", "Scan with iOS");
+        qrCard.append(qrFrame, qrCap);
+
+        const side = document.createElement("div");
+        side.className = "sync-invite-side";
         const inviteRow = document.createElement("div");
         inviteRow.className = "sync-invite-box";
         const code = document.createElement("code");
@@ -1338,7 +1355,17 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
         );
         copyBtn.classList.add("primary");
         inviteRow.append(code, copyBtn);
-        step1.append(inviteRow);
+
+        const sideHint = document.createElement("p");
+        sideHint.className = "muted sync-invite-hint";
+        sideHint.textContent = t(
+          "接入码（po1:）与左侧二维码内容完全一致，桌面端可直接复制粘贴。",
+          "The po1: code matches the QR code on the left for desktop copy-paste.",
+        );
+        side.append(inviteRow, sideHint);
+
+        panel.append(qrCard, side);
+        step1.append(panel);
       } else {
         message(
           step1,

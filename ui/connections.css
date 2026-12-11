@@ -1190,6 +1190,47 @@ body.dark .connection-card {
   margin: 0;
   font-size: 12.5px;
 }
+.sync-invite-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.sync-qr-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.sync-qr-frame {
+  padding: 8px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid var(--outline);
+  line-height: 0;
+}
+.sync-qr-frame svg {
+  display: block;
+  width: 156px;
+  height: 156px;
+}
+.sync-qr-caption {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.sync-invite-side {
+  flex: 1 1 220px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+.sync-invite-hint {
+  margin: 0;
+  font-size: 12px;
+}
 .sync-invite-box {
   display: flex;
   align-items: center;

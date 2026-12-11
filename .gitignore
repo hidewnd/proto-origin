@@ -11,6 +11,22 @@
 /src-tauri/gen/schemas/
 /dist/
 
+# Xcode 用户状态、构建和导出产物
+xcuserdata/
+DerivedData/
+/ios/build/
+*.xcarchive/
+*.xcresult/
+*.dSYM/
+*.ipa
+
+# Apple 签名凭据和本机签名配置
+*.p8
+*.p12
+*.pfx
+*.mobileprovision
+*.local.xcconfig
+
 # Python 中继与运维脚本
 __pycache__/
 *.py[cod]
@@ -34,3 +50,4 @@ venv/
 *.sqlite-shm
 *.sqlite-journal
 *.pobackup
+*.pokey

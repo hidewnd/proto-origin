@@ -1,0 +1,439 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		080A316C5E70DB1D2E5B53CE /* ProtoOrigin/Services/RelaySyncService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEB3930888F7CFCA8BF7E244 /* ProtoOrigin/Services/RelaySyncService.swift */; };
+		0A0C08990D4EF1D6C716A27A /* ProtoOrigin/Views/ProtoOriginApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C41874839428D8A324A95C0 /* ProtoOrigin/Views/ProtoOriginApp.swift */; };
+		1D2A34BAEB0ADAF1A60FB4C1 /* ProtoOrigin/Theme/EndfieldIcons.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44F18CD44EEDEA69071E90D8 /* ProtoOrigin/Theme/EndfieldIcons.swift */; };
+		37BF3008291C7A58281AF365 /* ProtoOrigin/Services/ProtoOriginCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54B1AFD0DAF27BDFEBA94027 /* ProtoOrigin/Services/ProtoOriginCrypto.swift */; };
+		3B97F1AB49F16000AA5245E8 /* ProtoOrigin/Views/QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3135C6543918F939600B86A9 /* ProtoOrigin/Views/QRScannerView.swift */; };
+		5526BF97A00B3ED0819523DE /* ProtoOrigin/Views/ItemEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D107275444C69AA8CB269DB9 /* ProtoOrigin/Views/ItemEditorView.swift */; };
+		57EFA3C58272328DCD8782D6 /* ProtoOrigin/Views/DevicesSyncView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95BA86B8FC1D4ED23F1B81BA /* ProtoOrigin/Views/DevicesSyncView.swift */; };
+		5860303668102ED25DE9E141 /* ProtoOriginTests/ProtoOriginCoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8668CC55A42083DFB66B93B6 /* ProtoOriginTests/ProtoOriginCoreTests.swift */; };
+		6A112A7DA27DD41A5344A8CB /* ProtoOrigin/Views/SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C64F61FCA0025E47434CB8A4 /* ProtoOrigin/Views/SettingsView.swift */; };
+		6A2EA39BA3CB335609EC742A /* ProtoOrigin/Views/ItemDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80EF316DAE2B72D0D2B4C410 /* ProtoOrigin/Views/ItemDetailView.swift */; };
+		7CC12CC89DD0F54C1A42E758 /* ProtoOrigin/Theme/EndfieldTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70DB86AF0A2E4CE9EED26948 /* ProtoOrigin/Theme/EndfieldTheme.swift */; };
+		7D77D8B4451E554E3129AEAE /* ProtoOrigin/Views/VaultHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F04CC09B2F1FB9D86F4BF905 /* ProtoOrigin/Views/VaultHomeView.swift */; };
+		7EF218E61E14EDBFA57C01F7 /* ProtoOrigin/ViewModels/VaultViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17F7012FB743498D4795E576 /* ProtoOrigin/ViewModels/VaultViewModel.swift */; };
+		9012147426D3EA6E2A0EBDEA /* ProtoOrigin/Models/VaultModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 729584007A8050C3AFD3EDFF /* ProtoOrigin/Models/VaultModels.swift */; };
+		90545FC0C1FC1C64E3B1EE21 /* ProtoOrigin/Views/PairingSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4153A0F3072D33AB5E878929 /* ProtoOrigin/Views/PairingSheetView.swift */; };
+		971192B96C6DC2D81EE77DCF /* ProtoOrigin/Views/CategoriesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 113F527B5734C93A09E1CB38 /* ProtoOrigin/Views/CategoriesView.swift */; };
+		976524DAEA503C159D084E4F /* ProtoOrigin/Resources/EndfieldByButan.ttf in Resources */ = {isa = PBXBuildFile; fileRef = ECCF4CDD7302EFC9ED14BD27 /* ProtoOrigin/Resources/EndfieldByButan.ttf */; };
+		9B65315A9D637859853B38FC /* ProtoOrigin/Views/MainTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76245C43A4B19A9AABE90DCC /* ProtoOrigin/Views/MainTabView.swift */; };
+		A07ECED436A4283DECBA7960 /* ProtoOrigin/Models/Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7F0D08D16F2561F4132CBAD /* ProtoOrigin/Models/Localization.swift */; };
+		A683BD893C980ACD825A9652 /* ProtoOrigin/Views/UnlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D943836EF0E866C5181093BC /* ProtoOrigin/Views/UnlockView.swift */; };
+		A72AE5702C0D624CBB041FAA /* ProtoOrigin/Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1E94403C40911581186F18F0 /* ProtoOrigin/Assets.xcassets */; };
+		B771B79F2EB3AFB1A01444CA /* ProtoOrigin/Services/BiometricAuthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B558ABEA569F7D9CF7FFAF24 /* ProtoOrigin/Services/BiometricAuthService.swift */; };
+		D792BF7EB1918701302E16A1 /* ProtoOrigin/Resources/templates.json in Resources */ = {isa = PBXBuildFile; fileRef = 2590F3BC350F4356D938B57F /* ProtoOrigin/Resources/templates.json */; };
+		D9C53F2A66643838D301B7A4 /* ProtoOrigin/Services/ClipboardService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 157DCE0138A9534B7C0BC5D7 /* ProtoOrigin/Services/ClipboardService.swift */; };
+		DAB716CA39E216A80F045C62 /* ProtoOrigin/Services/TOTPGenerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6795202F6CDACD48130FA9F7 /* ProtoOrigin/Services/TOTPGenerator.swift */; };
+		DDCDCBABEF9525530DC6470F /* ProtoOrigin/Services/CryptoVaultStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6363E44B15E0497ADA2AD5AD /* ProtoOrigin/Services/CryptoVaultStore.swift */; };
+		E15483D7DBDFB80B102A92C3 /* ProtoOrigin/Views/TemplatePickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE10D6514B2EE9D82156A2D3 /* ProtoOrigin/Views/TemplatePickerView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		CD3B21FD2837272301B9318B /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1DDE05D15D726A9B72F2F51F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A153D1C970B67E3C01A8D459;
+			remoteInfo = ProtoOrigin;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		113F527B5734C93A09E1CB38 /* ProtoOrigin/Views/CategoriesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/CategoriesView.swift; sourceTree = "<group>"; };
+		157DCE0138A9534B7C0BC5D7 /* ProtoOrigin/Services/ClipboardService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Services/ClipboardService.swift; sourceTree = "<group>"; };
+		17F7012FB743498D4795E576 /* ProtoOrigin/ViewModels/VaultViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/ViewModels/VaultViewModel.swift; sourceTree = "<group>"; };
+		1E94403C40911581186F18F0 /* ProtoOrigin/Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = ProtoOrigin/Assets.xcassets; sourceTree = "<group>"; };
+		2590F3BC350F4356D938B57F /* ProtoOrigin/Resources/templates.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = ProtoOrigin/Resources/templates.json; sourceTree = "<group>"; };
+		27C107C11CA4A77DA5C76B96 /* ProtoOrigin.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ProtoOrigin.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		3135C6543918F939600B86A9 /* ProtoOrigin/Views/QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/QRScannerView.swift; sourceTree = "<group>"; };
+		4153A0F3072D33AB5E878929 /* ProtoOrigin/Views/PairingSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/PairingSheetView.swift; sourceTree = "<group>"; };
+		44F18CD44EEDEA69071E90D8 /* ProtoOrigin/Theme/EndfieldIcons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Theme/EndfieldIcons.swift; sourceTree = "<group>"; };
+		54B1AFD0DAF27BDFEBA94027 /* ProtoOrigin/Services/ProtoOriginCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Services/ProtoOriginCrypto.swift; sourceTree = "<group>"; };
+		567C888F1BE1236BCE9C2C7C /* ProtoOriginTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ProtoOriginTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		6363E44B15E0497ADA2AD5AD /* ProtoOrigin/Services/CryptoVaultStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Services/CryptoVaultStore.swift; sourceTree = "<group>"; };
+		6795202F6CDACD48130FA9F7 /* ProtoOrigin/Services/TOTPGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Services/TOTPGenerator.swift; sourceTree = "<group>"; };
+		70DB86AF0A2E4CE9EED26948 /* ProtoOrigin/Theme/EndfieldTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Theme/EndfieldTheme.swift; sourceTree = "<group>"; };
+		729584007A8050C3AFD3EDFF /* ProtoOrigin/Models/VaultModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Models/VaultModels.swift; sourceTree = "<group>"; };
+		76245C43A4B19A9AABE90DCC /* ProtoOrigin/Views/MainTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/MainTabView.swift; sourceTree = "<group>"; };
+		80EF316DAE2B72D0D2B4C410 /* ProtoOrigin/Views/ItemDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/ItemDetailView.swift; sourceTree = "<group>"; };
+		8668CC55A42083DFB66B93B6 /* ProtoOriginTests/ProtoOriginCoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOriginTests/ProtoOriginCoreTests.swift; sourceTree = "<group>"; };
+		8C41874839428D8A324A95C0 /* ProtoOrigin/Views/ProtoOriginApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/ProtoOriginApp.swift; sourceTree = "<group>"; };
+		95BA86B8FC1D4ED23F1B81BA /* ProtoOrigin/Views/DevicesSyncView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/DevicesSyncView.swift; sourceTree = "<group>"; };
+		B558ABEA569F7D9CF7FFAF24 /* ProtoOrigin/Services/BiometricAuthService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Services/BiometricAuthService.swift; sourceTree = "<group>"; };
+		B714AE17F5D767B2D922EC4C /* ProtoOrigin/Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = ProtoOrigin/Info.plist; sourceTree = "<group>"; };
+		C64F61FCA0025E47434CB8A4 /* ProtoOrigin/Views/SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/SettingsView.swift; sourceTree = "<group>"; };
+		D107275444C69AA8CB269DB9 /* ProtoOrigin/Views/ItemEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/ItemEditorView.swift; sourceTree = "<group>"; };
+		D943836EF0E866C5181093BC /* ProtoOrigin/Views/UnlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/UnlockView.swift; sourceTree = "<group>"; };
+		DE10D6514B2EE9D82156A2D3 /* ProtoOrigin/Views/TemplatePickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/TemplatePickerView.swift; sourceTree = "<group>"; };
+		ECCF4CDD7302EFC9ED14BD27 /* ProtoOrigin/Resources/EndfieldByButan.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = ProtoOrigin/Resources/EndfieldByButan.ttf; sourceTree = "<group>"; };
+		F04CC09B2F1FB9D86F4BF905 /* ProtoOrigin/Views/VaultHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Views/VaultHomeView.swift; sourceTree = "<group>"; };
+		F7F0D08D16F2561F4132CBAD /* ProtoOrigin/Models/Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Models/Localization.swift; sourceTree = "<group>"; };
+		FEB3930888F7CFCA8BF7E244 /* ProtoOrigin/Services/RelaySyncService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtoOrigin/Services/RelaySyncService.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		10F4D9EB6BF74D64D864FF66 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		125A1961B8BE7857C680A5FB /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		00C45FD35CB0F9C5F764F070 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				27C107C11CA4A77DA5C76B96 /* ProtoOrigin.app */,
+				567C888F1BE1236BCE9C2C7C /* ProtoOriginTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		DF891E785808226D241F246E = {
+			isa = PBXGroup;
+			children = (
+				70DB86AF0A2E4CE9EED26948 /* ProtoOrigin/Theme/EndfieldTheme.swift */,
+				44F18CD44EEDEA69071E90D8 /* ProtoOrigin/Theme/EndfieldIcons.swift */,
+				729584007A8050C3AFD3EDFF /* ProtoOrigin/Models/VaultModels.swift */,
+				F7F0D08D16F2561F4132CBAD /* ProtoOrigin/Models/Localization.swift */,
+				6795202F6CDACD48130FA9F7 /* ProtoOrigin/Services/TOTPGenerator.swift */,
+				157DCE0138A9534B7C0BC5D7 /* ProtoOrigin/Services/ClipboardService.swift */,
+				B558ABEA569F7D9CF7FFAF24 /* ProtoOrigin/Services/BiometricAuthService.swift */,
+				6363E44B15E0497ADA2AD5AD /* ProtoOrigin/Services/CryptoVaultStore.swift */,
+				FEB3930888F7CFCA8BF7E244 /* ProtoOrigin/Services/RelaySyncService.swift */,
+				54B1AFD0DAF27BDFEBA94027 /* ProtoOrigin/Services/ProtoOriginCrypto.swift */,
+				17F7012FB743498D4795E576 /* ProtoOrigin/ViewModels/VaultViewModel.swift */,
+				8C41874839428D8A324A95C0 /* ProtoOrigin/Views/ProtoOriginApp.swift */,
+				D943836EF0E866C5181093BC /* ProtoOrigin/Views/UnlockView.swift */,
+				76245C43A4B19A9AABE90DCC /* ProtoOrigin/Views/MainTabView.swift */,
+				F04CC09B2F1FB9D86F4BF905 /* ProtoOrigin/Views/VaultHomeView.swift */,
+				113F527B5734C93A09E1CB38 /* ProtoOrigin/Views/CategoriesView.swift */,
+				80EF316DAE2B72D0D2B4C410 /* ProtoOrigin/Views/ItemDetailView.swift */,
+				DE10D6514B2EE9D82156A2D3 /* ProtoOrigin/Views/TemplatePickerView.swift */,
+				D107275444C69AA8CB269DB9 /* ProtoOrigin/Views/ItemEditorView.swift */,
+				95BA86B8FC1D4ED23F1B81BA /* ProtoOrigin/Views/DevicesSyncView.swift */,
+				3135C6543918F939600B86A9 /* ProtoOrigin/Views/QRScannerView.swift */,
+				4153A0F3072D33AB5E878929 /* ProtoOrigin/Views/PairingSheetView.swift */,
+				C64F61FCA0025E47434CB8A4 /* ProtoOrigin/Views/SettingsView.swift */,
+				1E94403C40911581186F18F0 /* ProtoOrigin/Assets.xcassets */,
+				ECCF4CDD7302EFC9ED14BD27 /* ProtoOrigin/Resources/EndfieldByButan.ttf */,
+				2590F3BC350F4356D938B57F /* ProtoOrigin/Resources/templates.json */,
+				B714AE17F5D767B2D922EC4C /* ProtoOrigin/Info.plist */,
+				8668CC55A42083DFB66B93B6 /* ProtoOriginTests/ProtoOriginCoreTests.swift */,
+				00C45FD35CB0F9C5F764F070 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A153D1C970B67E3C01A8D459 /* ProtoOrigin */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 23746EFE221170E24101FE05 /* Build configuration list for PBXNativeTarget "ProtoOrigin" */;
+			buildPhases = (
+				3BE21AA1A7F68E6B16CFBBAF /* Sources */,
+				125A1961B8BE7857C680A5FB /* Frameworks */,
+				7B31409CB6560DF48B6CE345 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ProtoOrigin;
+			productName = ProtoOrigin;
+			productReference = 27C107C11CA4A77DA5C76B96 /* ProtoOrigin.app */;
+			productType = "com.apple.product-type.application";
+		};
+		D8AC3F9766BCD454DF85454D /* ProtoOriginTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 48751F087EE6031B0313610C /* Build configuration list for PBXNativeTarget "ProtoOriginTests" */;
+			buildPhases = (
+				E710C2A266E40CACBE861AD5 /* Sources */,
+				10F4D9EB6BF74D64D864FF66 /* Frameworks */,
+				831A91A2587303C7FA260C07 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				1F80EBE7F13229A065B51DF0 /* PBXTargetDependency */,
+			);
+			name = ProtoOriginTests;
+			productName = ProtoOriginTests;
+			productReference = 567C888F1BE1236BCE9C2C7C /* ProtoOriginTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1DDE05D15D726A9B72F2F51F /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					A153D1C970B67E3C01A8D459 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					D8AC3F9766BCD454DF85454D = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = A153D1C970B67E3C01A8D459;
+					};
+				};
+			};
+			buildConfigurationList = 3D29D9F3A882C4202964FB56 /* Build configuration list for PBXProject "ProtoOrigin" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				"zh-Hans",
+				Base,
+			);
+			mainGroup = DF891E785808226D241F246E;
+			productRefGroup = 00C45FD35CB0F9C5F764F070 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A153D1C970B67E3C01A8D459 /* ProtoOrigin */,
+				D8AC3F9766BCD454DF85454D /* ProtoOriginTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		7B31409CB6560DF48B6CE345 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A72AE5702C0D624CBB041FAA /* ProtoOrigin/Assets.xcassets in Resources */,
+				976524DAEA503C159D084E4F /* ProtoOrigin/Resources/EndfieldByButan.ttf in Resources */,
+				D792BF7EB1918701302E16A1 /* ProtoOrigin/Resources/templates.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		831A91A2587303C7FA260C07 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		3BE21AA1A7F68E6B16CFBBAF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7CC12CC89DD0F54C1A42E758 /* ProtoOrigin/Theme/EndfieldTheme.swift in Sources */,
+				1D2A34BAEB0ADAF1A60FB4C1 /* ProtoOrigin/Theme/EndfieldIcons.swift in Sources */,
+				9012147426D3EA6E2A0EBDEA /* ProtoOrigin/Models/VaultModels.swift in Sources */,
+				A07ECED436A4283DECBA7960 /* ProtoOrigin/Models/Localization.swift in Sources */,
+				DAB716CA39E216A80F045C62 /* ProtoOrigin/Services/TOTPGenerator.swift in Sources */,
+				D9C53F2A66643838D301B7A4 /* ProtoOrigin/Services/ClipboardService.swift in Sources */,
+				B771B79F2EB3AFB1A01444CA /* ProtoOrigin/Services/BiometricAuthService.swift in Sources */,
+				DDCDCBABEF9525530DC6470F /* ProtoOrigin/Services/CryptoVaultStore.swift in Sources */,
+				080A316C5E70DB1D2E5B53CE /* ProtoOrigin/Services/RelaySyncService.swift in Sources */,
+				37BF3008291C7A58281AF365 /* ProtoOrigin/Services/ProtoOriginCrypto.swift in Sources */,
+				7EF218E61E14EDBFA57C01F7 /* ProtoOrigin/ViewModels/VaultViewModel.swift in Sources */,
+				0A0C08990D4EF1D6C716A27A /* ProtoOrigin/Views/ProtoOriginApp.swift in Sources */,
+				A683BD893C980ACD825A9652 /* ProtoOrigin/Views/UnlockView.swift in Sources */,
+				9B65315A9D637859853B38FC /* ProtoOrigin/Views/MainTabView.swift in Sources */,
+				7D77D8B4451E554E3129AEAE /* ProtoOrigin/Views/VaultHomeView.swift in Sources */,
+				971192B96C6DC2D81EE77DCF /* ProtoOrigin/Views/CategoriesView.swift in Sources */,
+				6A2EA39BA3CB335609EC742A /* ProtoOrigin/Views/ItemDetailView.swift in Sources */,
+				E15483D7DBDFB80B102A92C3 /* ProtoOrigin/Views/TemplatePickerView.swift in Sources */,
+				5526BF97A00B3ED0819523DE /* ProtoOrigin/Views/ItemEditorView.swift in Sources */,
+				57EFA3C58272328DCD8782D6 /* ProtoOrigin/Views/DevicesSyncView.swift in Sources */,
+				3B97F1AB49F16000AA5245E8 /* ProtoOrigin/Views/QRScannerView.swift in Sources */,
+				90545FC0C1FC1C64E3B1EE21 /* ProtoOrigin/Views/PairingSheetView.swift in Sources */,
+				6A112A7DA27DD41A5344A8CB /* ProtoOrigin/Views/SettingsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E710C2A266E40CACBE861AD5 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5860303668102ED25DE9E141 /* ProtoOriginTests/ProtoOriginCoreTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		1F80EBE7F13229A065B51DF0 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A153D1C970B67E3C01A8D459 /* ProtoOrigin */;
+			targetProxy = CD3B21FD2837272301B9318B /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		45A51FDE45C8C9313F9CC216 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		754064D2901B6752E802BA06 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 39D3PQ226W;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ProtoOrigin/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.3.4;
+				PRODUCT_BUNDLE_IDENTIFIER = com.protoorigin.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		831F0B0E7AD0243B76867D45 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 39D3PQ226W;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ProtoOrigin/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.3.4;
+				PRODUCT_BUNDLE_IDENTIFIER = com.protoorigin.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		E3EBCBBFB33611052F1F254E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		E8A7D59B347239969BCF4442 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.3.4;
+				PRODUCT_BUNDLE_IDENTIFIER = com.protoorigin.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ProtoOrigin.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/ProtoOrigin";
+			};
+			name = Debug;
+		};
+		FB77EFCD69769151259EA1DF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.3.4;
+				PRODUCT_BUNDLE_IDENTIFIER = com.protoorigin.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ProtoOrigin.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/ProtoOrigin";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		23746EFE221170E24101FE05 /* Build configuration list for PBXNativeTarget "ProtoOrigin" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				754064D2901B6752E802BA06 /* Debug */,
+				831F0B0E7AD0243B76867D45 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		3D29D9F3A882C4202964FB56 /* Build configuration list for PBXProject "ProtoOrigin" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E3EBCBBFB33611052F1F254E /* Debug */,
+				45A51FDE45C8C9313F9CC216 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		48751F087EE6031B0313610C /* Build configuration list for PBXNativeTarget "ProtoOriginTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E8A7D59B347239969BCF4442 /* Debug */,
+				FB77EFCD69769151259EA1DF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 1DDE05D15D726A9B72F2F51F /* Project object */;
+}
