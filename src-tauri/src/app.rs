@@ -219,6 +219,107 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
             native::screen_locked,
         )?,
         "auto_unlock" => Engine::configure_startup(&runtime.engine, args)?,
+        #[cfg(target_os = "macos")]
+        "touch_id_config" => {
+            let english = guard(&runtime.engine)?.prefers_english();
+            let reason = if english {
+                "Verify Touch ID to enable fingerprint unlock for ProtoOrigin"
+            } else {
+                "验证触控 ID 以启用协议源石指纹解锁"
+            };
+            Engine::configure_touch_id(&runtime.engine, args, || native::touch_id_verify(reason))?
+        }
+        #[cfg(target_os = "macos")]
+        "unlock_touch_id" => {
+            let english = guard(&runtime.engine)?.prefers_english();
+            let reason = if english {
+                "Unlock your ProtoOrigin vault with Touch ID"
+            } else {
+                "使用触控 ID 解锁协议库"
+            };
+            Engine::unlock_touch_id(
+                &runtime.engine,
+                || native::touch_id_verify(reason),
+                native::screen_locked,
+            )?
+        }
+        #[cfg(target_os = "macos")]
+        "touch_id_embed_start" => {
+            let x = args["x"].as_f64().context("缺少坐标 x")?;
+            let y = args["y"].as_f64().context("缺少坐标 y")?;
+            let width = args["width"].as_f64().context("缺少宽度")?;
+            let height = args["height"].as_f64().context("缺少高度")?;
+            let viewport_height = args["viewportHeight"].as_f64().unwrap_or(0.0);
+            let dark = args["dark"].as_bool().unwrap_or(false);
+            let (instance, generation) =
+                Engine::begin_touch_id_unlock(&runtime.engine, native::screen_locked)?;
+            let english = guard(&runtime.engine)?.prefers_english();
+            let reason = if english {
+                "Unlock your ProtoOrigin vault with Touch ID"
+            } else {
+                "使用触控 ID 解锁协议库"
+            };
+            let window = app.get_webview_window("main").context("主窗口未创建")?;
+            let handle = app.clone();
+            let started = native::touch_id_embed_start(
+                &window,
+                x,
+                y,
+                width,
+                height,
+                viewport_height,
+                dark,
+                reason,
+                move |code| {
+                    if code == 0 {
+                        let finish_handle = handle.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let rt = finish_handle.state::<Runtime>();
+                            match Engine::finish_touch_id_unlock(
+                                &rt.engine,
+                                &instance,
+                                generation,
+                                native::screen_locked,
+                            ) {
+                                Ok(_) => {
+                                    let _ = rt.wake.try_send(());
+                                    let _ = finish_handle.emit("touch-id-unlocked", ());
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    if !matches!(
+                                        msg.as_str(),
+                                        "TOUCH_ID_SESSION_CHANGED" | "TOUCH_ID_DISABLED"
+                                    ) {
+                                        let _ = finish_handle.emit("touch-id-error", msg);
+                                    }
+                                }
+                            }
+                        });
+                    } else if !matches!(code, -2 | -3 | -4 | -9) {
+                        let _ = handle.emit("touch-id-error", native::touch_id_error_code(code));
+                    }
+                },
+            )?;
+            json!({ "active": started })
+        }
+        #[cfg(target_os = "macos")]
+        "touch_id_embed_frame" => {
+            let x = args["x"].as_f64().context("缺少坐标 x")?;
+            let y = args["y"].as_f64().context("缺少坐标 y")?;
+            let width = args["width"].as_f64().context("缺少宽度")?;
+            let height = args["height"].as_f64().context("缺少高度")?;
+            let viewport_height = args["viewportHeight"].as_f64().unwrap_or(0.0);
+            let dark = args["dark"].as_bool().unwrap_or(false);
+            let window = app.get_webview_window("main").context("主窗口未创建")?;
+            native::touch_id_embed_frame(&window, x, y, width, height, viewport_height, dark)?;
+            Value::Null
+        }
+        #[cfg(target_os = "macos")]
+        "touch_id_embed_stop" => {
+            native::touch_id_embed_stop();
+            Value::Null
+        }
         "network_online" => {
             let _ = runtime.wake.try_send(());
             Value::Null
@@ -310,7 +411,11 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
         _ => guard(&runtime.engine)?.command(action, args)?,
     };
     if action == "lock" {
+        native::touch_id_embed_stop();
         let _ = app.emit("locked", ());
+    }
+    if action == "unlock" {
+        native::touch_id_embed_stop();
     }
     if action == "sync_unbind" {
         let _ = app.emit("changed", ());
@@ -327,6 +432,7 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
             | "unlock"
             | "unlock_startup_hello"
             | "unlock_hello"
+            | "unlock_touch_id"
             | "restore_hello"
             | "sync_bind"
             | "pair_claim"
@@ -353,7 +459,14 @@ async fn dispatch(
     }
     if matches!(
         action.as_str(),
-        "copy" | "copy_token" | "mcp_copy_token" | "copy_mcp_config" | "locked_view_ready"
+        "copy"
+            | "copy_token"
+            | "mcp_copy_token"
+            | "copy_mcp_config"
+            | "locked_view_ready"
+            | "touch_id_embed_start"
+            | "touch_id_embed_frame"
+            | "touch_id_embed_stop"
     ) {
         // 剪贴板访问在主线程内完成，锁屏不必等待持锁线程同步切回主线程。
         let (send, recv) = tauri::async_runtime::channel(1);

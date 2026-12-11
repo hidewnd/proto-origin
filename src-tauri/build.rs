@@ -6,7 +6,15 @@ fn main() {
             .file("native/macos.m")
             .flag("-fobjc-arc")
             .compile("protoorigin_native");
-        for framework in ["AppKit", "Foundation", "Security", "CoreGraphics", "IOKit"] {
+        for framework in [
+            "AppKit",
+            "Foundation",
+            "Security",
+            "CoreGraphics",
+            "IOKit",
+            "LocalAuthentication",
+            "LocalAuthenticationEmbeddedUI",
+        ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

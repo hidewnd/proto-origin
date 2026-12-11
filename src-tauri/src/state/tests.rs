@@ -710,3 +710,110 @@ fn vault_summary_and_delete_cover_locked_unlocked_and_last_vault_paths() -> Resu
     assert!(engine.settings.current.is_none());
     Ok(())
 }
+
+#[test]
+fn touch_id_unlock_rechecks_switch_and_session_after_verify() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut state = new_unlocked(root.path())?;
+    let instance = state.vault.as_ref().unwrap().instance.clone();
+    assert_eq!(state.status()?["touch_id_enabled"], false);
+    state.lock()?;
+
+    let engine = std::sync::Mutex::new(state);
+    let disabled = Engine::unlock_touch_id(
+        &engine,
+        || panic!("未启用触控 ID 时不应弹出系统验证"),
+        || false,
+    );
+    assert_eq!(disabled.unwrap_err().to_string(), "TOUCH_ID_DISABLED");
+
+    {
+        let mut guard = engine.lock().unwrap();
+        guard.settings.touch_id_instances.insert(instance.clone());
+        assert_eq!(guard.status()?["touch_id_enabled"], true);
+    }
+
+    let cancelled = Engine::unlock_touch_id(&engine, || bail!("TOUCH_ID_CANCELLED"), || false);
+    assert_eq!(cancelled.unwrap_err().to_string(), "TOUCH_ID_CANCELLED");
+
+    let screen_locked = Engine::unlock_touch_id(
+        &engine,
+        || panic!("屏幕已锁定时不应弹出触控 ID 验证"),
+        || true,
+    );
+    assert_eq!(screen_locked.unwrap_err().to_string(), "SCREEN_LOCKED");
+
+    let session_changed =
+        Engine::unlock_touch_id(&engine, || engine.lock().unwrap().lock(), || false);
+    assert_eq!(
+        session_changed.unwrap_err().to_string(),
+        "TOUCH_ID_SESSION_CHANGED"
+    );
+
+    let switched_off = Engine::unlock_touch_id(
+        &engine,
+        || {
+            engine
+                .lock()
+                .unwrap()
+                .settings
+                .touch_id_instances
+                .remove(&instance);
+            Ok(())
+        },
+        || false,
+    );
+    assert_eq!(switched_off.unwrap_err().to_string(), "TOUCH_ID_DISABLED");
+    assert!(engine.lock().unwrap().vault.is_none());
+
+    // 确认删除库时会清理 touch_id_instances 记录。
+    {
+        let mut guard = engine.lock().unwrap();
+        guard.settings.touch_id_instances.insert(instance.clone());
+        guard.command("vault_delete", &json!({"index": 0}))?;
+        assert!(!guard.settings.touch_id_instances.contains(&instance));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn touch_id_local_encrypted_secret_roundtrip_and_unlock() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let state = new_unlocked(root.path())?;
+    let instance = state.vault.as_ref().unwrap().instance.clone();
+    let raw_key: [u8; 32] = state.vault.as_ref().unwrap().key.as_ref().try_into()?;
+    let engine = std::sync::Mutex::new(state);
+
+    // 启用触控 ID：校验主密码与一次模拟验证后，应在本机目录生成密文且不包含明文密钥。
+    Engine::configure_touch_id(
+        &engine,
+        &json!({"enabled": true, "password": "qa-only-master-password"}),
+        || Ok(()),
+    )?;
+    assert_eq!(engine.lock().unwrap().status()?["touch_id_enabled"], true);
+
+    let creds_dir = root.path().join("credentials");
+    let entries: Vec<_> = fs::read_dir(&creds_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(entries.len(), 1);
+    let cipher_blob = fs::read(entries[0].path())?;
+    assert!(!cipher_blob.windows(raw_key.len()).any(|w| w == raw_key));
+
+    // 锁定后通过触控 ID 解锁应成功恢复同一协议库。
+    engine.lock().unwrap().lock()?;
+    assert!(engine.lock().unwrap().vault.is_none());
+    Engine::unlock_touch_id(&engine, || Ok(()), || false)?;
+    assert_eq!(
+        engine.lock().unwrap().vault.as_ref().unwrap().instance,
+        instance
+    );
+
+    // 关闭触控 ID 应清理本地加密凭据文件并拒绝再通过触控 ID 解锁。
+    Engine::configure_touch_id(&engine, &json!({"enabled": false}), || Ok(()))?;
+    assert_eq!(engine.lock().unwrap().status()?["touch_id_enabled"], false);
+    assert!(!entries[0].path().exists());
+    engine.lock().unwrap().lock()?;
+    let after_disable = Engine::unlock_touch_id(&engine, || Ok(()), || false);
+    assert_eq!(after_disable.unwrap_err().to_string(), "TOUCH_ID_DISABLED");
+    Ok(())
+}

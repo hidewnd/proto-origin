@@ -989,6 +989,51 @@ body.dark .auth-content {
   gap: 8px;
 }
 
+.auth-entry .auth-touchid-slot {
+  width: 100%;
+  min-height: 40px;
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 8px);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.auth-entry .auth-touchid-slot:hover {
+  border-color: var(--line);
+  background: rgba(127, 127, 127, 0.06);
+  color: var(--ink);
+}
+
+.auth-touchid-anchor {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.auth-touchid-anchor .auth-touchid-fallback-icon {
+  width: 22px;
+  height: 22px;
+}
+
+.auth-touchid-slot.is-native-active .auth-touchid-fallback-icon {
+  opacity: 0;
+}
+
+.auth-touchid-slot.is-native-active {
+  color: var(--ink);
+}
+
 .auth-pod .entry-more {
   display: block;
   width: 100%;
@@ -2540,6 +2585,17 @@ body.dark .panel {
 
 .setting-row label {
   max-width: 65%;
+}
+
+.setting-label-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.setting-label-title .glyph {
+  width: 16px;
+  height: 16px;
 }
 
 .setting-row select,

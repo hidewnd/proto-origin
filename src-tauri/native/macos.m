@@ -3,6 +3,9 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
+#import <IOKit/IOKitLib.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#import <LocalAuthenticationEmbeddedUI/LocalAuthenticationEmbeddedUI.h>
 
 int32_t po_battery_percent(bool *charging) {
     @autoreleasepool {
@@ -113,11 +116,46 @@ void po_show_locked_view(NSWindow *window) {
 }
 
 typedef void (*POLockCallback)(void *);
+static LAContext *embeddedTouchIdContext = nil;
+static LAAuthenticationView *embeddedTouchIdView = nil;
+static uint64_t embeddedTouchIdToken = 0;
+
+static void stopEmbeddedTouchIdOnMain(void) {
+    embeddedTouchIdToken += 1;
+    if (embeddedTouchIdView) {
+        [embeddedTouchIdView removeFromSuperview];
+        embeddedTouchIdView = nil;
+    }
+    if (embeddedTouchIdContext) {
+        LAContext *ctx = embeddedTouchIdContext;
+        embeddedTouchIdContext = nil;
+        [ctx invalidate];
+    }
+}
+
+static void positionEmbeddedTouchId(NSWindow *window, LAAuthenticationView *view, double x, double y, double width, double height, double viewportHeight, bool dark) {
+    NSView *host = window ? window.contentView : nil;
+    if (!host || !view) return;
+    view.appearance = [NSAppearance appearanceNamed:(dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+    NSSize sz = view.intrinsicContentSize;
+    if (sz.width <= 0 || sz.height <= 0) sz = view.fittingSize;
+    if (sz.width <= 0 || sz.height <= 0) sz = NSMakeSize(32, 32);
+    CGFloat cx = x + (width - sz.width) * 0.5;
+    CGFloat topY = y + (height - sz.height) * 0.5;
+    // WebView 视口底边与 NSWindow.contentView 底边对齐，按 viewportHeight 自底向上换算可消除标题栏高度偏差。
+    CGFloat vh = (viewportHeight > 0) ? viewportHeight : host.bounds.size.height;
+    CGFloat cy = host.isFlipped ? ((host.bounds.size.height - vh) + topY) : (vh - topY - sz.height);
+    view.frame = NSIntegralRect(NSMakeRect(cx, cy, sz.width, sz.height));
+}
+
 void po_watch_session(NSWindow *window, void *owner, POLockCallback callback) {
     // 系统先发锁屏通知，再经主队列显示锁屏界面。即使没人操作窗口也须锁库。
     void (^lock)(NSNotification *) = ^(__unused NSNotification *n){
         // 睡眠时 WebKit 可被挂起，先从原生窗口遮住内容，等前端清除表单后再显示。
-        onMain(^{ window.contentView.hidden = YES; });
+        onMain(^{
+            stopEmbeddedTouchIdOnMain();
+            window.contentView.hidden = YES;
+        });
         callback(owner);
     };
     [[NSDistributedNotificationCenter defaultCenter] addObserverForName:@"com.apple.screenIsLocked" object:nil queue:nil usingBlock:lock];
@@ -132,4 +170,135 @@ bool po_system_prefers_english(void) {
         NSString *lang = NSLocale.preferredLanguages.firstObject;
         return lang && [[lang lowercaseString] hasPrefix:@"en"];
     }
+}
+
+bool po_hardware_uuid(char *buffer, size_t capacity) {
+    if (!buffer || capacity == 0) return false;
+    @autoreleasepool {
+        io_service_t expert = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("IOPlatformExpertDevice"));
+        if (!expert) return false;
+        CFTypeRef uuidRef = IORegistryEntryCreateCFProperty(expert, CFSTR(kIOPlatformUUIDKey), kCFAllocatorDefault, 0);
+        IOObjectRelease(expert);
+        if (!uuidRef) return false;
+        NSString *uuid = CFBridgingRelease(uuidRef);
+        if (![uuid isKindOfClass:[NSString class]] || uuid.length == 0) return false;
+        const char *utf8 = [uuid UTF8String];
+        if (!utf8) return false;
+        size_t len = strlen(utf8);
+        if (len + 1 > capacity) return false;
+        memcpy(buffer, utf8, len + 1);
+        return true;
+    }
+}
+
+bool po_touch_id_available(void) {
+    @autoreleasepool {
+        LAContext *context = [[LAContext alloc] init];
+        NSError *error = nil;
+        BOOL can = [context canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&error];
+        return can && context.biometryType == LABiometryTypeTouchID;
+    }
+}
+
+int32_t po_touch_id_verify(const char *reason) {
+    @autoreleasepool {
+        LAContext *context = [[LAContext alloc] init];
+        // 禁止回退到系统密码弹窗，确保仅通过 Touch ID 验证本机用户。
+        context.localizedFallbackTitle = @"";
+        NSError *error = nil;
+        if (![context canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&error]) {
+            return error ? (int32_t)error.code : (int32_t)LAErrorBiometryNotAvailable;
+        }
+        NSString *prompt = (reason && reason[0])
+            ? [NSString stringWithUTF8String:reason]
+            : @"ProtoOrigin - 使用触控 ID 解锁协议库";
+        if (!prompt || prompt.length == 0) {
+            prompt = @"ProtoOrigin - 使用触控 ID 解锁协议库";
+        }
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block int32_t code = 0;
+        [context evaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics
+                localizedReason:prompt
+                          reply:^(BOOL success, NSError *evalError) {
+            code = success ? 0 : (evalError ? (int32_t)evalError.code : (int32_t)LAErrorAuthenticationFailed);
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        return code;
+    }
+}
+
+typedef void (*POTouchIdCallback)(void *owner, int32_t code);
+
+bool po_touch_id_embed_start(
+    NSWindow *window,
+    double x,
+    double y,
+    double width,
+    double height,
+    double viewportHeight,
+    bool dark,
+    const char *reason,
+    void *owner,
+    POTouchIdCallback callback
+) {
+    __block BOOL started = NO;
+    @autoreleasepool {
+        NSString *prompt = (reason && reason[0])
+            ? [NSString stringWithUTF8String:reason]
+            : @"ProtoOrigin - 使用触控 ID 解锁协议库";
+        if (!prompt || prompt.length == 0) {
+            prompt = @"ProtoOrigin - 使用触控 ID 解锁协议库";
+        }
+        onMain(^{
+            stopEmbeddedTouchIdOnMain();
+            NSView *host = window ? window.contentView : nil;
+            if (!host) return;
+            LAContext *context = [[LAContext alloc] init];
+            context.localizedFallbackTitle = @"";
+            NSError *error = nil;
+            BOOL can = [context canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&error];
+            if (!can || context.biometryType != LABiometryTypeTouchID) return;
+
+            LAAuthenticationView *authView = [[LAAuthenticationView alloc] initWithContext:context controlSize:NSControlSizeSmall];
+            authView.translatesAutoresizingMaskIntoConstraints = YES;
+            positionEmbeddedTouchId(window, authView, x, y, width, height, viewportHeight, dark);
+            [host addSubview:authView positioned:NSWindowAbove relativeTo:nil];
+            embeddedTouchIdContext = context;
+            embeddedTouchIdView = authView;
+            uint64_t token = embeddedTouchIdToken;
+            started = YES;
+
+            [context evaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics
+                    localizedReason:prompt
+                              reply:^(BOOL success, NSError *evalError) {
+                int32_t code = success ? 0 : (evalError ? (int32_t)evalError.code : (int32_t)LAErrorAuthenticationFailed);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (embeddedTouchIdToken == token) {
+                        if (embeddedTouchIdView) {
+                            [embeddedTouchIdView removeFromSuperview];
+                            embeddedTouchIdView = nil;
+                        }
+                        embeddedTouchIdContext = nil;
+                    }
+                    callback(owner, code);
+                });
+            }];
+        });
+    }
+    return started;
+}
+
+void po_touch_id_embed_frame(NSWindow *window, double x, double y, double width, double height, double viewportHeight, bool dark) {
+    onMain(^{
+        if (window && embeddedTouchIdView) {
+            positionEmbeddedTouchId(window, embeddedTouchIdView, x, y, width, height, viewportHeight, dark);
+        }
+    });
+}
+
+void po_touch_id_embed_stop(void) {
+    onMain(^{
+        stopEmbeddedTouchIdOnMain();
+    });
 }

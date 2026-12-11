@@ -6,6 +6,37 @@ use std::{ffi::c_void, time::Duration};
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{secret_delete, secret_get, secret_set};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{
+    touch_id_available, touch_id_embed_frame, touch_id_embed_start, touch_id_embed_stop,
+    touch_id_error_code, touch_id_secret_delete, touch_id_secret_get, touch_id_secret_set,
+    touch_id_verify,
+};
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn touch_id_available() -> bool {
+    false
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn touch_id_embed_stop() {}
+#[cfg(all(not(target_os = "macos"), test))]
+pub(crate) fn touch_id_secret_set(
+    _root: &std::path::Path,
+    _instance: &str,
+    _key: &[u8; 32],
+) -> Result<()> {
+    Ok(())
+}
+#[cfg(all(not(target_os = "macos"), test))]
+pub(crate) fn touch_id_secret_get(
+    _root: &std::path::Path,
+    _instance: &str,
+) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+    Ok(None)
+}
+#[cfg(all(not(target_os = "macos"), test))]
+pub(crate) fn touch_id_secret_delete(_root: &std::path::Path, _instance: &str) -> Result<()> {
+    Ok(())
+}
 #[cfg(windows)]
 mod windows;
 pub use crate::paths::app_root;

@@ -58,6 +58,139 @@ const en = () =>
   (status.preferences.language !== "zh" && navigator.language.startsWith("en"));
 const t = (zh, english) => (en() ? english : zh);
 const onWindows = () => status.platform === "windows";
+const onMac = () => status.platform === "macos";
+
+function touchIdErrorMessage(cause) {
+  const reason = String(cause);
+  if (reason.includes("TOUCH_ID_CANCELLED"))
+    return t("已取消触控 ID 验证，可以重试。", "Touch ID verification was canceled. Try again.");
+  if (reason.includes("TOUCH_ID_FAILED"))
+    return t("触控 ID 未能识别指纹，请重试。", "Touch ID did not recognize your fingerprint. Try again.");
+  if (reason.includes("TOUCH_ID_LOCKOUT"))
+    return t("触控 ID 已因多次失败被暂时锁定，请使用主密码或在系统解锁后重试。", "Touch ID is locked after too many attempts. Use your master password or unlock macOS first.");
+  if (reason.includes("SCREEN_LOCKED") || reason.includes("TOUCH_ID_SESSION_CHANGED"))
+    return t("会话已更改，请解锁 macOS 后重试。", "Your session changed. Unlock your Mac and try again.");
+  if (reason.includes("TOUCH_ID_KEY_UNAVAILABLE"))
+    return t("无法读取本机指纹解锁材料，请使用主密码解锁并在设置中重新开启。", "Could not read local Touch ID unlock credentials. Unlock with your master password and re-enable Touch ID in Settings.");
+  if (reason.includes("TOUCH_ID_UNAVAILABLE") || reason.includes("TOUCH_ID_DISABLED"))
+    return t("当前无法使用触控 ID，请检查系统指纹设置或使用主密码解锁。", "Touch ID is currently unavailable. Check System Settings or unlock with your master password.");
+  return reason;
+}
+
+let touchIdResizeObserver = null;
+let touchIdEmbeddedActive = false;
+let touchIdStartInFlight = false;
+let touchIdEpoch = 0;
+let touchIdFrameRaf = 0;
+
+function canUseEmbeddedTouchId() {
+  return (
+    view === "unlock" &&
+    onMac() &&
+    status.touch_id_enabled &&
+    status.touch_id_available &&
+    !document.hidden &&
+    !document.querySelector("dialog[open]")
+  );
+}
+
+function embeddedTouchIdRect() {
+  const anchor = app.querySelector(".auth-touchid-anchor");
+  if (!anchor) return null;
+  const rect = anchor.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  return {
+    x: rect.left,
+    y: rect.top,
+    width: rect.width,
+    height: rect.height,
+    viewportHeight: window.innerHeight,
+    dark: document.body.classList.contains("dark"),
+  };
+}
+
+function setEmbeddedSlotState(active) {
+  touchIdEmbeddedActive = active;
+  app.querySelector(".auth-touchid-slot")?.classList.toggle("is-native-active", active);
+}
+
+function stopEmbeddedTouchId() {
+  touchIdEpoch++;
+  if (touchIdFrameRaf) {
+    cancelAnimationFrame(touchIdFrameRaf);
+    touchIdFrameRaf = 0;
+  }
+  if (touchIdResizeObserver) {
+    touchIdResizeObserver.disconnect();
+    touchIdResizeObserver = null;
+  }
+  const shouldStop = touchIdEmbeddedActive || touchIdStartInFlight;
+  setEmbeddedSlotState(false);
+  if (shouldStop && window.__TAURI__) {
+    invokeUpdate("touch_id_embed_stop").catch(() => {});
+  }
+}
+
+function syncEmbeddedTouchIdFrame() {
+  if (!touchIdEmbeddedActive || !window.__TAURI__) return;
+  if (touchIdFrameRaf) cancelAnimationFrame(touchIdFrameRaf);
+  touchIdFrameRaf = requestAnimationFrame(() => {
+    touchIdFrameRaf = 0;
+    if (!touchIdEmbeddedActive) return;
+    const rect = embeddedTouchIdRect();
+    if (!rect) return;
+    invokeUpdate("touch_id_embed_frame", rect).catch(() => {});
+  });
+}
+
+async function startEmbeddedTouchId() {
+  if (!window.__TAURI__ || !canUseEmbeddedTouchId() || touchIdStartInFlight) {
+    if (!canUseEmbeddedTouchId()) stopEmbeddedTouchId();
+    return;
+  }
+  const rect = embeddedTouchIdRect();
+  if (!rect) return;
+  const epoch = ++touchIdEpoch;
+  touchIdStartInFlight = true;
+  try {
+    const result = await invokeUpdate("touch_id_embed_start", rect);
+    if (epoch !== touchIdEpoch || !canUseEmbeddedTouchId()) {
+      if (result?.active) invokeUpdate("touch_id_embed_stop").catch(() => {});
+      setEmbeddedSlotState(false);
+      return;
+    }
+    const active = Boolean(result?.active);
+    setEmbeddedSlotState(active);
+    if (active) {
+      const slot = app.querySelector(".auth-touchid-slot");
+      const pod = app.querySelector(".auth-pod");
+      if (typeof ResizeObserver !== "undefined") {
+        touchIdResizeObserver?.disconnect();
+        touchIdResizeObserver = new ResizeObserver(() => syncEmbeddedTouchIdFrame());
+        if (slot) touchIdResizeObserver.observe(slot);
+        if (pod) touchIdResizeObserver.observe(pod);
+        touchIdResizeObserver.observe(document.body);
+      }
+      syncEmbeddedTouchIdFrame();
+    }
+  } catch (e) {
+    if (epoch === touchIdEpoch) {
+      setEmbeddedSlotState(false);
+      const errNode = app.querySelector("#auth-error");
+      const reason = String(e);
+      if (
+        errNode &&
+        errNode.isConnected &&
+        !reason.includes("TOUCH_ID_DISABLED") &&
+        !reason.includes("SCREEN_LOCKED")
+      ) {
+        errNode.textContent = touchIdErrorMessage(reason);
+      }
+    }
+  } finally {
+    if (epoch === touchIdEpoch) touchIdStartInFlight = false;
+  }
+}
 const esc = (v) =>
   String(v ?? "").replace(
     /[&<>"']/g,
@@ -180,6 +313,7 @@ function applyTheme(mode = status.preferences.theme) {
   if (document.body.classList.contains("dark") !== dark) {
     document.body.classList.toggle("dark", dark);
     redrawStaticTerrains();
+    syncEmbeddedTouchIdFrame();
   }
   const sw = document.querySelector(".theme-switch");
   if (sw) {
@@ -248,6 +382,7 @@ async function run(fn) {
 }
 
 function modal(title, body, buttons) {
+  stopEmbeddedTouchId();
   const d = document.createElement("dialog");
   d.innerHTML = `<div class="dialog-head"><h2>${title}</h2><button type="button" class="dialog-close" aria-label="${esc(t("关闭窗口", "Close dialog"))}" title="${esc(t("关闭", "Close"))}">×</button></div><div class="dialog-body">${body}</div><div class="dialog-foot"><p class="error" role="alert"></p><div class="actions"></div></div>`;
   document.body.append(d);
@@ -276,7 +411,10 @@ function modal(title, body, buttons) {
     };
     d.querySelector(".actions").append(b);
   }
-  d.addEventListener("close", () => d.remove());
+  d.addEventListener("close", () => {
+    d.remove();
+    if (canUseEmbeddedTouchId()) requestAnimationFrame(() => startEmbeddedTouchId());
+  });
   d.showModal();
   return d;
 }
@@ -622,6 +760,7 @@ function auth(content) {
 }
 
 function render() {
+  stopEmbeddedTouchId();
   renderId++;
   prefs();
   const startupPin = onWindows() && !status.windows_hello && status.preferences.verify_start === false;
@@ -644,10 +783,23 @@ function render() {
       </button>
     </form>`);
   } else if (view === "unlock" || view === "password-unlock") {
+    const touchIdUnlock =
+      view === "unlock" &&
+      onMac() &&
+      status.touch_id_enabled &&
+      status.touch_id_available;
     auth(`${authVaultBanner()}<form id="unlock-form" class="stack">
       ${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="current-password" autofocus')}
       ${status.notice ? `<p class="muted" role="status">${t("本次需要输入密码。", "Enter your password this time.")}</p>` : ""}
       <button class="primary">${t("解锁协议库 ↗", "Unlock vault ↗")}</button>
+      ${
+        touchIdUnlock
+          ? `<button type="button" class="auth-touchid-slot" data-action="retry-touch-id" title="${esc(t("轻触 Mac 触控 ID 即可解锁，点击可重新激活", "Rest finger on Touch ID to unlock, or click to reactivate"))}">
+        <span class="auth-touchid-anchor" aria-hidden="true">${icon("fingerprint", "auth-touchid-fallback-icon")}</span>
+        <span class="auth-touchid-label">${t("轻触触控 ID 直接解锁", "Rest finger on Touch ID to unlock")}</span>
+      </button>`
+          : ""
+      }
       ${view === "password-unlock" ? button(t("返回", "Back"), "back", "ghost") : ""}
     </form>`);
   } else if (view === "entry-options") {
@@ -722,6 +874,8 @@ function render() {
   mountTerrains(app);
   if (view === "unlock" || view === "password-unlock")
     app.querySelector("#unlock-form input, #unlock-form .primary")?.focus();
+  if (view === "unlock" && canUseEmbeddedTouchId())
+    requestAnimationFrame(() => startEmbeddedTouchId());
   scheduleExpiry();
   renderUpdates();
 }
@@ -1448,6 +1602,11 @@ function settings() {
       ${status.windows_hello ? `<div class="setting-row"><div><strong>${t("本机解锁方式", "Local unlock method")}</strong><p class="muted">${t("每次打开或锁定后都通过 Windows Hello 验证。", "Windows Hello verifies you at startup and after locking.")}</p></div><span>Windows Hello (PIN)</span></div>` : `<div class="setting-row"><label for="verify-start">${t("每次启动验证主密码", "Require password on startup")}<span class="muted">${onWindows()
         ? t("关闭后正常启动可自动解锁。锁库后，首页使用 Windows Hello PIN 解锁。", "When disabled, the vault opens automatically on a normal restart. After locking, use your Windows Hello PIN.")
         : t("关闭后使用 macOS 钥匙串。手动锁定或锁屏后仍须输入密码。", "Uses macOS Keychain when disabled. Manual and screen locking still require your password.")}</span></label><input id="verify-start" class="ef-switch" type="checkbox" role="switch" ${status.preferences.verify_start !== false ? "checked" : ""}></div>
+      ${
+        onMac() && (status.touch_id_available || status.touch_id_enabled)
+          ? `<div class="setting-row"><label for="touch-id-toggle"><span class="setting-label-title">${icon("fingerprint")}<span>${t("触控 ID 指纹解锁", "Unlock with Touch ID")}</span></span><span class="muted">${t("开启后，可在锁屏登录界面使用触控 ID 快速解锁当前协议库，主密码仍随时可用。", "Use Touch ID on the lock screen to unlock this vault. Your master password remains available.")}</span></label><input id="touch-id-toggle" class="ef-switch" type="checkbox" role="switch" ${status.touch_id_enabled ? "checked" : ""}></div>`
+          : ""
+      }
       <div class="setting-row"><div><strong style="font-size:13px">${t("本机主密码", "Local master password")}</strong><p class="muted">${t("修改不影响其他设备。旧备份仍使用导出时的密码。", "Other devices are unaffected. Existing backups retain their original password.")}</p></div>${button(t("修改密码", "Change password"), "change-password", "secondary")}</div>`}
     </div>
     <section id="vault-management" class="panel settings-panel">
@@ -1528,6 +1687,7 @@ async function about() {
     mcp_issue: ["签发 MCP 授权", "Issued MCP grant"], mcp_revoke: ["吊销 MCP 授权", "Revoked MCP grant"],
     mcp_delete: ["删除失效 MCP 授权记录", "Deleted inactive MCP grant"], mcp_prune: ["清理失效 MCP 授权记录", "Pruned inactive MCP grants"],
     audit_clear: ["清除 MCP 访问记录", "Cleared MCP access history"], auto_unlock: ["修改启动验证设置", "Changed startup unlock setting"],
+    touch_id: ["修改触控 ID 解锁设置", "Changed Touch ID unlock setting"],
     backup_export: ["导出加密备份", "Exported encrypted backup"],
   };
   try {
@@ -1791,6 +1951,14 @@ const actions = {
   "password-unlock": () => {
     view = "password-unlock";
     render();
+  },
+  "retry-touch-id": async () => {
+    const errNode = app.querySelector("#auth-error");
+    if (errNode) errNode.textContent = "";
+    if (!touchIdStartInFlight) {
+      setEmbeddedSlotState(false);
+      await startEmbeddedTouchId();
+    }
   },
   "entry-options": async () => {
     view = "entry-options";
@@ -2435,6 +2603,40 @@ app.addEventListener("change", (e) =>
             ],
           ],
         );
+    } else if (node.id === "touch-id-toggle") {
+      const checked = node.checked;
+      node.checked = !checked;
+      if (!checked) {
+        await invoke("touch_id_config", { enabled: false, password: "" });
+        await refresh();
+        settings();
+      } else
+        modal(
+          t("启用触控 ID 指纹解锁", "Enable Touch ID unlock"),
+          `<p class="muted">${t("验证主密码并通过一次触控 ID 确认后，解锁材料将以本机加密形式保存，可在锁屏界面直接轻触触控 ID 解锁。", "After verifying your master password and confirming once with Touch ID, encrypted unlock material is saved locally so you can unlock directly with Touch ID.")}</p>${input(t("主密码", "Master password"), "password", "password", "", 'required autocomplete="current-password"')}`,
+          [
+            [t("取消", "Cancel"), "ghost", () => {}],
+            [
+              t("验证并启用", "Verify & enable"),
+              "primary",
+              async (d) => {
+                const p = d.querySelector("input");
+                if (!p.reportValidity()) return false;
+                try {
+                  await invoke("touch_id_config", {
+                    enabled: true,
+                    password: p.value,
+                  });
+                } catch (e) {
+                  if (e instanceof LifecycleCanceled) throw e;
+                  throw new Error(touchIdErrorMessage(e));
+                }
+                await refresh();
+                settings();
+              },
+            ],
+          ],
+        );
     }
   }),
 );
@@ -2609,9 +2811,37 @@ async function start() {
     updates.requested = true;
     renderUpdates();
   });
-  document.addEventListener("visibilitychange", renderUpdates);
+  document.addEventListener("visibilitychange", () => {
+    renderUpdates();
+    if (document.hidden) stopEmbeddedTouchId();
+    else if (!touchIdEmbeddedActive && canUseEmbeddedTouchId()) {
+      requestAnimationFrame(() => startEmbeddedTouchId());
+    }
+  });
   document.addEventListener("close", renderUpdates, true);
-  window.addEventListener("focus", renderUpdates);
+  window.addEventListener("focus", () => {
+    renderUpdates();
+    if (
+      !touchIdEmbeddedActive &&
+      canUseEmbeddedTouchId() &&
+      !app.querySelector("#auth-error")?.textContent
+    ) {
+      requestAnimationFrame(() => startEmbeddedTouchId());
+    }
+  });
+  window.addEventListener("resize", () => syncEmbeddedTouchIdFrame());
+  await window.__TAURI__.event.listen("touch-id-unlocked", async () => {
+    stopEmbeddedTouchId();
+    app.querySelector("#unlock-form")?.reset();
+    await home();
+  });
+  await window.__TAURI__.event.listen("touch-id-error", ({ payload }) => {
+    setEmbeddedSlotState(false);
+    const errNode = app.querySelector("#auth-error");
+    if (errNode && errNode.isConnected) {
+      errNode.textContent = touchIdErrorMessage(payload);
+    }
+  });
   await window.__TAURI__.event.listen("locked", () => {
     resetSensitive();
     status = { unlocked: false, preferences: status.preferences };
