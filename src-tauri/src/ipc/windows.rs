@@ -20,15 +20,20 @@ use tokio::{
 };
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY};
 
+// 本地函数必须单独声明，和系统 DLL 混在同一块会让链接器把静态函数当成导入项。
 #[link(name = "protoorigin_ipc", kind = "static")]
+extern "C" {
+    fn po_stdio_owner() -> u32;
+    fn po_create_pipe(path: *const u16, pipe: *mut RawHandle) -> u32;
+    fn po_check_pipe_owner(pipe: *mut c_void) -> u32;
+}
+
+#[link(name = "kernel32")]
 #[link(name = "advapi32")]
 #[link(name = "wintrust")]
 #[link(name = "crypt32")]
-extern "C" {
-    fn po_stdio_owner() -> u32;
+extern "system" {
     fn GetNamedPipeClientProcessId(pipe: RawHandle, pid: *mut u32) -> i32;
-    fn po_create_pipe(path: *const u16, pipe: *mut RawHandle) -> u32;
-    fn po_check_pipe_owner(pipe: *mut c_void) -> u32;
 }
 
 pub(super) fn stdio_owner() -> u32 {
