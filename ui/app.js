@@ -1,4 +1,5 @@
 import { approvalPresenter } from "./approvals.js";
+import { mountBrowserImport } from "./browser-import.js";
 import { renderConnections, clearConnections } from "./connections.js";
 import { TemplateLibrary, groups } from "./template-library.js";
 import { mountTerrains, redrawStaticTerrains, unmountTerrains } from "./terrain.js";
@@ -1090,7 +1091,7 @@ function vaultTopbar() {
         <div class="searchbox">${icon("search")}<input type="search" id="search" value="${esc(query)}" placeholder="${t("检索凭证...", "Filter items...")}" aria-label="${t("搜索当前分类", "Search this category")}"></div>
         ${category === "trash"
           ? `<button type="button" class="trash-empty danger" data-action="trash-empty" ${!query && !items.length ? "disabled" : ""}>${icon("trash")}${t("清空回收站", "Empty trash")}</button>`
-          : button(icon("plus") + t("新建条目", "New item"), "new", "primary new-entry")}
+          : '<div class="browser-import"></div>' + button(icon("plus") + t("新建条目", "New item"), "new", "primary new-entry")}
       </div>
     </div>
     <div class="topbar-cats">
@@ -1277,6 +1278,24 @@ function shell() {
     </aside>
     ${workspaceHtml}
   </main>`;
+  const importMenu = app.querySelector(".browser-import");
+  if (importMenu) mountBrowserImport(importMenu, {
+    t, esc, icon, invoke, modal, run, category, categories,
+    uncategorized: uncategorizedTitle(),
+    async onImported(result) {
+      // 导入不离开正在编辑的条目，刷新分类选项前先收集未保存的表单输入。
+      if (!editing) {
+        clearTimeout(searchTimer);
+        query = "";
+        category = result.category ?? (category === "all" ? "all" : "uncategorized");
+        selected = null;
+      }
+      await load();
+      if (editing) capture();
+      render();
+      toast(t(`已导入 ${result.count} 条账号密码`, `Imported ${result.count} logins`));
+    },
+  });
 }
 
 function expired(item) {
@@ -1770,6 +1789,7 @@ async function about() {
     create_finish: ["初始化协议库", "Initialized vault"], backup_restore: ["恢复备份", "Restored backup"],
     unlock: ["解锁协议库", "Unlocked vault"], lock: ["锁定协议库", "Locked vault"],
     save: ["保存条目", "Saved item"], trash: ["移入回收站", "Moved item to trash"],
+    browser_import: ["导入浏览器密码", "Imported browser passwords"],
     trash_restore: ["恢复回收站条目", "Restored item from trash"], trash_delete: ["彻底移除条目", "Permanently deleted item"],
     trash_empty: ["清空回收站", "Emptied trash"], trash_expire: ["清理超过保留期的条目", "Deleted items past retention"],
     category_save: ["保存分类", "Saved category"], category_delete: ["删除分类", "Deleted category"],

@@ -97,6 +97,14 @@ impl Vault {
             "reveal" => Ok(serde_json::to_value(
                 self.field(required(args, "id")?, required(args, "field")?)?,
             )?),
+            "browser_import" => self.import_browser_logins(args),
+            "browser_import_cancel" => {
+                let id = required(args, "id")?;
+                if self.browser_import.as_ref().is_some_and(|p| p.id == id) {
+                    self.browser_import = None;
+                }
+                Ok(Value::Null)
+            }
             "save" => {
                 let mut item: Item =
                     serde_json::from_value(args["item"].clone()).context("条目格式无效")?;
@@ -227,12 +235,6 @@ impl Vault {
                     return Ok(json!({"id": "uncategorized"}));
                 }
                 let name = required(args, "name")?;
-                if name.trim().is_empty() {
-                    bail!("分类名称不能为空");
-                }
-                if name.chars().count() > 100 {
-                    bail!("分类名称不能超过 100 个字符");
-                }
                 let id = match args["id"].as_str() {
                     Some(id) => {
                         valid_id(id)?;
@@ -243,11 +245,7 @@ impl Vault {
                     }
                     None => uuid(),
                 };
-                let category = Category {
-                    id: id.clone(),
-                    name: name.into(),
-                    deleted: false,
-                };
+                let category = Category::new(id.clone(), name)?;
                 let tx = self.conn.transaction()?;
                 write_record(&tx, &self.key, &self.id, &id, &Record::Category(category))?;
                 tx.commit()?;

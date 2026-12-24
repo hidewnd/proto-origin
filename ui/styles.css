@@ -1561,6 +1561,7 @@ body:not(.dark) .theme-to-light {
 }
 
 .vault-topbar {
+  z-index: 2;
   flex: none;
   display: grid;
   gap: 10px;
@@ -1715,6 +1716,7 @@ body.dark .cat-pill.active {
   align-items: center;
   gap: 10px;
   flex: 0 1 auto;
+  min-width: 0;
 }
 
 .searchbox {
@@ -1762,6 +1764,216 @@ body.dark .cat-pill.active {
 .new-entry .glyph {
   width: 14px;
   height: 14px;
+}
+
+.browser-import {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 34px;
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.browser-import > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 100%;
+  border: 0;
+}
+
+.import-main {
+  padding: 0 11px 0 14px;
+  border-radius: 18px 0 0 18px;
+}
+
+.browser-import .import-toggle {
+  width: 30px;
+  padding: 0 3px 0 0;
+  border-left: 1px solid var(--line);
+  border-radius: 0 18px 18px 0;
+}
+
+.import-toggle .glyph {
+  width: 13px;
+  height: 13px;
+  transition: transform 0.15s var(--ease);
+}
+
+.import-toggle[aria-expanded="true"] .glyph {
+  transform: rotate(180deg);
+}
+
+/* 用内边距衔接按钮和浮层，指针沿途不会离开悬停区域。 */
+#import-sources {
+  position: absolute;
+  z-index: 2;
+  right: -1px;
+  top: 100%;
+  min-width: 184px;
+  padding-top: 7px;
+}
+
+.import-options {
+  padding: 5px;
+  border: 1px solid var(--outline);
+  border-top: 2px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.import-options button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 9px 10px;
+  border: 0;
+  text-align: left;
+}
+
+.import-options button:hover:not(:disabled),
+.import-options button:focus-visible {
+  background: var(--selected);
+}
+
+.import-options small,
+.import-options .import-help {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.import-options .import-help {
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 5px 5px;
+  font-size: 12px;
+}
+
+.import-guide {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 12px 16px;
+  margin-top: 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.import-guide dt { font-weight: 650; }
+.import-guide dd { margin: 0; }
+
+.import-dialog {
+  width: min(680px, 94vw);
+}
+
+.import-dialog .dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.import-tools {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.import-tools .searchbox { width: 100%; }
+.import-tools .ef-select-trigger { min-height: 34px; padding-block: 6px; }
+.import-new-category { font-size: 13px; }
+
+.import-list {
+  min-height: 104px;
+  max-height: 44vh;
+  overflow: auto;
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-sm);
+}
+
+.import-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1.25fr) minmax(0, 1fr) 72px;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.import-row[hidden] { display: none; }
+.import-row:last-of-type { border-bottom: 0; }
+.import-row:hover { background: var(--bg); }
+.import-list p { margin: 20px 0; text-align: center; }
+
+.import-list .import-heading {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: default;
+}
+
+.import-heading input[type="checkbox"]:indeterminate::after {
+  content: "";
+  width: 10px;
+  border-top: 2px solid var(--ink);
+}
+
+.import-row span,
+.import-row strong,
+.import-row small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-row span small {
+  color: var(--muted);
+  margin-top: 3px;
+  font-size: 11.5px;
+}
+
+.import-duplicate {
+  text-align: right;
+  font-size: 11px;
+  color: var(--warn);
+}
+
+.import-hints,
+.import-dialog .actions [role="status"] {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.import-hints p { margin: 0; }
+.import-hints .glyph { width: 13px; height: 13px; margin-right: 5px; }
+.import-dialog .actions { align-items: center; font-size: 13px; }
+.import-dialog .actions [role="status"] { margin-right: auto; }
+
+@media (max-width: 680px) {
+  .topbar-right { width: 100%; flex-wrap: wrap; }
+  .topbar-right .searchbox { flex: 1 1 100%; }
+  .import-tools { grid-template-columns: auto minmax(0, 1fr); }
+  .import-tools .searchbox { grid-column: 1 / -1; }
+  .import-row { grid-template-columns: 18px minmax(0, 1fr); gap: 4px 10px; }
+  .import-row span + span, .import-duplicate { grid-column: 2; text-align: left; }
+  .import-heading span + span { display: none; }
+  #import-sources { left: -1px; right: auto; }
 }
 
 /* Adaptive Stage Modes */

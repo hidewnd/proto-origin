@@ -17,6 +17,9 @@ use zeroize::Zeroizing;
 mod activity;
 #[path = "vault/backup.rs"]
 mod backup;
+#[path = "vault/browser_import.rs"]
+mod browser_import;
+pub(crate) use browser_import::BrowserImport;
 use protoorigin_core as crypto;
 #[path = "vault/records.rs"]
 mod records;
@@ -35,6 +38,8 @@ pub struct Vault {
     pub id: String,
     pub instance: String,
     pub key: Zeroizing<[u8; 32]>,
+    // 预览随已解锁的库一起释放，不跨锁屏或切库保留。
+    browser_import: Option<BrowserImport>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -107,6 +112,22 @@ struct Category {
     name: String,
     #[serde(default)]
     deleted: bool,
+}
+
+impl Category {
+    fn new(id: String, name: &str) -> Result<Self> {
+        if name.trim().is_empty() {
+            bail!("分类名称不能为空");
+        }
+        if name.chars().count() > 100 {
+            bail!("分类名称不能超过 100 个字符");
+        }
+        Ok(Self {
+            id,
+            name: name.into(),
+            deleted: false,
+        })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -380,6 +401,7 @@ impl Vault {
             id,
             instance: instance.to_owned(),
             key,
+            browser_import: None,
         })
     }
     pub fn seal(&self, context: &str, bytes: &[u8]) -> Result<String> {

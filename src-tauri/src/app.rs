@@ -423,6 +423,40 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
             state.record_operation("backup_export");
             json!({"path":path,"exported_at":at})
         }
+        "browser_import_preview" => {
+            let browser = match args["browser"].as_str() {
+                Some(name @ ("Edge" | "Chrome" | "Firefox")) => name,
+                _ => bail!("不支持的浏览器"),
+            };
+            let title = {
+                let state = guard(&runtime.engine)?;
+                state.vault.as_ref().context("请先解锁密钥库")?;
+                if state.prefers_english() {
+                    format!("Choose a password CSV exported from {browser}")
+                } else {
+                    format!("选择从 {browser} 导出的密码 CSV 文件")
+                }
+            };
+            // 只接受用户在系统对话框选中的文件，等待选取、读取和解析时不持有库锁。
+            let Some(path) = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("CSV", &["csv"])
+                .pick_file()
+            else {
+                return Ok(Value::Null);
+            };
+            let import = crate::vault::BrowserImport::read(&path)?;
+            let mut state = guard(&runtime.engine)?;
+            if state.generation != generation || state.needs_lock() {
+                bail!("当前库已锁定或切换，请重新选择文件");
+            }
+            state.activity();
+            state
+                .vault
+                .as_mut()
+                .context("请先解锁密钥库")?
+                .preview_browser_import(import)?
+        }
         "backup_preview" => {
             let recovery_file = if args["recovery_file"] == true {
                 let Some(path) = rfd::FileDialog::new()
@@ -475,6 +509,7 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
     if matches!(
         action,
         "save"
+            | "browser_import"
             | "trash"
             | "trash_delete"
             | "trash_empty"

@@ -1051,6 +1051,7 @@ impl Engine {
                     | "create_finish"
                     | "backup_restore"
                     | "save"
+                    | "browser_import"
                     | "trash"
                     | "trash_delete"
                     | "trash_empty"
