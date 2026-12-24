@@ -145,11 +145,13 @@
 打开“MCP 授权 → 接入配置”，选择 **Cursor**、**Claude Code**、**VS Code**、**Codex**、**OpenCode 2**、**Cherry Studio** 或**通用 JSON** 标签。
 
 - 按标签下方的位置提示合并或导入配置，代码框右上角可复制完整片段（Codex 使用 TOML，其余使用 JSON），片段包含本机桥接程序的实际路径。
-- 按页面说明为客户端提供 `PROTOORIGIN_MCP_TOKEN`（VS Code 会在首次启动服务时提示输入授权码）。
+- 使用手动授权码时，按页面说明配置 `PROTOORIGIN_MCP_TOKEN`（VS Code 会在首次启动服务时提示输入授权码）。使用按需访问时，在桌面端开启按需审批，不填写授权码。
 
 ### 工具范围、安全转发与审计
 
-- 桥接提供四个工具：只读工具 `list_authorized_items` 与 `read_fields`，以及受隔离转发工具 `forward_http` 与 `forward_ssh`。
+- 使用 `list_authorized_items` 查找条目、`read_fields` 读取已授权字段；按需申请等待审批时，用 `get_approval_status` 查询状态。隔离转发使用 `forward_http` 和 `forward_ssh`。
+- 开启「允许受信任客户端整理元数据」后，受信任客户端可用 `save_category` 新建或重命名分类，用 `update_item_metadata` 修改标题、别名和所属分类。此选项默认关闭，不使用手动授权码。写入仅返回成功状态和对应 ID；获准查询时可从 `list_authorized_items` 取得可见分类的 ID（包括空分类）。移动遵循排除设置，不会扩大已有授权范围。分类传 `null` 可移到「未分类」。
+- 如需回退到不支持元数据整理的旧版本，先关闭元数据整理开关并保存策略。
 - 安全转发模式下，已授权的 HTTP(S) 请求与 SSH 命令在桌面端内部执行并返回脱敏结果，密码、私钥与令牌不会暴露给 AI 客户端。
 - 授权仅在签发它的当前设备和库内生效，锁库后立即暂停所有 AI 访问。可随时在桌面端暂停、恢复或撤销授权，并在“访问记录”查看和清除本机 MCP 调用历史。
 

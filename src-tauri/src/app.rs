@@ -628,6 +628,8 @@ pub fn run() {
                 .with_file_name(format!("protoorigin-mcp{}", std::env::consts::EXE_SUFFIX))
                 .canonicalize()
                 .ok();
+            let (wake, signals) = mpsc::sync_channel(1);
+            let ipc_wake = wake.clone();
             let ipc =
                 ipc::serve_with_peer(ipc::socket_path(&root)?, move |peer, token, tool, args| {
                     use crate::grants::demand::Source;
@@ -655,6 +657,9 @@ pub fn run() {
                             let _ = events.emit("locked", ());
                         }
                         let plan = prepared?;
+                        if matches!(tool, "save_category" | "update_item_metadata") {
+                            state.record_operation(tool);
+                        }
                         let vault = state.vault.as_ref().context("VAULT_LOCKED")?;
                         let mut phone = None;
                         if let crate::grants::AccessPlan::Ready(value) = &plan {
@@ -685,6 +690,9 @@ pub fn run() {
                             if val.get("sync_seconds").is_some() {
                                 show_main_window(&events);
                                 events.emit("mcp-approval", ())?;
+                            } else if matches!(tool, "save_category" | "update_item_metadata") {
+                                let _ = events.emit("changed", ());
+                                let _ = ipc_wake.try_send(());
                             }
                             Ok(val)
                         }
@@ -712,7 +720,6 @@ pub fn run() {
                         }
                     }
                 })?;
-            let (wake, signals) = mpsc::sync_channel(1);
             background_sync(app.handle().clone(), engine.clone(), sync.clone(), signals);
             let screen = engine.clone();
             let handle = app.handle().clone();

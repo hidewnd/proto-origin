@@ -2,6 +2,7 @@
 const DEFAULT_POLICY = {
   enabled: false,
   ask_metadata: false,
+  allow_organize: false,
   supplement: false,
   restore_after_unlock: false,
   exclude_types: [],
@@ -21,7 +22,7 @@ const DEFAULT_POLICY = {
 };
 
 const POLICY_KEYS = Object.keys(DEFAULT_POLICY);
-const BOOL_KEYS = ["enabled", "ask_metadata", "supplement", "restore_after_unlock", "ssh_all"];
+const BOOL_KEYS = ["enabled", "ask_metadata", "allow_organize", "supplement", "restore_after_unlock", "ssh_all"];
 const NUM_RULES = {
   metadata_minutes: [0, 60],
   read_minutes: [0, 15],
@@ -76,6 +77,7 @@ function normalizeForCompare(v) {
   return JSON.stringify({
     enabled: Boolean(v.enabled),
     ask_metadata: Boolean(v.ask_metadata),
+    allow_organize: Boolean(v.allow_organize),
     supplement: Boolean(v.supplement),
     restore_after_unlock: Boolean(v.restore_after_unlock),
     exclude_types: sorted(v.exclude_types),
@@ -350,6 +352,13 @@ export function renderDemandSettings({
           t("查询元数据前也需审批", "Require approval for metadata searches"),
           t("关闭时，AI 可直接检索未排除条目的非隐藏元信息（如名称、地址、用户名）以定位目标。", "When off, AI can search visible metadata of non-excluded items to locate targets."),
           p.ask_metadata,
+        )}
+
+        ${switchRow(
+          "allow_organize",
+          t("允许受信任客户端整理元数据", "Allow trusted clients to organize metadata"),
+          t("启用后，已信任程序可直接新建/重命名分类、修改条目标题、别名与所属分类，不涉及删除或修改密文字段。", "Lets trusted programs create/rename categories and update item names, aliases, or categories without deleting items or touching secret fields."),
+          p.allow_organize,
         )}
 
         <div class="demand-exclusions-wrap" data-exclusions-wrap ${p.ask_metadata ? "" : "hidden"}>

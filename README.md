@@ -148,11 +148,13 @@ Grant AI tools controlled access to selected secret fields or isolated remote ac
 Open **MCP Authorization → Integration Config** and select a tab: **Cursor**, **Claude Code**, **VS Code**, **Codex**, **OpenCode 2**, **Cherry Studio**, or **Generic JSON**.
 
 - Follow the config-path hint under each tab and copy the generated snippet (TOML for Codex, JSON for all others), which includes the local bridge binary path.
-- Provide `PROTOORIGIN_MCP_TOKEN` as instructed (VS Code prompts for the token on first server start).
+- For access with a manual grant, provide `PROTOORIGIN_MCP_TOKEN` as instructed (VS Code prompts for it on first server start). For on-demand access, enable on-demand approvals in the desktop app and omit the token.
 
 ### Tools, Secure Forwarding & Auditing
 
-- The bridge exposes four tools: read-only `list_authorized_items` and `read_fields`, plus isolated forwarding `forward_http` and `forward_ssh`.
+- Discover and read with `list_authorized_items` and `read_fields`; use `get_approval_status` to check pending on-demand requests. Use `forward_http` and `forward_ssh` for isolated forwarding.
+- Enable **Allow trusted clients to organize metadata** to create or rename categories with `save_category` and update an item's title, alias or category with `update_item_metadata`. This is off by default and does not use a manual grant. Writes return only a success receipt and the affected ID. Use `list_authorized_items` to find permitted category IDs, including empty categories; moves respect exclusions and cannot broaden an existing grant. Clear the category with `null` to move an item to Uncategorized.
+- Before downgrading to a version that predates metadata organization, turn off metadata organization and save the policy.
 - In secure forwarding mode, authorized HTTP(S) requests and SSH commands execute inside the desktop app and return redacted results, keeping passwords, private keys, and tokens out of AI clients.
 - Grants apply only to the current device and vault where they were issued. Locking the vault immediately pauses all AI access. You can pause, resume, or revoke grants anytime from the desktop app, or inspect and clear local call history under **Access History**.
 

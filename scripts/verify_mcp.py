@@ -48,6 +48,9 @@ def main():
                             response = {"ok": {"fixture": "executed"}}
                         else:
                             response = {"ok": {"status": "pending", "approval_id": "fast", "sync_seconds": 2}}
+                    elif not request["token"] and request["tool"] in ("save_category", "update_item_metadata"):
+                        ref = {"id": "test-category"} if request["tool"] == "save_category" else {"item_ref": "test-item"}
+                        response = {"ok": {"ok": True, **ref}}
                     elif not request["token"]:
                         response = {"error": "AUTH_INVALID"}
                     elif state["error"]:
@@ -91,6 +94,8 @@ def main():
                 "forward_ssh",
                 "forward_http",
                 "get_approval_status",
+                "save_category",
+                "update_item_metadata",
             }
             tool_schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
             approval_schema = tool_schemas["get_approval_status"]
@@ -99,6 +104,11 @@ def main():
             for name in ("list_authorized_items", "read_fields", "forward_ssh", "forward_http"):
                 assert tool_schemas[name]["properties"]["approval_id"]["type"] == "string"
                 assert "approval_id" not in tool_schemas[name].get("required", [])
+            for name, required in (("save_category", "name"), ("update_item_metadata", "item_ref")):
+                schema = tool_schemas[name]
+                assert schema["required"] == [required]
+                assert schema["additionalProperties"] is False
+                assert "auth_code" not in schema["properties"]
             assert "on_demand" in tool_schemas["list_authorized_items"]["properties"]["scope"]["enum"]
             result = rpc("tools/call", {"name": "list_authorized_items", "arguments": {}})["result"]
             assert not result["isError"]
@@ -200,7 +210,18 @@ def main():
             assert state["calls"][-1]["token"] == "po_dynamic_code_fixture"
             assert "auth_code" not in state["calls"][-1]["args"]
             assert state["calls"][-1]["args"]["query"] == "server"
-            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, five MCP tools, pending approval + status query + approved resubmission, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
+            for name, args, expected in (
+                ("save_category", {"name": "Fixture category"}, {"ok": True, "id": "test-category"}),
+                ("update_item_metadata", {"item_ref": "test-item", "category": None}, {"ok": True, "item_ref": "test-item"}),
+            ):
+                call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}}
+                result = subprocess.run([binary], input=(json.dumps(call) + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=missing_env, timeout=5, check=True)
+                reply = json.loads(result.stdout)["result"]
+                assert not reply["isError"] and json.loads(reply["content"][0]["text"]) == expected
+                last = state["calls"][-1]
+                assert last["tool"] == name and last["token"] == "" and last["args"] == args
+                assert not result.stderr
+            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, seven MCP tools and tokenless metadata receipts, pending approval + status query + approved resubmission, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
         finally:
             if bridge.poll() is None:
                 bridge.kill()
