@@ -475,6 +475,8 @@ pub fn normalize_tool_name(tool: &str) -> &'static str {
         "read_fields" => "read_fields",
         "forward_ssh" => "forward_ssh",
         "forward_http" => "forward_http",
+        "save_category" => "save_category",
+        "update_item_metadata" => "update_item_metadata",
         _ => "unknown",
     }
 }
@@ -564,6 +566,34 @@ fn authorized_fields_for_item(g: &Grant, item: &Item) -> Option<Vec<(String, boo
     } else {
         Some(out)
     }
+}
+
+// 在库的独占修改流程中检查，避免整理操作把条目加入仍有效的手动授权。
+fn ensure_category_move_preserves_grants(
+    v: &Vault,
+    item: &Item,
+    target: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    if item.category.as_deref() == target {
+        return Ok(());
+    }
+    let mut moved = item.clone();
+    moved.category = target.map(str::to_owned);
+    let mut statement = v.conn.prepare("SELECT id,body FROM grants")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let body: String = row.get(1)?;
+        let grant: Grant = serde_json::from_slice(&v.unseal(&format!("grant/{id}"), &body)?)?;
+        if matches!(grant.status(now), "active" | "paused")
+            && authorized_fields_for_item(&grant, item).is_none()
+            && authorized_fields_for_item(&grant, &moved).is_some()
+        {
+            bail!("INACCESSIBLE");
+        }
+    }
+    Ok(())
 }
 
 fn category_matches(allowed: &[String], item_category: Option<&str>) -> bool {
@@ -751,7 +781,9 @@ fn execute_granted(
                     }
 
                     let has_field = |k: &str| allowed.iter().any(|(f, _)| f == k);
-                    let category_name = if has_field("category") {
+                    let category_id = has_field("category")
+                        .then(|| item.category.as_deref().unwrap_or("uncategorized"));
+                    let category_name = if category_id.is_some() {
                         match &item.category {
                             Some(cid) => v.category_name(cid)?,
                             None => None,
@@ -760,16 +792,13 @@ fn execute_granted(
                         None
                     };
                     if let Some(cat_filter) = &category_filter {
-                        if g.demand.is_some() && !has_field("category") {
+                        let Some(category_id) = category_id else {
                             continue;
-                        }
+                        };
                         let matched_cat = category_name
                             .as_deref()
                             .is_some_and(|n| n.to_lowercase().contains(cat_filter))
-                            || item
-                                .category
-                                .as_deref()
-                                .is_some_and(|id| id.to_lowercase() == *cat_filter);
+                            || category_id.eq_ignore_ascii_case(cat_filter);
                         if !matched_cat {
                             continue;
                         }
@@ -844,6 +873,9 @@ fn execute_granted(
                         if let Some(alias) = &item.alias {
                             entry["alias"] = json!(alias);
                         }
+                    }
+                    if let Some(id) = category_id {
+                        entry["category_id"] = json!(id);
                     }
                     if let Some(cat) = category_name {
                         entry["category"] = json!(cat);

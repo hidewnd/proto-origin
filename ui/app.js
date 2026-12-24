@@ -1793,6 +1793,8 @@ async function about() {
     trash_restore: ["恢复回收站条目", "Restored item from trash"], trash_delete: ["彻底移除条目", "Permanently deleted item"],
     trash_empty: ["清空回收站", "Emptied trash"], trash_expire: ["清理超过保留期的条目", "Deleted items past retention"],
     category_save: ["保存分类", "Saved category"], category_delete: ["删除分类", "Deleted category"],
+    save_category: ["MCP 整理分类", "MCP saved category"],
+    update_item_metadata: ["MCP 整理条目元数据", "MCP updated item metadata"],
     change_password: ["修改主密码", "Changed master password"], preferences: ["更新终端设置", "Updated terminal settings"],
     mcp_client_add: ["添加受信任客户端", "Added trusted client"],
     mcp_client_remove: ["撤销客户端信任", "Revoked client trust"],

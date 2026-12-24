@@ -42,7 +42,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "list_authorized_items",
-            "description": "未提供授权码且桌面已启用按需授权时可发现条目。requestable_fields 表示可申请字段。返回 pending 时用 get_approval_status 查询。按关键词、条目类型（如 server/token/login/database/rsa）或分类检索当前授权码可访问的条目元数据、允许字段及当前运行模式（direct 直连模式或 forward 安全转发模式）。",
+            "description": "未提供授权码且桌面已启用按需授权时可发现条目。requestable_fields 表示可申请字段。返回 pending 时用 get_approval_status 查询。分类字段获准时返回 category_id；受信任客户端在已启用元数据整理且获准查询时还会看到可整理的 categories（含空分类）。按关键词、条目类型（如 server/token/login/database/rsa）或分类检索当前授权码可访问的条目元数据、允许字段及当前运行模式（direct 直连模式或 forward 安全转发模式）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -118,6 +118,34 @@ fn tools_schema() -> Value {
                     "timeout_secs": {"type": "integer", "minimum": 5, "maximum": 120, "description": "可选：请求超时时间（秒）。"}
                 },
                 "required": ["item_ref", "method"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "save_category",
+            "description": "新建或重命名分类。仅在桌面端启用按需授权及「允许受信任客户端整理元数据」后可用，且仅限受信任客户端调用；不支持手动授权码或修改未分类。已存在的分类 ID 可从 list_authorized_items 获取。成功后仅返回 ok 和分类 id。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "可选：已有分类 ID（传入表示重命名，省略或留空表示新建）。不可为 uncategorized。"},
+                    "name": {"type": "string", "minLength": 1, "maxLength": 100, "description": "分类名称（去除首尾空白后非空，不超过 100 个字符）。"}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "update_item_metadata",
+            "description": "修改未排除且未移入回收站条目的标题、别名或所属分类，不涉及删除或修改密文字段与备注。仅在桌面端启用按需授权及「允许受信任客户端整理元数据」后可用，且仅限受信任客户端调用；不支持手动授权码。成功后仅返回 ok 和条目 item_ref。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item_ref": {"type": "string", "description": "目标条目的 item_ref。"},
+                    "name": {"type": "string", "minLength": 1, "description": "可选：新的条目标题（去除首尾空白后非空）。"},
+                    "alias": {"type": ["string", "null"], "description": "可选：新的别名；传 null 或空字符串表示清空。"},
+                    "category": {"type": ["string", "null"], "description": "可选：目标分类 ID；传 null 或空字符串表示移至未分类。"}
+                },
+                "required": ["item_ref"],
                 "additionalProperties": false
             }
         }
@@ -201,6 +229,8 @@ fn run() -> anyhow::Result<()> {
                     "forward_ssh",
                     "forward_http",
                     "get_approval_status",
+                    "save_category",
+                    "update_item_metadata",
                 ]
                 .contains(&name)
                 {

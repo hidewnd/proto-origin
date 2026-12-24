@@ -3275,6 +3275,7 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
       <div class="mcp-prompt-tip">
         <strong>${h(t("推荐用法：一次接入，提示词按需附带临时授权码", "Recommended: configure once, pass a temporary auth_code in your prompt"))}</strong>
         <p class="muted">${h(t("例如：「请帮我登录「测试服务器」检查 nginx 状态，ProtoOrigin 授权码：po_xxxx」。AI 会先调用 list_authorized_items 定位服务器，直接读取模式下调用 read_fields 获取凭据，安全转发模式下则调用 forward_ssh / forward_http 由本机终端代为执行。", "Example: “Check nginx status on Staging Server using ProtoOrigin auth_code: po_xxxx”. The AI locates the server via list_authorized_items, then either reads authorized fields (direct mode) or invokes forward_ssh / forward_http (proxied mode)."))}</p>
+        <p class="muted">${h(t("也可以开启「按需审批」，不填授权码，由桌面端确认申请。开启元数据整理后，受信任客户端可以查询可见分类、整理分类和条目。", "Alternatively, enable on-demand approvals and leave the token blank to approve requests in the desktop app. Enable metadata organization to let trusted clients discover visible categories and organize categories and items."))}</p>
       </div>
       <div class="mcp-client-tabs" role="tablist" aria-label="${h(t("选择 MCP 客户端", "Choose MCP client"))}">
         ${Object.entries(clients).map(([id, client]) => `<button type="button" role="tab" data-client="${id}" id="mcp-client-${id}" aria-controls="mcp-client-config" aria-selected="false" tabindex="-1">${h(client.name)}</button>`).join("")}

@@ -816,3 +816,398 @@ fn ssh_reference_checks_exclusions_and_http_capabilities() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn organize_metadata_requires_switch_trusted_client_and_no_manual_code() -> Result<()> {
+    let mut s = Setup::new()?;
+    // Default policy has allow_organize == false.
+    assert!(!load_policy(&s.vault)?.on_demand.allow_organize);
+    s.enable(json!({}))?;
+    assert_eq!(
+        s.call(CODEX, "", "save_category", json!({"name":"Ops"}))
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "update_item_metadata",
+            json!({"item_ref":s.id,"name":"Renamed"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+
+    s.enable(json!({"allow_organize":true,"read_minutes":5}))?;
+    // Unknown callers are rejected.
+    assert_eq!(
+        s.call(
+            Source::Unknown(7),
+            "",
+            "save_category",
+            json!({"name":"Ops"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+    assert_eq!(
+        s.call(
+            Source::Unknown(7),
+            "",
+            "update_item_metadata",
+            json!({"item_ref":s.id,"name":"Renamed"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+
+    // Manual grant tokens are rejected for organize tools.
+    let manual = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({"type_scope":{"token":["name"]},"minutes":10}),
+    )?;
+    let token = manual["token"].as_str().unwrap();
+    assert_eq!(
+        s.call(CODEX, token, "save_category", json!({"name":"Ops"}))
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    assert_eq!(
+        s.call(
+            CODEX,
+            token,
+            "update_item_metadata",
+            json!({"item_ref":s.id,"name":"Renamed"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+
+    // Create and rename category; uncategorized is rejected.
+    let created = s.call(CODEX, "", "save_category", json!({"name":"  Ops  "}))?;
+    let cat_id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created, json!({"ok":true,"id":cat_id}));
+
+    let renamed = s.call(
+        CODEX,
+        "",
+        "save_category",
+        json!({"id":cat_id,"name":"  Production Ops  "}),
+    )?;
+    assert_eq!(renamed, created);
+    assert_eq!(
+        s.vault.category_name(&cat_id)?.as_deref(),
+        Some("Production Ops")
+    );
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "save_category",
+            json!({"id":"uncategorized","name":"Nope"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INVALID_REQUEST"
+    );
+
+    // Update item metadata and preserve fields/notes verbatim.
+    let before = s.vault.item(&s.id)?;
+    let read_args = json!({"item_ref":s.id,"field_ids":["service"]});
+    let pending = s.call(CODEX, "", "read_fields", read_args.clone())?;
+    s.decide(&pending["approval_id"], 5, "fields")?;
+    assert_eq!(
+        s.call(CODEX, "", "read_fields", read_args.clone())?["fields"]["service"]["value"],
+        "synthetic-api"
+    );
+
+    let updated = s.call(
+        CODEX,
+        "",
+        "update_item_metadata",
+        json!({"item_ref":s.id,"name":"  Integration API  ","alias":"  int-api  ","category":cat_id}),
+    )?;
+    assert_eq!(updated, json!({"ok":true,"item_ref":s.id}));
+    let after = s.vault.item(&s.id)?;
+    assert_eq!(after.name, "Integration API");
+    assert_eq!(after.alias.as_deref(), Some("int-api"));
+    assert_eq!(after.category.as_deref(), Some(cat_id.as_str()));
+    assert_eq!(after.fields.len(), before.fields.len());
+    for (b, a) in before.fields.iter().zip(after.fields.iter()) {
+        assert_eq!(b.id, a.id);
+        assert_eq!(b.label, a.label);
+        assert_eq!(b.mode, a.mode);
+        assert_eq!(b.value, a.value);
+    }
+    assert_eq!(after.notes, before.notes);
+    assert_eq!(after.expires, before.expires);
+    assert_eq!(after.trashed, before.trashed);
+    assert_eq!(after.trashed_at, before.trashed_at);
+
+    // Old permit bound to previous item hash must be invalidated.
+    assert_eq!(
+        s.call(CODEX, "", "read_fields", read_args)?["status"],
+        "pending"
+    );
+
+    // Clear alias and category; reject unknown category id.
+    let cleared = s.call(
+        CODEX,
+        "",
+        "update_item_metadata",
+        json!({"item_ref":s.id,"alias":"","category":null}),
+    )?;
+    assert_eq!(cleared, json!({"ok":true,"item_ref":s.id}));
+    let item = s.vault.item(&s.id)?;
+    assert_eq!((item.alias, item.category), (None, None));
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "update_item_metadata",
+            json!({"item_ref":s.id,"category":"nonexistent-cat"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INVALID_REQUEST"
+    );
+
+    // Excluded categories cannot be renamed or assigned as a target category.
+    s.enable(json!({"allow_organize":true,"exclude_categories":[cat_id]}))?;
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "save_category",
+            json!({"id":cat_id,"name":"Blocked Rename"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "update_item_metadata",
+            json!({"item_ref":s.id,"category":cat_id})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+
+    // Hidden alias blocks alias updates while name updates still succeed.
+    s.enable(json!({"allow_organize":true,"hidden":["notes","alias"]}))?;
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "update_item_metadata",
+            json!({"item_ref":s.id,"alias":"hidden-alias"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+    let renamed_item = s.call(
+        CODEX,
+        "",
+        "update_item_metadata",
+        json!({"item_ref":s.id,"name":"Renamed While Alias Hidden"}),
+    )?;
+    assert_eq!(renamed_item, json!({"ok":true,"item_ref":s.id}));
+    assert_eq!(s.vault.item(&s.id)?.name, "Renamed While Alias Hidden");
+
+    // Excluded or trashed items return INACCESSIBLE.
+    s.enable(json!({"allow_organize":true,"exclude_items":[s.id]}))?;
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "update_item_metadata",
+            json!({"item_ref":s.id,"name":"Blocked"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+    s.enable(json!({"allow_organize":true}))?;
+    s.vault
+        .command("trash", &json!({"id":s.id,"trashed":true}))?;
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "update_item_metadata",
+            json!({"item_ref":s.id,"name":"Trashed"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+
+    // 无效引用不应当进入持久化审计。
+    let canary = "synthetic-untrusted-item-reference";
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "update_item_metadata",
+            json!({"item_ref":canary,"name":"Ignored"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+
+    let audit = command(&mut s.vault, "audit", &json!({}))?.to_string();
+    assert!(audit.contains("save_category"));
+    assert!(audit.contains("update_item_metadata"));
+    assert!(!audit.contains("private-qa-value"));
+    assert!(!audit.contains(canary));
+    let misattributed: u32 = s.vault.conn.query_row(
+        "SELECT count(*) FROM access_audit WHERE tool IN ('save_category','update_item_metadata') AND grant_id IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(misattributed, 0);
+    Ok(())
+}
+
+#[test]
+fn organize_does_not_expand_live_grants_or_move_into_excluded_uncategorized() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_organize":true}))?;
+    let make = |s: &mut Setup, name: &str| -> Result<Value> {
+        Ok(s.call(CODEX, "", "save_category", json!({"name":name}))?["id"].clone())
+    };
+    let from = make(&mut s, "Source")?;
+    let to = make(&mut s, "Destination")?;
+    let move_args = |target: &Value| json!({"item_ref":s.id,"category":target});
+    let to_from = move_args(&from);
+    let to_dest = move_args(&to);
+    let clears = [Value::Null, json!("  "), json!("uncategorized")].map(|id| move_args(&id));
+    let change = "update_item_metadata";
+    s.call(CODEX, "", change, to_from)?;
+
+    // 纯类型授权已涵盖该条目，移动不扩大它的范围。
+    command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({"type_scope":{"token":["name"]},"minutes":10}),
+    )?;
+    let limited = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({"type_scope":{"token":["name"]},"categories":[to],"minutes":10}),
+    )?;
+    for active in [true, false] {
+        if !active {
+            command(&mut s.vault, "mcp_pause", &json!({"id":limited["id"]}))?;
+        }
+        assert_eq!(
+            s.call(CODEX, "", change, to_dest.clone())
+                .unwrap_err()
+                .to_string(),
+            "INACCESSIBLE"
+        );
+        assert_eq!(s.vault.item(&s.id)?.category.as_deref(), from.as_str());
+    }
+
+    command(&mut s.vault, "mcp_revoke", &json!({"id":limited["id"]}))?;
+    s.call(CODEX, "", change, to_dest)?;
+    s.enable(json!({"allow_organize":true,"exclude_categories":["uncategorized"]}))?;
+    for args in clears {
+        assert_eq!(
+            s.call(CODEX, "", change, args).unwrap_err().to_string(),
+            "INACCESSIBLE"
+        );
+    }
+    assert_eq!(s.vault.item(&s.id)?.category.as_deref(), to.as_str());
+    Ok(())
+}
+
+#[test]
+fn category_directory_follows_discovery_approval_and_field_visibility() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_organize":true,"ask_metadata":true}))?;
+    let save = "save_category";
+    let list = "list_authorized_items";
+    let allowed = s.call(CODEX, "", save, json!({"name":"Allowed"}))?["id"].clone();
+    let empty = s.call(CODEX, "", save, json!({"name":"Empty"}))?["id"].clone();
+    let excluded = s.call(CODEX, "", save, json!({"name":"Excluded"}))?["id"].clone();
+    let update = s.call(
+        CODEX,
+        "",
+        "update_item_metadata",
+        json!({"item_ref":s.id,"category":allowed}),
+    )?;
+    assert_eq!(update, json!({"ok":true,"item_ref":s.id}));
+    s.enable(json!({"allow_organize":true,"ask_metadata":true,"exclude_categories":[excluded]}))?;
+    let pending = s.call(CODEX, "", list, json!({}))?;
+    assert_eq!(pending["status"], "pending");
+    assert!(pending.get("categories").is_none());
+    s.decide(&pending["approval_id"], 0, "")?;
+    let visible = s.call(
+        CODEX,
+        "",
+        list,
+        json!({"approval_id":pending["approval_id"]}),
+    )?;
+    assert_eq!(visible["items"][0]["category_id"], allowed);
+    let directory = visible["categories"].as_array().unwrap();
+    assert_eq!(directory.len(), 2);
+    assert!(directory.contains(&json!({"id":empty,"name":"Empty"})));
+
+    let manual = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({"type_scope":{"token":["name"]},"minutes":10}),
+    )?;
+    let scoped = s.call(CODEX, manual["token"].as_str().unwrap(), list, json!({}))?;
+    assert!(scoped.get("categories").is_none());
+    assert!(scoped["items"][0].get("category_id").is_none());
+
+    s.enable(json!({"allow_organize":true,"hidden":["category"]}))?;
+    let hidden = s.call(CODEX, "", list, json!({}))?;
+    assert!(hidden.get("categories").is_none());
+    assert!(hidden["items"][0].get("category_id").is_none());
+    assert_eq!(
+        s.call(CODEX, "", save, json!({"name":"Hidden"}))
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    Ok(())
+}
+
+#[test]
+fn disabled_organize_policy_omits_new_key_from_old_format() -> Result<()> {
+    let mut s = Setup::new()?;
+    let stored = |s: &Setup| -> Result<Value> {
+        let sealed = s.vault.meta_opt(MCP_POLICY_META_KEY)?.unwrap();
+        Ok(serde_json::from_slice(
+            &s.vault.unseal(MCP_POLICY_CONTEXT, &sealed)?,
+        )?)
+    };
+    s.enable(json!({"allow_organize":true}))?;
+    assert_eq!(stored(&s)?["on_demand"]["allow_organize"], true);
+    s.enable(json!({"allow_organize":false,"ask_metadata":true}))?;
+    let old = stored(&s)?;
+    assert!(old["on_demand"].get("allow_organize").is_none());
+    let mut legacy = serde_json::to_value(Policy::default())?;
+    legacy["enabled"] = json!(true);
+    legacy["ask_metadata"] = json!(true);
+    assert_eq!(old["on_demand"], legacy);
+    assert!(!load_policy(&s.vault)?.on_demand.allow_organize);
+    Ok(())
+}
