@@ -41,9 +41,11 @@ function labels(t) {
     fields: t("仅已选字段", "Requested fields only"),
     method: t("同站点相同方法", "Same origin and method"),
     site: t("同站点所有请求（含删除）", "All requests on this origin, including DELETE"),
-    server: t("当前服务器全部命令", "All commands on this server"),
+    server: t("当前服务器的基础查询", "Basic queries on this server"),
     read_fields: t("读取明文", "Read plaintext"),
     forward_ssh: t("SSH 转发", "SSH forwarding"),
+    elevation: t("SSH 提权", "SSH elevation"),
+    unverified: t("SSH 命令复核", "SSH command review"),
     forward_http: t("HTTP 转发", "HTTP forwarding"),
     list_authorized_items: t("查询元数据", "Metadata search"),
   };
@@ -97,8 +99,8 @@ function normalizeForCompare(v) {
   });
 }
 
-function toolTone(tool) {
-  if (tool === "read_fields") return "bad";
+function toolTone({ tool, elevation }) {
+  if (elevation || tool === "read_fields") return "bad";
   if (tool === "forward_ssh" || tool === "forward_http") return "ok";
   return "neutral";
 }
@@ -408,8 +410,8 @@ export function renderDemandSettings({
 
         ${switchRow(
           "ssh_all",
-          t("审批时可选当前服务器全部 SSH 命令", "Allow approving all SSH commands on a server"),
-          t("开启后，限时审批时可放宽为该服务器全部命令；关闭时仅允许复用完全相同的命令。", "When on, timed approvals may cover all commands on that server. When off, only identical commands qualify."),
+          t("审批时可选当前服务器的基础查询", "Allow approving basic queries across a server"),
+          t("关闭时仅复用相同命令的授权。提权、脚本、组合命令和其他非基础查询始终逐次确认。", "When off, only identical commands qualify. Elevation, scripts, compound commands and other non-basic operations always require separate approval."),
           p.ssh_all,
         )}
 
@@ -1017,7 +1019,7 @@ export function renderDemandSettings({
         head.innerHTML = `
           <div class="demand-access-title">
             <strong>${h(row.client)}</strong>
-            <span class="demand-tool-pill is-${toolTone(row.tool)}">${h(names[row.tool] || row.tool)}</span>
+            <span class="demand-tool-pill is-${toolTone(row)}">${h(row.unverified_command ? names.unverified : row.elevation ? names.elevation : names[row.tool] || row.tool)}</span>
           </div>
           <span class="mcp-status ${tone}">${h(key === "pending" ? t("待审批", "Pending") : key === "active" ? t("有效", "Active") : t("冷却中", "Cooldown"))}</span>`;
         card.append(head);
@@ -1110,18 +1112,42 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
       const minutes = [...new Set([1, 5, 15, 30, 60, req.max_minutes])]
         .filter((m) => m > 0 && m <= req.max_minutes)
         .sort((a, b) => a - b);
-      const warning =
-        req.tool === "read_fields"
-          ? t(
-              "明文可能进入 AI 对话和日志。授权到期无法收回已发送的内容。",
-              "Plaintext can enter AI conversations and logs. Expiry cannot recall it.",
-            )
-          : req.expanded
-            ? t(
-                "本次将查询授权码范围以外的元数据。批准查询不会授予使用权限。",
-                "This search extends beyond the manual code. It grants no access to use credentials.",
-              )
-            : "";
+      let title = t("MCP 授权请求", "MCP approval");
+      let allow = t("允许", "Allow");
+      let warning = "";
+      if (req.sudo_password) {
+        title = t("确认 sudo 提权与密码代填", "Confirm sudo and password use");
+        allow = t("仅本次允许提权和代填", "Allow sudo and password once");
+        warning = t(
+          "请核对服务器、账号和命令。仅在受信服务器上允许 sudo 使用登录密码。",
+          "Check the account and command. Allow password use only on a trusted server.",
+        );
+      } else if (req.unverified_command) {
+        title = t("确认 SSH 命令", "Confirm SSH command");
+        allow = t("仅本次执行", "Run once");
+        warning = t(
+          "无法确认此命令的实际权限。请核对服务器、账号、脚本内容和全部参数。",
+          "The command’s privileges cannot be determined. Check the server, account, script contents, and all arguments.",
+        );
+      } else if (req.elevation) {
+        title = t("确认 SSH 提权", "Confirm SSH elevation");
+        allow = t("仅本次允许提权", "Allow elevation once");
+        warning = t(
+          "此命令可能以 root 或其他用户身份执行，请核对服务器、账号和完整命令。",
+          "This command may run as root or another user. Check the server, account, and full command.",
+        );
+      } else if (req.tool === "read_fields") {
+        allow = t("允许读取明文", "Allow plaintext");
+        warning = t(
+          "明文可能进入 AI 对话和日志。授权到期无法收回已发送的内容。",
+          "Plaintext can enter AI conversations and logs. Expiry cannot recall it.",
+        );
+      } else if (req.expanded) {
+        warning = t(
+          "本次将查询授权码范围以外的元数据。批准查询不会授予使用权限。",
+          "This search extends beyond the manual code. It grants no access to use credentials.",
+        );
+      }
       const decide = async (d, approved) => {
         const rawMin = d.querySelector("[name=minutes]")?.value;
         const mins = rawMin === undefined || rawMin === "" ? 0 : Number(rawMin);
@@ -1139,13 +1165,13 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
       };
       const cooldownOptions = [req.cooldown, ...[300, 900, 3600].filter((v) => v > req.cooldown)];
       const d = modal(
-        t("MCP 授权请求", "MCP approval"),
+        title,
         `
         <div class="demand-request">
           <div class="demand-dialog-head">
             <div class="demand-access-title">
               <strong>${esc(req.client)}</strong>
-              <span class="demand-tool-pill is-${toolTone(req.tool)}">${esc(names[req.tool] || req.tool)}</span>
+              <span class="demand-tool-pill is-${toolTone(req)}">${esc(req.unverified_command ? names.unverified : req.elevation ? names.elevation : names[req.tool] || req.tool)}</span>
             </div>
             <span class="demand-timer-pill" data-timer></span>
           </div>
@@ -1178,18 +1204,14 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
                   <label class="connection-field">${esc(t("授权范围", "Scope"))}<select name="scope">${req.scopes.map((s) => `<option value="${esc(s)}">${esc(names[s])}</option>`).join("")}</select></label>
                   <p class="muted">${esc(t("限时授权由此客户端的所有任务共享，使用不会延长有效期。", "All tasks in this client share the grant. Use does not extend expiry."))}</p>
                 </div>`
-              : `<div class="demand-once-row"><span class="demand-field-title">${esc(t("授权时长", "Approval duration"))}</span><span class="mcp-gui-tag">${esc(t("仅本次生效（受策略上限限制）", "Once only (policy limit)"))}</span></div>`
+              : `<div class="demand-once-row"><span class="demand-field-title">${esc(t("授权时长", "Approval duration"))}</span><span class="mcp-gui-tag">${esc(req.elevation ? names.once : t("仅本次生效（受策略上限限制）", "Once only (policy limit)"))}</span></div>`
           }
           <label class="connection-field">${esc(t("拒绝后冷却", "Cooldown if denied"))}<select name="cooldown">
             ${cooldownOptions.map((v) => `<option value="${v}">${esc(formatCooldown(v, t))}</option>`).join("")}</select></label>
         </div>`,
         [
           [t("拒绝", "Deny"), "danger", (dialog) => decide(dialog, false)],
-          [
-            req.tool === "read_fields" ? t("允许读取明文", "Allow plaintext") : t("允许", "Allow"),
-            "primary",
-            (dialog) => decide(dialog, true),
-          ],
+          [allow, "primary", (dialog) => decide(dialog, true)],
         ],
       );
       current = d;

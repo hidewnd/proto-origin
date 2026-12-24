@@ -271,6 +271,353 @@ fn ssh_exact_command_and_server_limits() -> Result<()> {
 }
 
 #[test]
+fn ssh_elevation_needs_a_separate_once_only_decision_even_with_server_access() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({}))?;
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "qa-only-fixture");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let tool = "forward_ssh";
+    let args = json!({"item_ref":id,"command":"sudo -u backup id"});
+    let first = s.call(CODEX, "", tool, args.clone())?;
+    assert_eq!(
+        s.session
+            .view(first["approval_id"].as_str().unwrap())
+            .unwrap()["sudo_password"],
+        false
+    );
+    s.decide(&first["approval_id"], 5, "server")?;
+    let mut retry = args.clone();
+    retry["approval_id"] = first["approval_id"].clone();
+    let second = s.call(CODEX, "", tool, retry.clone())?;
+    assert_eq!(second["status"], "pending");
+    assert_ne!(first["approval_id"], second["approval_id"]);
+    assert_eq!(
+        s.call(CODEX, "", tool, retry.clone())
+            .unwrap_err()
+            .to_string(),
+        "APPROVAL_USED"
+    );
+    let approval = &second["approval_id"];
+    let view = s.session.view(approval.as_str().unwrap()).unwrap();
+    assert_eq!(view["elevation"], true);
+    assert_eq!(view["sudo_password"], true);
+    assert!(!second.to_string().contains("sudo_password"));
+    assert_eq!(view["max_minutes"], 0);
+    assert_eq!(view["scopes"], json!(["once"]));
+    let summary = view["summary"].as_str().unwrap();
+    assert!(summary.contains("代填服务器密码"));
+    assert!(summary.contains("ops@qa.invalid:22") && summary.contains("sudo -u backup id"));
+    assert!(!summary.contains("qa-only-fixture"));
+    assert!(s.decide(approval, 1, "server").is_err());
+    retry["approval_id"] = approval.clone();
+    assert!(s.call(CODEX, "", tool, retry.clone()).is_err());
+    s.decide(approval, 0, "once")?;
+    assert!(s.call(OTHER, "", tool, retry.clone()).is_err());
+    let mut changed = retry.clone();
+    changed["command"] = json!("sudo id");
+    assert!(s.call(CODEX, "", tool, changed).is_err());
+    assert_eq!(s.call(CODEX, "", tool, retry.clone())?["plan"], tool);
+    assert_eq!(
+        s.call(CODEX, "", tool, retry).unwrap_err().to_string(),
+        "APPROVAL_USED"
+    );
+    for command in [
+        "sudo -u backup id",
+        "id;doas id",
+        "./report",
+        "ls | head",
+        "su -c id",
+        "/usr/bin/pkexec id",
+    ] {
+        let pending = s.call(CODEX, "", tool, json!({"item_ref":id,"command":command}))?;
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(
+            s.session
+                .view(pending["approval_id"].as_str().unwrap())
+                .unwrap()["elevation"],
+            true
+        );
+    }
+    assert_eq!(
+        s.call(CODEX, "", tool, json!({"item_ref":id,"command":"pwd"}))?["plan"],
+        tool
+    );
+    let audit = command(&mut s.vault, "audit", &json!({}))?.to_string();
+    assert!(!audit.contains("sudo -u backup") && !audit.contains("qa-only-fixture"));
+    Ok(())
+}
+
+#[test]
+fn ssh_elevation_is_bound_to_the_live_grant_and_server_revision() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({}))?;
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "qa-only-fixture");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let tool = "forward_ssh";
+    let args = json!({"item_ref":id,"command":"sudo id"});
+    let mut retry = args.clone();
+    let first = s.call(CODEX, "", tool, args.clone())?;
+    s.decide(&first["approval_id"], 1, "server")?;
+    let pending = s.call(CODEX, "", tool, args.clone())?;
+    s.session
+        .revoke(&s.vault, first["approval_id"].as_str().unwrap())?;
+    assert_eq!(
+        s.decide(&pending["approval_id"], 0, "once")
+            .unwrap_err()
+            .to_string(),
+        "APPROVAL_EXPIRED"
+    );
+
+    let first = s.call(CODEX, "", tool, args.clone())?;
+    s.decide(&first["approval_id"], 1, "exact")?;
+    s.now += 55;
+    let pending = s.call(CODEX, "", tool, args.clone())?;
+    s.decide(&pending["approval_id"], 0, "once")?;
+    retry["approval_id"] = pending["approval_id"].clone();
+    s.now += 5;
+    assert_eq!(
+        s.call(CODEX, "", tool, retry.clone())
+            .unwrap_err()
+            .to_string(),
+        "APPROVAL_EXPIRED"
+    );
+
+    let first = s.call(CODEX, "", tool, args)?;
+    s.decide(&first["approval_id"], 0, "once")?;
+    retry["approval_id"] = first["approval_id"].clone();
+    let pending = s.call(CODEX, "", tool, retry.clone())?;
+    s.decide(&pending["approval_id"], 0, "once")?;
+    retry["approval_id"] = pending["approval_id"].clone();
+    let mut item = s.vault.command("detail", &json!({"id":id,"edit":true}))?;
+    item["fields"][0]["value"] = json!("other.invalid");
+    s.vault.command("save", &json!({"item":item}))?;
+    assert_eq!(
+        s.call(CODEX, "", tool, retry).unwrap_err().to_string(),
+        "INACCESSIBLE"
+    );
+    Ok(())
+}
+
+#[test]
+fn ssh_elevation_cooldown_and_cancellation_do_not_authorize_or_block_plain_ssh() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"cooldown_seconds":10}))?;
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "qa-only-fixture");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let tool = "forward_ssh";
+    let args = json!({"item_ref":id,"command":"sudo id"});
+    let src = Source::Unknown(17);
+    for cancel in [true, false] {
+        let base = s.call(src.clone(), "", tool, args.clone())?;
+        s.decide(&base["approval_id"], 0, "once")?;
+        let mut retry = args.clone();
+        retry["approval_id"] = base["approval_id"].clone();
+        let pending = s.call(src.clone(), "", tool, retry.clone())?;
+        let confirm = &pending["approval_id"];
+        retry["approval_id"] = confirm.clone();
+        if cancel {
+            s.decide(confirm, 0, "once")?;
+            assert_eq!(
+                s.call(
+                    src.clone(),
+                    "",
+                    "get_approval_status",
+                    json!({"approval_id":confirm,"cancel":true})
+                )
+                .unwrap_err()
+                .to_string(),
+                "APPROVAL_CANCELLED"
+            );
+        } else {
+            s.session.decide(
+                &s.vault,
+                &json!({"id":confirm,"approved":false}),
+                "desktop",
+                s.now,
+            )?;
+        }
+        assert!(s.call(src.clone(), "", tool, retry).is_err());
+    }
+    assert_eq!(
+        s.call(src.clone(), "", tool, args)?["error"],
+        "APPROVAL_COOLDOWN"
+    );
+    assert_eq!(s.session.snapshot()["pending"], json!([]));
+    assert_eq!(
+        s.call(src, "", tool, json!({"item_ref":id,"command":"id"}))?["status"],
+        "pending"
+    );
+    Ok(())
+}
+
+#[test]
+fn manual_ssh_cannot_skip_elevation_or_expand_its_scope_when_demand_is_off() -> Result<()> {
+    let mut s = Setup::new()?;
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "qa-only-fixture");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let tool = "forward_ssh";
+    let grant = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({
+            "mode":"forward","minutes":10,"type_scope":{"server":["host","username","password"]}
+        }),
+    )?;
+    let token = grant["token"].as_str().unwrap();
+    let mut args = json!({"item_ref":id,"command":"sudo id"});
+    assert!(prepare_access(&mut s.vault, token, tool, &args, s.now, s.root.path(), None).is_err());
+    assert_eq!(
+        s.call(CODEX, token, tool, json!({"item_ref":id,"command":"id"}))?["plan"],
+        tool
+    );
+    assert!(s
+        .call(
+            CODEX,
+            token,
+            tool,
+            json!({"item_ref":s.id,"command":"sudo id"})
+        )
+        .is_err());
+    let pending = s.call(CODEX, token, tool, args.clone())?;
+    assert_eq!(pending["status"], "pending");
+    let approval = &pending["approval_id"];
+    s.decide(approval, 0, "once")?;
+    args["approval_id"] = approval.clone();
+    assert!(s.call(CODEX, "", tool, args.clone()).is_err());
+    assert_eq!(s.call(CODEX, token, tool, args.clone())?["plan"], tool);
+    assert_eq!(
+        s.call(CODEX, token, tool, args.clone())
+            .unwrap_err()
+            .to_string(),
+        "APPROVAL_USED"
+    );
+    let plain = json!({"item_ref":id,"command":"sudo id"});
+    let denied = s.call(CODEX, token, tool, plain.clone())?;
+    s.session.decide(
+        &s.vault,
+        &json!({"id":denied["approval_id"],"approved":false}),
+        "desktop",
+        s.now,
+    )?;
+    args["approval_id"] = denied["approval_id"].clone();
+    assert_eq!(
+        s.call(CODEX, token, tool, args).unwrap_err().to_string(),
+        "APPROVAL_DENIED"
+    );
+    assert_eq!(
+        s.call(CODEX, token, tool, plain)?["error"],
+        "APPROVAL_COOLDOWN"
+    );
+    assert_eq!(
+        s.call(CODEX, token, tool, json!({"item_ref":id,"command":"id"}))?["plan"],
+        tool
+    );
+    Ok(())
+}
+
+#[test]
+fn ssh_pending_and_running_commands_stop_with_the_controlling_grant() -> Result<()> {
+    let mut s = Setup::new()?;
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "qa-only-fixture");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let tool = "forward_ssh";
+    let issued = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({
+            "mode":"forward","minutes":10,"type_scope":{"server":["host","username","password"]}
+        }),
+    )?;
+    let token = issued["token"].as_str().unwrap();
+    let mut args = json!({"item_ref":id, "command":"./report"});
+    let pending = s.call(CODEX, token, tool, args.clone())?;
+    let approval = &pending["approval_id"];
+    let view = s.session.view(approval.as_str().unwrap()).unwrap();
+    assert_eq!(view["unverified_command"], true);
+    assert_eq!(view["max_minutes"], 0);
+    assert!(!view.to_string().contains("qa-only-fixture"));
+    s.decide(approval, 0, "once")?;
+    args["approval_id"] = approval.clone();
+    let plan = s.session.prepare(
+        &mut s.vault,
+        CODEX,
+        token,
+        tool,
+        &args,
+        s.now,
+        s.root.path(),
+        None,
+    )?;
+    let AccessPlan::Forward {
+        job: ForwardJob::Ssh(job),
+        ..
+    } = plan
+    else {
+        panic!("no SSH plan")
+    };
+    let guard = job.access;
+    assert!(guard.active());
+    assert!(guard.expires.is_some());
+    let mut expired = guard.clone();
+    expired.expires = Some(crate::vault::now());
+    assert!(!expired.active());
+    s.session.invalidate_grant(issued["id"].as_str().unwrap());
+    assert!(!guard.active());
+
+    s.enable(json!({}))?;
+    let simple = json!({"item_ref":id,"command":"id"});
+    assert!(s
+        .call(Source::Unknown(0), token, tool, simple.clone())
+        .is_err());
+    assert!(prepare_access(
+        &mut s.vault,
+        token,
+        tool,
+        &simple,
+        s.now,
+        s.root.path(),
+        None
+    )
+    .is_err());
+    for lock in [false, true] {
+        let access = s.call(CODEX, "", tool, simple.clone())?;
+        s.decide(&access["approval_id"], 5, "server")?;
+        let mut elevated = json!({"item_ref":id,"command":"sudo id"});
+        let pending = s.call(CODEX, "", tool, elevated.clone())?;
+        s.decide(&pending["approval_id"], 0, "once")?;
+        elevated["approval_id"] = pending["approval_id"].clone();
+        let plan = s.session.prepare(
+            &mut s.vault,
+            CODEX,
+            "",
+            tool,
+            &elevated,
+            s.now,
+            s.root.path(),
+            None,
+        )?;
+        let AccessPlan::Forward {
+            job: ForwardJob::Ssh(job),
+            ..
+        } = plan
+        else {
+            panic!("no SSH plan")
+        };
+        let guard = job.access;
+        assert!(guard.active());
+        assert_eq!(guard.expires, Some(s.now + 300));
+        if lock {
+            s.session.lock(true);
+        } else {
+            s.session
+                .revoke(&s.vault, access["approval_id"].as_str().unwrap())?;
+        }
+        assert!(!guard.active());
+    }
+    Ok(())
+}
+
+#[test]
 fn encrypted_revision_prevents_reusing_a_grant_after_exclusion_and_restore() -> Result<()> {
     let mut s = Setup::new()?;
     let category = s
@@ -888,8 +1235,18 @@ fn ambiguous_ssh_labels_are_rejected_and_exact_key_ids_take_priority() -> Result
         s.session.requests[id].operation.key_item.as_deref(),
         primary.as_str()
     );
+    // 手动码未授权用户名时仍须逐次确认，并固定与预览相同的密钥。
+    let request = s.call(CODEX, token, "forward_ssh", args.clone())?;
+    assert_eq!(request["status"], "pending");
+    let approval = &request["approval_id"];
+    let view = s.session.view(approval.as_str().unwrap()).unwrap();
+    assert_eq!(view["unverified_command"], true);
+    assert!(!view.to_string().contains("private_key"));
+    s.decide(approval, 0, "once")?;
+    let mut retry = args;
+    retry["approval_id"] = approval.clone();
     assert_eq!(
-        s.call(CODEX, token, "forward_ssh", args)?["plan"],
+        s.call(CODEX, token, "forward_ssh", retry)?["plan"],
         "forward_ssh"
     );
     s.call(
@@ -898,6 +1255,46 @@ fn ambiguous_ssh_labels_are_rejected_and_exact_key_ids_take_priority() -> Result
         "update_item_metadata",
         json!({"item_ref":other,"name":"secondary"}),
     )?;
+    Ok(())
+}
+
+#[test]
+fn manual_ssh_rejects_an_unavailable_key_instead_of_using_the_password() -> Result<()> {
+    let mut s = Setup::new()?;
+    let mut server =
+        crate::grants::tests::make_server_item("ssh", "qa.invalid", "ops", "qa-only-fixture");
+    server["fields"][5]["value"] = json!("missing-key");
+    let id = s.vault.command("save", &json!({"item":server}))?["id"].clone();
+    let public_only = s.vault.command(
+        "save",
+        &json!({"item":{"kind":"rsa","name":"public-only","fields":[
+            {"id":"public_key","label":"Public","mode":"multiline","value":"fixture"},
+            {"id":"private_key","label":"Private","mode":"secret","value":""}
+        ]}}),
+    )?["id"]
+        .clone();
+    let grant = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({"mode":"forward","minutes":10,"type_scope":{
+            "server":["host","username","password","key"],"rsa":["private_key"]
+        }}),
+    )?;
+    let token = grant["token"].as_str().unwrap();
+    let mut args = json!({"item_ref":id,"command":"id"});
+    assert_eq!(
+        s.call(CODEX, token, "forward_ssh", args.clone())
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    args["key_item_ref"] = public_only;
+    assert_eq!(
+        s.call(CODEX, token, "forward_ssh", args)
+            .unwrap_err()
+            .to_string(),
+        "INVALID_REQUEST"
+    );
     Ok(())
 }
 

@@ -329,7 +329,7 @@ private fun ApprovalControls(vm: VaultViewModel, activity: FragmentActivity, mes
                     "metadata" -> "可见元数据"
                     "fields" -> "已选字段"
                     "method" -> "同站点同方法"
-                    "server" -> "此服务器全部命令"
+                    "server" -> "此服务器 SSH 访问（按桌面策略）"
                     "site" -> "同站点全部请求"
                     else -> option
                 }

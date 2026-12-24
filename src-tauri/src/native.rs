@@ -196,6 +196,46 @@ pub fn show_locked_view(_window: &tauri::WebviewWindow) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn system_ssh_path() -> Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = vec![0u16; 32768];
+    let n = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if n == 0 || n >= buffer.len() {
+        bail!("FORWARD_FAILED");
+    }
+    Ok(
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]))
+            .join("OpenSSH")
+            .join("ssh.exe"),
+    )
+}
+
+// 只信任系统报告的 IPC 对端、实际可执行文件与这次启动的 SSH 父进程。
+pub(crate) fn askpass_child(peer: u32, ssh: u32, helper: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn po_askpass_child(peer: u32, ssh: u32, path: *const libc::c_char) -> bool;
+        }
+        std::ffi::CString::new(helper.as_os_str().as_bytes())
+            .is_ok_and(|path| unsafe { po_askpass_child(peer, ssh, path.as_ptr()) })
+    }
+    #[cfg(windows)]
+    {
+        extern "C" {
+            fn po_askpass_child(peer: u32, ssh: u32, path: *const u16) -> bool;
+        }
+        crate::paths::wide(helper)
+            .is_ok_and(|path| unsafe { po_askpass_child(peer, ssh, path.as_ptr()) })
+    }
+}
+
 // peer 为 None 仅用于设置页静态检查。IPC 不能通过缺少 PID 来退回文件检查。
 pub(crate) fn mcp_identity(
     peer: Option<crate::ipc::LocalPeer>,

@@ -43,7 +43,9 @@ def main():
                     assert request["token"] in ("SYNTHETIC-TEST-ONLY", "po_dynamic_code_fixture", "")
                     if state.get("synchronous"):
                         if request["tool"] == "get_approval_status":
-                            response = {"ok": {"status": "approved", "approval_id": "fast"}}
+                            response = {"ok": {"status": "approved", "approval_id": request["args"]["approval_id"]}}
+                        elif request["args"].get("command") == "sudo id" and request["args"].get("approval_id") == "fast":
+                            response = {"ok": {"status": "pending", "approval_id": "elevate", "sync_seconds": 2}}
                         elif "approval_id" in request["args"]:
                             response = {"ok": {"fixture": "executed"}}
                         else:
@@ -188,6 +190,18 @@ def main():
             for invalid in ["", "  ", None, 42]:
                 assert rpc("tools/call", {"name":"list_authorized_items","arguments":{"auth_code":invalid}})["error"]["code"] == -32602
             assert len(state["calls"]) == 24
+            # 第一次批准只授予 SSH 访问权，第二次必须轮询新编号并用原参数领取。
+            elevated = {"item_ref": "test-item", "command": "sudo id"}
+            result = rpc("tools/call", {"name": "forward_ssh", "arguments": elevated})["result"]
+            assert json.loads(result["content"][0]["text"]) == {"fixture": "executed"}
+            assert [(q["tool"], q["args"]) for q in state["calls"][24:]] == [
+                ("forward_ssh", elevated),
+                ("get_approval_status", {"approval_id": "fast", "cancel": False}),
+                ("forward_ssh", {**elevated, "approval_id": "fast"}),
+                ("get_approval_status", {"approval_id": "elevate", "cancel": False}),
+                ("forward_ssh", {**elevated, "approval_id": "elevate"}),
+            ]
+            before_missing_token = len(state["calls"])
             state["synchronous"] = False
             bridge.stdin.close()
             assert bridge.wait(timeout=5) == 0
@@ -203,7 +217,7 @@ def main():
             missing_call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_authorized_items", "arguments": {}}}
             result = subprocess.run([binary], input=(json.dumps(missing_call) + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=missing_env, timeout=5, check=True)
             assert json.loads(json.loads(result.stdout)["result"]["content"][0]["text"])["error"] == "AUTH_INVALID"
-            assert len(state["calls"]) == 25 and state["calls"][-1]["token"] == "", "missing token must reach core for audit"
+            assert len(state["calls"]) == before_missing_token + 1 and state["calls"][-1]["token"] == "", "missing token must reach core for audit"
             dynamic_call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_authorized_items", "arguments": {"auth_code": "po_dynamic_code_fixture", "query": "server"}}}
             result = subprocess.run([binary], input=(json.dumps(dynamic_call) + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=missing_env, timeout=5, check=True)
             assert not json.loads(result.stdout)["result"]["isError"]
@@ -221,7 +235,19 @@ def main():
                 last = state["calls"][-1]
                 assert last["tool"] == name and last["token"] == "" and last["args"] == args
                 assert not result.stderr
-            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, seven MCP tools and tokenless metadata receipts, pending approval + status query + approved resubmission, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
+            # OpenSSH 的主机确认和通知都不是登录请求，不能向桌面领取凭据。
+            before_prompt = len(state["calls"])
+            for prompt in ("confirm", "none"):
+                askpass = {
+                    **missing_env,
+                    "PROTOORIGIN_ASKPASS_SOCKET": str(path),
+                    "PROTOORIGIN_ASKPASS_TOKEN": "SYNTHETIC-TEST-ONLY",
+                    "SSH_ASKPASS_PROMPT": prompt,
+                }
+                result = subprocess.run([binary], input=b"", capture_output=True, env=askpass, timeout=5)
+                assert result.returncode != 0 and not result.stdout and not result.stderr
+                assert len(state["calls"]) == before_prompt
+            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, seven MCP tools and tokenless metadata receipts, pending approval + status query + approved resubmission, two-stage SSH approvals, askpass prompt isolation, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
         finally:
             if bridge.poll() is None:
                 bridge.kill()

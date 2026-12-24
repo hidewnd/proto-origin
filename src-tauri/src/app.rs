@@ -700,11 +700,11 @@ pub fn run() {
                         if let crate::grants::AccessPlan::Ready(value) = &plan {
                             if value.get("sync_seconds").is_some() {
                                 let policy = crate::grants::load_policy(vault)?.on_demand;
-                                if let Some(peer) = policy.phone {
+                                if let Some(peer) = policy.approval_phone() {
                                     let id =
                                         value["approval_id"].as_str().context("INVALID_REQUEST")?;
                                     if let Some(view) = state.approvals.view(id) {
-                                        phone = Some((peer, view));
+                                        phone = Some((peer.clone(), view));
                                     }
                                 }
                             }

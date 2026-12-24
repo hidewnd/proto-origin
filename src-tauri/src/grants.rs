@@ -673,12 +673,13 @@ pub fn prepare_access(
     tool: &str,
     args: &Value,
     now: i64,
-    root: &Path,
-    askpass_bin: Option<PathBuf>,
+    _root: &Path,
+    _askpass_bin: Option<PathBuf>,
 ) -> Result<AccessPlan> {
     let grant = active_grant(v, token, tool, now)?;
     let policy = load_policy(v)?;
-    execute_granted(v, grant, tool, args, now, &policy, root, askpass_bin)
+    // 此入口没有审批会话，不能构造 SSH 任务。由 execute_granted 统一拒绝并记录。
+    execute_granted(v, grant, tool, args, now, &policy, None)
 }
 
 fn active_grant(v: &Vault, token: &str, tool: &str, now: i64) -> Result<(String, Grant)> {
@@ -712,7 +713,6 @@ fn active_grant(v: &Vault, token: &str, tool: &str, now: i64) -> Result<(String,
     Ok((id, grant))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_granted(
     v: &mut Vault,
     (id, mut g): (String, Grant),
@@ -720,8 +720,7 @@ fn execute_granted(
     args: &Value,
     now: i64,
     policy: &McpPolicy,
-    root: &Path,
-    askpass_bin: Option<PathBuf>,
+    ssh: Option<SshJob>,
 ) -> Result<AccessPlan> {
     let known_tool = normalize_tool_name(tool);
     let audit_id = (!id.is_empty()).then(|| id.clone());
@@ -979,13 +978,8 @@ fn execute_granted(
                 )
             }
             "forward_ssh" => {
-                if !forward_active {
-                    bail!("FORWARD_DISABLED");
-                }
-                if !policy.forward.allow_ssh {
-                    bail!("PROTOCOL_DISABLED");
-                }
-                let job = build_ssh_job(v, &g, args, now, &policy.forward, root, askpass_bin)?;
+                // 只接收本次会话已核实过的目标和命令，不能重新解析请求切换凭据。
+                let job = ssh.ok_or_else(|| anyhow!("INACCESSIBLE"))?;
                 let target_summary = job.target_summary.clone();
                 (
                     AccessPlan::Forward {
@@ -1073,6 +1067,13 @@ fn resolve_ssh_key(v: &Vault, reference: &str, now: i64) -> Result<Option<Item>>
     Ok(first)
 }
 
+struct PreparedSsh {
+    job: SshJob,
+    summary: String,
+    binding: String,
+    key_item: Option<String>,
+}
+
 fn build_ssh_job(
     v: &Vault,
     g: &Grant,
@@ -1081,7 +1082,13 @@ fn build_ssh_job(
     settings: &ForwardSettings,
     root: &Path,
     askpass_bin: Option<PathBuf>,
-) -> Result<SshJob> {
+) -> Result<PreparedSsh> {
+    if !settings.enabled && g.mode != GrantMode::Forward {
+        bail!("FORWARD_DISABLED");
+    }
+    if !settings.allow_ssh {
+        bail!("PROTOCOL_DISABLED");
+    }
     let item_id = args
         .get("item_ref")
         .and_then(Value::as_str)
@@ -1092,9 +1099,15 @@ fn build_ssh_job(
         .ok_or_else(|| anyhow!("INVALID_REQUEST"))?;
     forward::validate_ssh_command(command)?;
 
-    let item = v.item(item_id).map_err(|_| anyhow!("INACCESSIBLE"))?;
+    let (item, record) = v
+        .item_record(item_id)
+        .map_err(|_| anyhow!("INACCESSIBLE"))?;
     if !item.available(now) || authorized_fields_for_item(g, &item).is_none() {
         bail!("INACCESSIBLE");
+    }
+
+    if item.template_id() != "server" {
+        bail!("UNSUPPORTED_PROTOCOL");
     }
 
     // 仅允许读取在授权范围内的字段。
@@ -1147,32 +1160,45 @@ fn build_ssh_job(
     let mut private_key: Option<Zeroizing<String>> = None;
     let mut passphrase: Option<Zeroizing<String>> = None;
 
-    let key_item = if let Some(key_ref) = args.get("key_item_ref").and_then(Value::as_str) {
-        let key = v.item(key_ref).map_err(|_| anyhow!("INACCESSIBLE"))?;
-        if item_field_authorized(g, &key, "private_key").is_none() {
-            bail!("INACCESSIBLE");
-        }
-        Some(key)
+    let key_item = if let Some(key_ref) = args.get("key_item_ref") {
+        let key_ref = key_ref.as_str().ok_or_else(|| anyhow!("INVALID_REQUEST"))?;
+        Some(v.item(key_ref).map_err(|_| anyhow!("INACCESSIBLE"))?)
     } else if let Some(value) = read_authorized("key")?.filter(|s| !s.trim().is_empty()) {
         if value.trim_start().starts_with("-----BEGIN ") {
             private_key = Some(Zeroizing::new(value));
             None
         } else {
-            // 仅获准使用服务器密码时，仍可沿用原有的密码转发方式。
-            resolve_ssh_key(v, value.trim(), now)?
-                .filter(|key| item_field_authorized(g, key, "private_key").is_some())
+            // 选定密钥后，引用失效、没有权限或缺少私钥都不能改用服务器密码。
+            Some(resolve_ssh_key(v, value.trim(), now)?.ok_or_else(|| anyhow!("INACCESSIBLE"))?)
         }
     } else {
         None
     };
+    // 预览和执行共用同一次解析，等待期间只保留版本摘要与非敏感展示信息。
+    let mut binding = Sha256::new();
+    binding.update(record.as_bytes());
+    binding.update([u8::from(g.demand.is_some())]);
+    let mut key_label = String::new();
+    let mut key_id = None;
+    let mut expires = item.expires;
     if let Some(key_item) = key_item {
-        if !key_item.available(now) || key_item.template_id() != "rsa" {
+        if !key_item.available(now)
+            || key_item.template_id() != "rsa"
+            || item_field_authorized(g, &key_item, "private_key").is_none()
+        {
             bail!("INACCESSIBLE");
         }
         private_key = v
             .item_field_value(&key_item, "private_key")?
             .filter(|s| !s.trim().is_empty())
             .map(Zeroizing::new);
+        if private_key.is_none() {
+            bail!("INVALID_REQUEST");
+        }
+        binding.update(Zeroizing::new(serde_json::to_vec(&key_item)?).as_slice());
+        expires = expires.into_iter().chain(key_item.expires).min();
+        key_label = format!(" · {}", key_item.name);
+        key_id = Some(key_item.id.clone());
         if item_field_authorized(g, &key_item, "passphrase").is_some() {
             passphrase = v
                 .item_field_value(&key_item, "passphrase")?
@@ -1198,20 +1224,42 @@ fn build_ssh_job(
         .clamp(forward::MIN_TIMEOUT_SECS, settings.ssh_timeout_secs);
 
     let target_summary = format!("ssh:{host}:{port}");
-    Ok(SshJob {
-        on_demand: g.demand.is_some(),
-        host,
-        port,
-        username,
-        password,
-        private_key,
-        passphrase,
-        command: command.to_owned(),
-        timeout_secs,
-        root: root.to_path_buf(),
-        askpass_bin,
-        target_summary,
-        secrets,
+    let review = forward::ssh_review(command, username.as_deref(), password.is_some());
+    // 基础查询通过标准搜索路径执行，避免同名别名和自定义函数改变已批准的含义。
+    // 其余命令展示完整原文。直接 sudo 的执行参数在分类时已经固定。
+    let command = if review.is_none() {
+        format!("command -p {command}")
+    } else {
+        command.to_owned()
+    };
+    let summary = format!(
+        "{} · {}@{host}:{port}{key_label}\n{command}",
+        item.name,
+        username.as_deref().unwrap_or("(local user)")
+    );
+    Ok(PreparedSsh {
+        summary,
+        binding: hex::encode(binding.finalize()),
+        key_item: key_id,
+        job: SshJob {
+            review,
+            access: forward::SshAccess {
+                expires,
+                ..Default::default()
+            },
+            host,
+            port,
+            username,
+            password,
+            private_key,
+            passphrase,
+            command,
+            timeout_secs,
+            root: root.to_path_buf(),
+            askpass_bin,
+            target_summary,
+            secrets,
+        },
     })
 }
 

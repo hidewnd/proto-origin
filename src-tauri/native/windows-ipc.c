@@ -97,6 +97,11 @@ static bool parent_image(DWORD peer, DWORD stdio_owner, const WCHAR *bridge, WCH
     return ok;
 }
 
+bool po_askpass_child(DWORD peer, DWORD ssh, const WCHAR *bridge) {
+    WCHAR parent[32768];
+    return parent_image(peer, ssh, bridge, parent);
+}
+
 // 内置规则沿用已验证的发布者。自定义规则还固定签名证书的 SHA-256 指纹。
 bool po_mcp_identity(DWORD peer, DWORD stdio_owner, const WCHAR *path, WCHAR *exe,
                      WCHAR *publisher, BYTE *fingerprint) {

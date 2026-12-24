@@ -9,16 +9,24 @@ use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 
 fn main() {
-    // 作为 OpenSSH SSH_ASKPASS 内部助手调用时，从 0600 临时文件读出密码/口令并立即退出，不落命令行参数。
-    if let Some(path) = std::env::var_os("PROTOORIGIN_ASKPASS_FILE") {
-        if let Ok(secret) = std::fs::read_to_string(&path) {
-            let mut out = io::stdout().lock();
-            let _ = out.write_all(secret.as_bytes());
-            if !secret.ends_with('\n') {
-                let _ = out.write_all(b"\n");
+    // 登录助手走独立的一次性 IPC，不读取密码文件，也不能回答主机信任询问。
+    if let Some(path) = std::env::var_os("PROTOORIGIN_ASKPASS_SOCKET") {
+        if std::env::var_os("SSH_ASKPASS_PROMPT").is_some() {
+            std::process::exit(1);
+        }
+        if let Ok(token) = std::env::var("PROTOORIGIN_ASKPASS_TOKEN") {
+            if let Ok(Value::String(secret)) =
+                ipc::request(std::path::Path::new(&path), &token, "ssh_login", &json!({}))
+            {
+                let secret = zeroize::Zeroizing::new(secret);
+                let mut out = io::stdout().lock();
+                if writeln!(out, "{}", secret.as_str())
+                    .and_then(|_| out.flush())
+                    .is_ok()
+                {
+                    return;
+                }
             }
-            let _ = out.flush();
-            std::process::exit(0);
         }
         std::process::exit(1);
     }
@@ -73,14 +81,14 @@ fn tools_schema() -> Value {
         },
         {
             "name": "forward_ssh",
-            "description": "支持按需申请，pending 时查询 get_approval_status。由 ProtoOrigin 终端内部解密已授权服务器凭据（密码或关联 SSH 私钥）并执行 SSH 远程命令，将脱敏后的 stdout/stderr/exit_code 返回给 AI，敏感凭据全程不离开终端。",
+            "description": "用已授权服务器的密码或 SSH 私钥执行非交互命令，返回脱敏的 stdout、stderr 和 exit_code。仅允许已核对主机密钥的服务器。提权命令、脚本及非基础查询每次都需单独确认。返回 pending 时用最新的 approval_id 查询 get_approval_status，批准后携带该编号和原参数重提。SSH 获批后可能再次 pending 等待命令确认。拒绝或失效后不要自动重试。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "auth_code": auth_code_prop,
                     "approval_id": approval,
                     "item_ref": {"type": "string", "description": "已授权的 server 条目 item_ref。"},
-                    "command": {"type": "string", "description": "要在远端服务器执行的非交互式命令。"},
+                    "command": {"type": "string", "description": "非交互式远端命令。需要 sudo 密码时使用单条直接命令，如 sudo id 或 sudo -u backup id。支持的 Linux 服务器上由客户端经二次确认后按需代填一次。sudo -n、管道、脚本、带 shell 展开的命令和其他提权工具不代填。不要在命令中携带密码、读取密码或在认证失败后自动重试。"},
                     "key_item_ref": {"type": "string", "description": "可选：显式指定已授权的 rsa 密钥条目 item_ref。"},
                     "timeout_secs": {"type": "integer", "minimum": 5, "maximum": 120, "description": "可选：命令超时时间（秒）。"}
                 },
@@ -262,7 +270,8 @@ fn run() -> anyhow::Result<()> {
                     // 桌面核心统一判断是否走手动码或按需申请。等待期间不占用 IPC 管道。
                     let started = Instant::now();
                     let mut result = ipc::request(&path, token, name, &clean_args);
-                    if let Ok(pending) = &result {
+                    // 首次 SSH 授权后可能接着要求提权确认。两次等待共用原截止时间。
+                    'approval: while let Ok(pending) = &result {
                         if let (Some(seconds), Some(request)) = (
                             pending["sync_seconds"].as_u64(),
                             pending["approval_id"].as_str(),
@@ -337,10 +346,11 @@ fn run() -> anyhow::Result<()> {
                                 if check.as_ref().is_ok_and(|v| v["status"] == "approved") {
                                     clean_args["approval_id"] = json!(request);
                                     result = ipc::request(&path, token, name, &clean_args);
-                                    break;
+                                    continue 'approval;
                                 }
                             }
                         }
+                        break;
                     }
                     let (body, failed) = match result {
                         Ok(value) => {

@@ -375,7 +375,7 @@ private struct DemandApprovalControls: View {
 
     var body: some View {
         let labels = ["exact": "仅相同操作", "fields": "已选字段", "metadata": "可见元数据",
-                      "server": "此服务器全部命令", "method": "同站点同方法", "site": "同站点全部请求"]
+                      "server": "此服务器 SSH 访问（按桌面策略）", "method": "同站点同方法", "site": "同站点全部请求"]
         Text(demand.client + " · " + demand.tool).font(.subheadline.bold())
         Text(verbatim: demand.summary).font(.system(.footnote, design: .monospaced))
             .fixedSize(horizontal: false, vertical: true)

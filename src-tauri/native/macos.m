@@ -315,6 +315,19 @@ void po_touch_id_embed_stop(void) {
 
 #import <libproc.h>
 
+static uint32_t bridgeParent(uint32_t peer, const char *path) {
+    char actual[PROC_PIDPATHINFO_MAXSIZE];
+    struct proc_bsdinfo info;
+    if (!peer || proc_pidpath(peer, actual, sizeof(actual)) <= 0 || strcmp(actual, path)
+        || proc_pidinfo(peer, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)
+        || info.pbi_uid != geteuid() || info.pbi_ppid <= 1) return 0;
+    return info.pbi_ppid;
+}
+
+bool po_askpass_child(uint32_t peer, uint32_t ssh, const char *path) {
+    return ssh > 1 && bridgeParent(peer, path) == ssh;
+}
+
 // 浏览文件时检查静态签名，接收请求时必须核对正在运行的直接父进程。
 // 两条路径都取系统签名信息中的主程序，支持选择 .app 和独立可执行文件。
 bool po_mcp_identity(uint32_t peer, const char *path, char *exe, char *identifier, char *team) {
@@ -322,12 +335,9 @@ bool po_mcp_identity(uint32_t peer, const char *path, char *exe, char *identifie
         SecCodeRef host = NULL;
         SecStaticCodeRef code = NULL;
         if (peer) {
-            char actual[PROC_PIDPATHINFO_MAXSIZE];
-            struct proc_bsdinfo info;
-            if (proc_pidpath(peer, actual, sizeof(actual)) <= 0 || strcmp(actual, path)
-                || proc_pidinfo(peer, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)
-                || info.pbi_uid != geteuid() || info.pbi_ppid <= 1) return false;
-            NSDictionary *attrs = @{(__bridge NSString *)kSecGuestAttributePid: @(info.pbi_ppid)};
+            uint32_t parent = bridgeParent(peer, path);
+            if (!parent) return false;
+            NSDictionary *attrs = @{(__bridge NSString *)kSecGuestAttributePid: @(parent)};
             if (SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attrs,
                     kSecCSDefaultFlags, &host) != errSecSuccess) return false;
             if (SecCodeCopyStaticCode(host, kSecCSDefaultFlags, &code) != errSecSuccess) {

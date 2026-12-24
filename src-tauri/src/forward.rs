@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -58,20 +59,41 @@ impl ForwardSettings {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SshReview {
+    Elevated,
+    Unverified,
+    SudoPassword(Vec<String>),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SshAccess {
+    pub(crate) session: Weak<()>,
+    pub(crate) expires: Option<i64>,
+}
+
+impl SshAccess {
+    // 尚未交给审批会话的任务也视为失效。认证和运行期间均不依赖下一次界面刷新。
+    pub(crate) fn active(&self) -> bool {
+        self.session.strong_count() != 0 && self.expires.is_none_or(|at| crate::vault::now() < at)
+    }
+}
+
 pub struct SshJob {
-    pub on_demand: bool,
-    pub host: String,
-    pub port: u16,
-    pub username: Option<String>,
-    pub password: Option<Zeroizing<String>>,
-    pub private_key: Option<Zeroizing<String>>,
-    pub passphrase: Option<Zeroizing<String>>,
-    pub command: String,
-    pub timeout_secs: u64,
-    pub root: PathBuf,
-    pub askpass_bin: Option<PathBuf>,
-    pub target_summary: String,
-    pub secrets: Vec<Zeroizing<String>>,
+    pub(crate) review: Option<SshReview>,
+    pub(crate) access: SshAccess,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<Zeroizing<String>>,
+    pub(crate) private_key: Option<Zeroizing<String>>,
+    pub(crate) passphrase: Option<Zeroizing<String>>,
+    pub(crate) command: String,
+    pub(crate) timeout_secs: u64,
+    pub(crate) root: PathBuf,
+    pub(crate) askpass_bin: Option<PathBuf>,
+    pub(crate) target_summary: String,
+    pub(crate) secrets: Vec<Zeroizing<String>>,
 }
 
 pub struct HttpJob {
@@ -98,7 +120,7 @@ impl ForwardJob {
     }
 }
 
-/// 临时密文文件：独立 0700 目录与 0600 文件，Drop 时覆写清零并删除。
+/// OpenSSH 的临时私钥文件。密码和私钥口令只通过一次性本机 IPC 提供。
 struct TempSecretFile {
     path: PathBuf,
 }
@@ -116,9 +138,10 @@ impl TempSecretFile {
         #[cfg(unix)]
         opts.mode(0o600);
         let mut file = opts.open(&path)?;
+        let temp = Self { path };
         file.write_all(content)?;
         file.sync_all()?;
-        Ok(Self { path })
+        Ok(temp)
     }
 }
 
@@ -156,10 +179,100 @@ pub fn validate_ssh_command(command: &str) -> Result<()> {
     if command.trim().is_empty() || command.len() > MAX_SSH_COMMAND_BYTES {
         bail!("INVALID_REQUEST");
     }
-    if command.contains('\0') {
+    // 审批人必须能核对实际命令。拒绝会改变显示方向或覆盖前文的控制字符。
+    if command.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
         bail!("INVALID_REQUEST");
     }
     Ok(())
+}
+
+/// 只处理能无歧义地拆成 argv 的直接 sudo 调用。由客户端控制认证选项和参数分隔符，
+/// 不允许用户改写密码来源、提示、环境或 sudo 的运行模式。
+fn sudo_arguments(command: &str) -> Option<Vec<String>> {
+    if !command
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" ._-/+:,@%=".contains(&b))
+    {
+        return None;
+    }
+    let mut words = command.split_ascii_whitespace().skip(1).peekable();
+    let mut args = Vec::new();
+    while let Some(&word) = words.peek() {
+        match word {
+            "-u" | "-g" => {
+                words.next();
+                let name = words.next()?;
+                if name.starts_with('-')
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    return None;
+                }
+                args.extend([word.to_owned(), name.to_owned()]);
+            }
+            "-H" => args.push(words.next()?.to_owned()),
+            "--" => {
+                words.next();
+                break;
+            }
+            _ => break,
+        }
+    }
+    let program = words.next()?;
+    if program.starts_with('-') || program.contains('=') {
+        return None;
+    }
+    args.extend(["--".to_owned(), program.to_owned()]);
+    args.extend(words.map(str::to_owned));
+    Some(args)
+}
+
+/// 只有参数受限的查询可以复用普通授权。未知程序、脚本、组合命令和特权账号都逐次确认。
+pub(crate) fn ssh_review(
+    command: &str,
+    username: Option<&str>,
+    has_password: bool,
+) -> Option<SshReview> {
+    let mut words = command.split_ascii_whitespace();
+    let program = words.next().unwrap_or_default();
+    if has_password
+        && username.is_some_and(|user| !user.eq_ignore_ascii_case("root"))
+        && matches!(program, "sudo" | "/usr/bin/sudo")
+    {
+        if let Some(args) = sudo_arguments(command) {
+            return Some(SshReview::SudoPassword(args));
+        }
+    }
+    if username
+        .is_some_and(|u| u.eq_ignore_ascii_case("root") || u.eq_ignore_ascii_case("administrator"))
+        || matches!(
+            program.rsplit('/').next(),
+            Some("sudo" | "sudoedit" | "doas" | "su" | "runuser" | "pkexec")
+        )
+    {
+        return Some(SshReview::Elevated);
+    }
+    if username.is_none()
+        || !command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._-/+:,@".contains(&b))
+    {
+        return Some(SshReview::Unverified);
+    }
+    let query = match program {
+        "pwd" | "whoami" | "date" | "hostname" | "uptime" => words.next().is_none(),
+        "id" | "uname" | "df" | "free" | "ls" | "cat" | "wc" | "head" | "tail" | "du" => true,
+        _ => false,
+    };
+    if query {
+        None
+    } else {
+        Some(SshReview::Unverified)
+    }
 }
 
 /// 校验并解析 HTTP 目标地址；若条目配置了基准地址且未放开域名限制，则强制同域绑定。
@@ -258,22 +371,24 @@ pub fn render_template_string(
 
 /// 从输出中擦除所有敏感明文及其常见编码形式（Base64、URL 编码），避免回显泄露。
 pub fn redact_secrets(text: &str, secrets: &[Zeroizing<String>]) -> String {
-    if secrets.is_empty() || text.is_empty() {
-        return text.to_owned();
-    }
-    let mut variants: Vec<String> = Vec::new();
+    redact_output(text, secrets, text.len()).0
+}
+
+fn redact_output(text: &str, secrets: &[Zeroizing<String>], limit: usize) -> (String, bool) {
+    let mut end = text.floor_char_boundary(limit.min(text.len()));
+    let mut variants = Vec::new();
     for secret in secrets {
         let raw = secret.as_str();
         if !raw.is_empty() {
-            variants.push(raw.to_owned());
+            variants.push(Zeroizing::new(raw.to_owned()));
             let trimmed = raw.trim();
             if !trimmed.is_empty() && trimmed != raw {
-                variants.push(trimmed.to_owned());
+                variants.push(Zeroizing::new(trimmed.to_owned()));
             }
             let b64 = B64.encode(raw.as_bytes());
-            variants.push(b64);
-            let url_enc = percent_encode_simple(raw);
-            if url_enc != raw {
+            variants.push(Zeroizing::new(b64));
+            let url_enc = Zeroizing::new(percent_encode_simple(raw));
+            if url_enc.as_str() != raw {
                 variants.push(url_enc);
             }
         }
@@ -281,13 +396,22 @@ pub fn redact_secrets(text: &str, secrets: &[Zeroizing<String>]) -> String {
     // 优先替换较长密文，防止短子串破坏长密文匹配。
     variants.sort_by_key(|s| std::cmp::Reverse(s.len()));
     variants.dedup();
-    let mut output = text.to_owned();
-    for needle in variants {
-        if !needle.is_empty() && output.contains(&needle) {
-            output = output.replace(&needle, "[REDACTED_SECRET]");
+    // 边界处若截断了完整密值，就将边界前移到该密值之前。调用方保留足够的后续字节。
+    if end < text.len() {
+        for needle in &variants {
+            let start = text.floor_char_boundary(end.saturating_sub(needle.len() - 1));
+            if let Some(index) = text[start..].find(needle.as_str()) {
+                end = end.min(start + index);
+            }
         }
     }
-    output
+    let mut output = text[..end].to_owned();
+    for needle in variants {
+        if output.contains(needle.as_str()) {
+            output = output.replace(needle.as_str(), "[REDACTED_SECRET]");
+        }
+    }
+    (output, end < text.len())
 }
 
 fn percent_encode_simple(raw: &str) -> String {
@@ -304,36 +428,50 @@ fn percent_encode_simple(raw: &str) -> String {
 
 pub fn execute(job: ForwardJob) -> Result<Value> {
     match job {
-        ForwardJob::Ssh(ssh) => execute_ssh(ssh),
+        ForwardJob::Ssh(ssh) => {
+            #[cfg(target_os = "macos")]
+            let program = PathBuf::from("/usr/bin/ssh");
+            #[cfg(windows)]
+            let program = crate::native::system_ssh_path()?;
+            execute_ssh(ssh, Command::new(program))
+        }
         ForwardJob::Http(http) => execute_http(http),
     }
 }
 
-fn execute_ssh(job: SshJob) -> Result<Value> {
-    validate_ssh_token(&job.host, false)?;
-    if let Some(user) = &job.username {
-        validate_ssh_token(user, false)?;
+fn execute_ssh(mut job: SshJob, mut cmd: Command) -> Result<Value> {
+    if !job.access.active() {
+        bail!("APPROVAL_CANCELLED");
     }
-    validate_ssh_command(&job.command)?;
-
+    // 只有已经过本次提权审批的直接 sudo 请求才有认证通道。私钥口令不参与 sudo。
+    let sudo = if let Some(SshReview::SudoPassword(argv)) = job.review {
+        let password = job
+            .password
+            .as_ref()
+            .ok_or_else(|| anyhow!("INVALID_REQUEST"))?;
+        if password.len() > 1023 || password.contains(['\n', '\r', '\0']) {
+            bail!("INVALID_REQUEST");
+        }
+        Some((argv, password.clone()))
+    } else {
+        None
+    };
     let known_hosts = job.root.join("ssh_known_hosts");
-    if let Some(parent) = known_hosts.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    let mut key_file: Option<TempSecretFile> = None;
-    let mut askpass_file: Option<TempSecretFile> = None;
-
-    let mut cmd = Command::new("ssh");
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    // 按需审批展示的是条目中的实际目标，禁止本机 SSH 配置重写主机或复用已有连接。
-    if job.on_demand {
-        cmd.args(["-F", "none"]);
-    }
-    cmd.args([
+    // 私钥和密码均只用于校验过主机密钥的连接。不读本机别名、代理和复用配置。
+    cmd.stdin(if sudo.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .env_remove("SSH_ASKPASS")
+    .env_remove("SSH_ASKPASS_REQUIRE")
+    .env_remove("PROTOORIGIN_ASKPASS_SOCKET")
+    .env_remove("PROTOORIGIN_ASKPASS_TOKEN")
+    .args([
+        "-F",
+        "none",
         "-T",
         "-p",
         &job.port.to_string(),
@@ -342,117 +480,157 @@ fn execute_ssh(job: SshJob) -> Result<Value> {
         "-o",
         "ServerAliveInterval=15",
         "-o",
-        "StrictHostKeyChecking=accept-new",
+        "IdentityAgent=none",
         "-o",
-        &format!("UserKnownHostsFile={}", known_hosts.display()),
+        "StrictHostKeyChecking=yes",
+        "-o",
+        &format!(
+            "UserKnownHostsFile=\"{}\" ~/.ssh/known_hosts",
+            known_hosts.display()
+        ),
     ]);
-
-    if let Some(private_key) = &job.private_key {
-        let mut key_bytes = private_key.as_bytes().to_vec();
+    let mut key_file = None;
+    let login_secret = if let Some(private_key) = &job.private_key {
+        let mut key_bytes = Zeroizing::new(private_key.as_bytes().to_vec());
         if !key_bytes.ends_with(b"\n") {
             key_bytes.push(b'\n');
         }
         let temp_key = TempSecretFile::create(&job.root, "po-ssh-key", &key_bytes)?;
-        cmd.args([
-            "-i",
-            temp_key
-                .path
-                .to_str()
-                .ok_or_else(|| anyhow!("FORWARD_FAILED"))?,
+        cmd.arg("-i").arg(&temp_key.path).args([
             "-o",
             "IdentitiesOnly=yes",
             "-o",
             "PreferredAuthentications=publickey",
         ]);
         key_file = Some(temp_key);
-        if let Some(passphrase) = &job.passphrase {
-            let askpass_bin = job
-                .askpass_bin
-                .as_ref()
-                .ok_or_else(|| anyhow!("FORWARD_FAILED"))?;
-            let temp_pass =
-                TempSecretFile::create(&job.root, "po-askpass", passphrase.as_bytes())?;
-            cmd.args(["-o", "BatchMode=no"]);
-            cmd.env("SSH_ASKPASS", askpass_bin);
-            cmd.env("SSH_ASKPASS_REQUIRE", "force");
-            cmd.env("DISPLAY", "protoorigin:0");
-            cmd.env("PROTOORIGIN_ASKPASS_FILE", &temp_pass.path);
-            askpass_file = Some(temp_pass);
-        } else {
-            cmd.args(["-o", "BatchMode=yes"]);
-        }
-    } else if let Some(password) = &job.password {
-        let askpass_bin = job
-            .askpass_bin
-            .as_ref()
-            .ok_or_else(|| anyhow!("FORWARD_FAILED"))?;
-        let temp_pass = TempSecretFile::create(&job.root, "po-askpass", password.as_bytes())?;
+        job.passphrase.take()
+    } else {
         cmd.args([
             "-o",
             "PubkeyAuthentication=no",
             "-o",
-            "PreferredAuthentications=password,keyboard-interactive",
+            "PreferredAuthentications=password",
             "-o",
             "NumberOfPasswordPrompts=1",
-            "-o",
-            "BatchMode=no",
         ]);
-        cmd.env("SSH_ASKPASS", askpass_bin);
-        cmd.env("SSH_ASKPASS_REQUIRE", "force");
-        cmd.env("DISPLAY", "protoorigin:0");
-        cmd.env("PROTOORIGIN_ASKPASS_FILE", &temp_pass.path);
-        askpass_file = Some(temp_pass);
-    } else {
+        Some(
+            job.password
+                .take()
+                .ok_or_else(|| anyhow!("INVALID_REQUEST"))?,
+        )
+    };
+
+    // 先占有锁再启动 ssh，确保子进程发起的第一次 askpass 只能在 PID 已登记后领取。
+    if login_secret
+        .as_ref()
+        .is_some_and(|s| s.contains(['\n', '\r', '\0']))
+    {
         bail!("INVALID_REQUEST");
     }
+    let login = Arc::new(Mutex::new((0u32, login_secret)));
+    let mut owner = login.lock().map_err(|_| anyhow!("FORWARD_FAILED"))?;
+    let _askpass = if owner.1.is_some() {
+        let helper = job
+            .askpass_bin
+            .as_ref()
+            .ok_or_else(|| anyhow!("FORWARD_FAILED"))?
+            .canonicalize()
+            .map_err(|_| anyhow!("FORWARD_FAILED"))?;
+        let mut socket = crate::ipc::socket_path(&job.root)?;
+        // 复用当前用户专属 IPC 目录。macOS 域套接字路径长度有限。
+        socket.set_file_name(&uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let token = uuid::Uuid::new_v4().to_string();
+        cmd.args(["-o", "BatchMode=no"])
+            .env("SSH_ASKPASS", &helper)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", "protoorigin:0")
+            .env("PROTOORIGIN_ASKPASS_SOCKET", &socket)
+            .env("PROTOORIGIN_ASKPASS_TOKEN", &token);
+        let current = Arc::downgrade(&login);
+        let access = job.access.clone();
+        Some(crate::ipc::serve_with_peer(
+            socket,
+            move |peer, code, tool, _| {
+                if tool != "ssh_login" || token != code {
+                    bail!("INACCESSIBLE");
+                }
+                let login = current.upgrade().ok_or_else(|| anyhow!("INACCESSIBLE"))?;
+                let mut owner = login.lock().map_err(|_| anyhow!("INACCESSIBLE"))?;
+                if !crate::native::askpass_child(peer.pid, owner.0, &helper) || !access.active() {
+                    bail!("INACCESSIBLE");
+                }
+                let secret = owner.1.take().ok_or_else(|| anyhow!("INACCESSIBLE"))?;
+                Ok(Value::String(secret.to_string()))
+            },
+        )?)
+    } else {
+        cmd.args(["-o", "BatchMode=yes"]);
+        None
+    };
 
     let destination = match &job.username {
         Some(user) => format!("{user}@{}", job.host),
         None => job.host.clone(),
     };
-    cmd.arg("--").arg(&destination).arg(&job.command);
-
+    cmd.arg("--").arg(destination);
+    if sudo.is_some() {
+        // shell 只接收随客户端构建的固定程序。命令参数和随机数通过 SSH 管道发送。
+        let script = include_str!("forward/sudo.py").replace('\'', "'\\''");
+        cmd.arg(format!("exec /usr/bin/python3 -IS -c '{script}'"));
+    } else {
+        cmd.arg(&job.command);
+    }
+    if !job.access.active() {
+        bail!("APPROVAL_CANCELLED");
+    }
     let mut child = cmd.spawn().map_err(|_| anyhow!("FORWARD_FAILED"))?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    owner.0 = child.id();
+    drop(owner);
+    let mut stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
 
-    // 独立线程读取 stdout/stderr，避免大输出撑满管道缓冲区导致子进程死锁。
-    let stdout_handle = thread::spawn(move || read_capped(stdout_pipe.take(), MAX_SSH_OUTPUT_BYTES));
-    let stderr_handle = thread::spawn(move || read_capped(stderr_pipe.take(), MAX_SSH_OUTPUT_BYTES));
-
+    // 为跨过输出上限的密值预留最长编码长度，在截断前识别并移除整个密值。
+    let lookahead = job.secrets.iter().map(|s| s.len() * 3).max().unwrap_or(0);
     let deadline = Instant::now() + Duration::from_secs(job.timeout_secs);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(askpass_file);
-                    drop(key_file);
-                    bail!("FORWARD_TIMEOUT");
-                }
-                thread::sleep(Duration::from_millis(40));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(askpass_file);
-                drop(key_file);
-                bail!("FORWARD_FAILED");
-            }
-        }
+    let stderr_handle = thread::spawn(move || read_capped(stderr, lookahead));
+    let stdout_handle = if let Some((argv, password)) = sudo {
+        let input = child.stdin.take().unwrap();
+        let access = job.access.clone();
+        thread::spawn(move || {
+            let prefix = sudo_handshake(input, &mut stdout, argv, password, &access, deadline)?;
+            read_capped(prefix.as_slice().chain(stdout), lookahead)
+        })
+    } else {
+        thread::spawn(move || read_capped(stdout, lookahead))
     };
-
-    drop(askpass_file);
+    let status = loop {
+        let error = match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if !job.access.active() => "APPROVAL_CANCELLED",
+            Ok(None) if Instant::now() >= deadline => "FORWARD_TIMEOUT",
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            Err(_) => "FORWARD_FAILED",
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!(error);
+    };
+    drop(login);
     drop(key_file);
-
-    let (stdout_raw, out_trunc) = stdout_handle.join().unwrap_or_else(|_| (String::new(), false));
-    let (stderr_raw, err_trunc) = stderr_handle.join().unwrap_or_else(|_| (String::new(), false));
-
-    let stdout = redact_secrets(&stdout_raw, &job.secrets);
-    let stderr = redact_secrets(&stderr_raw, &job.secrets);
-
+    let stdout_raw = stdout_handle
+        .join()
+        .map_err(|_| anyhow!("FORWARD_FAILED"))??;
+    let stderr_raw = stderr_handle
+        .join()
+        .map_err(|_| anyhow!("FORWARD_FAILED"))??;
+    if !job.access.active() {
+        bail!("APPROVAL_CANCELLED");
+    }
+    let (stdout, out_trunc) = ssh_output(&stdout_raw, &job.secrets);
+    let (stderr, err_trunc) = ssh_output(&stderr_raw, &job.secrets);
     Ok(json!({
         "forwarded": true,
         "protocol": "ssh",
@@ -464,22 +642,65 @@ fn execute_ssh(job: SshJob) -> Result<Value> {
     }))
 }
 
-fn read_capped(pipe: Option<impl Read>, max_bytes: usize) -> (String, bool) {
-    let Some(mut pipe) = pipe else {
-        return (String::new(), false);
-    };
-    let mut buf = Vec::new();
-    let _ = pipe.by_ref().take((max_bytes + 1) as u64).read_to_end(&mut buf);
-    let truncated = buf.len() > max_bytes;
-    if truncated {
-        buf.truncate(max_bytes);
+/// 认证通道以移交写端所有权开始，返回时关闭，后续的命令输出无法再次触发代填。
+fn sudo_handshake(
+    mut input: impl Write,
+    stdout: &mut impl Read,
+    argv: Vec<String>,
+    password: Zeroizing<String>,
+    access: &SshAccess,
+    deadline: Instant,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let marker = format!("PO_SUDO_1:{nonce}\n");
+    let mut header = serde_json::to_vec(&(nonce, argv))?;
+    header.push(b'\n');
+    if !access.active() {
+        bail!("APPROVAL_CANCELLED");
     }
-    // 排干剩余输出，防止子进程在退出前因 SIGPIPE 异常。
-    if truncated {
-        let mut sink = [0u8; 4096];
-        while pipe.read(&mut sink).unwrap_or(0) > 0 {}
+    input
+        .write_all(&header)
+        .map_err(|_| anyhow!("FORWARD_FAILED"))?;
+    // 只认会话开头的一次性响应，不在命令输出或错误提示里搜索口令提示符。
+    // 免密时读到的是普通输出，必须保留原始内容，且不发送任何密码。
+    let mut prefix = Zeroizing::new(Vec::new());
+    stdout
+        .take(marker.len() as u64)
+        .read_to_end(&mut prefix)
+        .map_err(|_| anyhow!("FORWARD_FAILED"))?;
+    if prefix.as_slice() != marker.as_bytes() {
+        return Ok(prefix);
     }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+    if !access.active() {
+        bail!("APPROVAL_CANCELLED");
+    }
+    if Instant::now() >= deadline {
+        bail!("FORWARD_TIMEOUT");
+    }
+    input
+        .write_all(password.as_bytes())
+        .and_then(|_| input.write_all(b"\n"))
+        .map_err(|_| anyhow!("FORWARD_FAILED"))?;
+    Ok(Zeroizing::new(Vec::new()))
+}
+
+fn read_capped(mut pipe: impl Read, lookahead: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::new());
+    pipe.by_ref()
+        .take((MAX_SSH_OUTPUT_BYTES + lookahead.max(1)) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| anyhow!("FORWARD_FAILED"))?;
+    // 即使输出超出上限也要排干，避免远端阻塞。
+    std::io::copy(&mut pipe, &mut std::io::sink()).map_err(|_| anyhow!("FORWARD_FAILED"))?;
+    Ok(buf)
+}
+
+fn ssh_output(raw: &[u8], secrets: &[Zeroizing<String>]) -> (String, bool) {
+    let text = String::from_utf8_lossy(raw);
+    let (mut output, cut) = redact_output(&text, secrets, MAX_SSH_OUTPUT_BYTES);
+    let truncated = cut || output.len() > MAX_SSH_OUTPUT_BYTES;
+    output.truncate(output.floor_char_boundary(MAX_SSH_OUTPUT_BYTES.min(output.len())));
+    (output, truncated)
 }
 
 fn execute_http(job: HttpJob) -> Result<Value> {
@@ -554,6 +775,281 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+
+    #[test]
+    fn ssh_review_reuses_only_simple_queries_for_explicit_non_admin_accounts() {
+        for command in [
+            "id",
+            "whoami",
+            "pwd",
+            "date",
+            "uname -a",
+            "ls -l /var",
+            "cat /etc/os-release",
+        ] {
+            assert_eq!(ssh_review(command, Some("ops"), true), None, "{command}");
+        }
+        for command in [
+            "sudo id",
+            " /usr/bin/sudo -u backup id",
+            "doas id",
+            "su -c id",
+            "runuser -u qa id",
+            "pkexec id",
+            "sudoedit file",
+        ] {
+            assert_eq!(
+                ssh_review(command, Some("ops"), false),
+                Some(SshReview::Elevated),
+                "{command}"
+            );
+        }
+        for command in [
+            "./report",
+            "custom-tool status",
+            "sh -c 'date'",
+            "id && pwd",
+            "pwd\nwhoami",
+            "ls | head",
+            "cat <file",
+            "hostname new-name",
+        ] {
+            assert_eq!(
+                ssh_review(command, Some("ops"), true),
+                Some(SshReview::Unverified),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            ssh_review("id", Some("root"), true),
+            Some(SshReview::Elevated)
+        );
+        assert_eq!(ssh_review("pwd", None, true), Some(SshReview::Unverified));
+        for command in [
+            "",
+            "  ",
+            "sudo id\0foo",
+            "abc\rdef",
+            "abc\u{202e}def",
+            &"x".repeat(MAX_SSH_COMMAND_BYTES + 1),
+        ] {
+            assert!(validate_ssh_command(command).is_err());
+        }
+    }
+
+    #[test]
+    fn ssh_sudo_password_only_for_direct_commands_with_an_account_and_password() {
+        for (command, args) in [
+            ("sudo id", vec!["--", "id"]),
+            (
+                " /usr/bin/sudo -u backup -g ops -H -- ls -la /var",
+                vec!["-u", "backup", "-g", "ops", "-H", "--", "ls", "-la", "/var"],
+            ),
+            (
+                "sudo systemctl status example.service --lines=10",
+                vec!["--", "systemctl", "status", "example.service", "--lines=10"],
+            ),
+        ] {
+            let Some(SshReview::SudoPassword(actual)) = ssh_review(command, Some("ops"), true)
+            else {
+                panic!("missing sudo review for {command}")
+            };
+            assert_eq!(actual, args);
+        }
+        for command in [
+            "sudo",
+            "sudo -n id",
+            "sudo -S id",
+            "sudo -A id",
+            "sudo -p prompt id",
+            "sudo -u",
+            "sudo -u -n id",
+            "sudo -E id",
+            "sudo -i",
+            "sudo -- -S id",
+            "sudo VAR=value id",
+            "sudo id | cat",
+            "sudo id\npwd",
+            "sudo cat <file",
+            "sudo id && pwd",
+            "sudo id; pwd",
+            "sudo sh -c 'date'",
+            "sudo cat $HOME",
+            "sudoedit file",
+            "/tmp/sudo id",
+            "doas id",
+            "su -c id",
+            "./report",
+        ] {
+            assert!(
+                matches!(
+                    ssh_review(command, Some("ops"), true),
+                    Some(SshReview::Elevated | SshReview::Unverified)
+                ),
+                "{command}"
+            );
+        }
+        for (account, available) in [(Some("ops"), false), (None, true), (Some("root"), true)] {
+            assert_eq!(
+                ssh_review("sudo id", account, available),
+                Some(SshReview::Elevated)
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_sudo_handshake_only_writes_once_for_a_live_matching_request() -> Result<()> {
+        use std::os::unix::net::UnixStream;
+        for case in [
+            "approved",
+            "nopasswd",
+            "prompt",
+            "mismatch",
+            "cancelled",
+            "expired",
+        ] {
+            let (client_in, server_in) = UnixStream::pair()?;
+            let (mut client_out, mut server_out) = UnixStream::pair()?;
+            let session = Arc::new(());
+            let access = SshAccess {
+                session: Arc::downgrade(&session),
+                expires: None,
+            };
+            let secret = uuid::Uuid::new_v4().to_string();
+            let expected = secret.clone();
+            let remote = thread::spawn(move || -> Result<()> {
+                let mut input = BufReader::new(server_in);
+                let mut header = String::new();
+                input.read_line(&mut header)?;
+                assert!(!header.contains(&expected));
+                let (nonce, args): (String, Vec<String>) = serde_json::from_str(&header)?;
+                assert_eq!(args, ["--", "id"]);
+                if case == "cancelled" {
+                    drop(session);
+                }
+                let marker = format!("PO_SUDO_1:{nonce}\n");
+                match case {
+                    "nopasswd" => server_out.write_all(b"ok\n")?,
+                    "prompt" => server_out.write_all(b"Password: ")?,
+                    "mismatch" => {
+                        writeln!(server_out, "PO_SUDO_1:{}", uuid::Uuid::new_v4().simple())?
+                    }
+                    "approved" => {
+                        server_out.write_all(marker.as_bytes())?;
+                        server_out.write_all(marker.as_bytes())?;
+                    }
+                    _ => server_out.write_all(marker.as_bytes())?,
+                }
+                drop(server_out);
+                let mut response = String::new();
+                input.read_to_string(&mut response)?;
+                if case == "approved" {
+                    assert!(response == format!("{expected}\n"));
+                } else {
+                    assert!(response.is_empty());
+                }
+                Ok(())
+            });
+            let deadline =
+                Instant::now() + Duration::from_secs(if case == "expired" { 0 } else { 3 });
+            let result = sudo_handshake(
+                client_in,
+                &mut client_out,
+                vec!["--".into(), "id".into()],
+                Zeroizing::new(secret),
+                &access,
+                deadline,
+            );
+            remote.join().unwrap()?;
+            match case {
+                "cancelled" => assert_eq!(result.unwrap_err().to_string(), "APPROVAL_CANCELLED"),
+                "expired" => assert_eq!(result.unwrap_err().to_string(), "FORWARD_TIMEOUT"),
+                "approved" => assert!(result?.is_empty()),
+                "nopasswd" => assert_eq!(result?.as_slice(), b"ok\n"),
+                "prompt" => assert_eq!(result?.as_slice(), b"Password: "),
+                _ => assert!(result?.starts_with(b"PO_SUDO_1:")),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ssh_output_redacts_before_truncation_and_drains_the_pipe() -> Result<()> {
+        let secret = Zeroizing::new("test-only+/非真实".to_owned());
+        let secrets = [secret];
+        for text in [
+            secrets[0].to_string(),
+            B64.encode(secrets[0].as_bytes()),
+            percent_encode_simple(&secrets[0]),
+        ] {
+            let prefix = "a".repeat(MAX_SSH_OUTPUT_BYTES - 4);
+            let mut full = std::io::Cursor::new(format!("{prefix}{text}{}", "z".repeat(8192)));
+            let buf = read_capped(&mut full, secrets[0].len() * 3)?;
+            assert_eq!(full.position(), full.get_ref().len() as u64);
+            let (redacted, truncated) = ssh_output(&buf, &secrets);
+            assert!(truncated);
+            assert_eq!(redacted.len(), prefix.len());
+            assert_eq!(redacted, prefix);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_keeps_normal_command_stdin_closed_even_for_password_prompts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let session = Arc::new(());
+        for command in [
+            "sudo -n id",
+            "sudo id | cat",
+            "doas id",
+            "sh -c 'date'",
+            "pwd",
+        ] {
+            let secret = Zeroizing::new("qa-only-login".to_owned());
+            let job = SshJob {
+                review: ssh_review(command, Some("ops"), true),
+                access: SshAccess {
+                    session: Arc::downgrade(&session),
+                    expires: None,
+                },
+                host: "qa.invalid".into(),
+                port: 22,
+                username: Some("ops".into()),
+                secrets: vec![secret.clone()],
+                password: Some(secret),
+                private_key: None,
+                passphrase: None,
+                command: command.into(),
+                timeout_secs: 5,
+                root: root.path().to_owned(),
+                askpass_bin: Some(std::env::current_exe()?),
+                target_summary: "ssh:qa.invalid:22".into(),
+            };
+            // 只核对生成的 SSH 调用和管道状态，不运行远端命令。
+            let mut mock = Command::new("/bin/sh");
+            mock.args([
+                "-c",
+                r#"
+                case "$*" in *qa-only-login*) exit 10 ;; esac
+                case "$*" in *StrictHostKeyChecking=yes*) ;; *) exit 11 ;; esac
+                test -n "$PROTOORIGIN_ASKPASS_SOCKET" || exit 12
+                test -z "$PROTOORIGIN_ASKPASS_FILE" || exit 13
+                printf 'Password: ' >&2
+                if IFS= read -r data; then exit 14; fi
+                printf 'ok'
+            "#,
+                "ssh",
+            ]);
+            let result = execute_ssh(job, mock)?;
+            assert_eq!(result["exit_code"], 0);
+            assert_eq!(result["stdout"], "ok");
+            assert_eq!(result["stderr"], "Password: ");
+            assert!(!root.path().join("tmp").exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn host_pinning_blocks_cross_domain_and_allows_relative_paths() -> Result<()> {

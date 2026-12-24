@@ -3011,8 +3011,8 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
     const sshToggle = mkSwitchRow(
       t("允许 SSH 服务器命令转发 (forward_ssh)", "Allow SSH command forwarding (forward_ssh)"),
       t(
-        "终端内部调用系统 OpenSSH 使用已授权服务器条目的密码或关联 RSA 私钥执行远程命令，自动清理临时密钥并脱敏输出。",
-        "Executes remote SSH commands inside the terminal using the authorized server's password or linked RSA key, wiping temporary keys and scrubbing output.",
+        "仅连接已核对主机密钥的服务器。提权、脚本和非基础查询逐次确认。支持的 Linux 服务器上，直接 sudo 命令经单次确认后可按需代填服务器密码。",
+        "Only verified hosts are allowed. Elevation, scripts and non-basic queries require separate approval. On supported Linux hosts, you can approve password use for one direct sudo command.",
       ),
       fwd.allow_ssh,
       (v) => (fwd.allow_ssh = v),
