@@ -369,7 +369,7 @@ impl Engine {
     }
     pub fn access(&mut self, token: &str, tool: &str, args: &Value) -> Result<Value> {
         match self.prepare_access(token, tool, args)? {
-            grants::AccessPlan::Ready(val) => Ok(val),
+            grants::AccessPlan::Ready(val) | grants::AccessPlan::Changed(val) => Ok(val),
             grants::AccessPlan::Forward {
                 grant_id,
                 tool,
@@ -1038,6 +1038,9 @@ impl Engine {
         };
         // 条目改动后即使又移回原分类，也不能恢复旧授权或此前的审批卡片。
         if let Ok(value) = &result {
+            if matches!(action, "save" | "category_save") && value["changed"] == false {
+                return result;
+            }
             if matches!(action, "save" | "trash" | "trash_delete") {
                 if let Some(id) = value["id"].as_str().or_else(|| args["id"].as_str()) {
                     self.approvals.invalidate_item(id);

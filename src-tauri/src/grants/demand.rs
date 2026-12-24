@@ -140,6 +140,7 @@ struct Target {
 #[derive(Clone, PartialEq, Eq)]
 struct Operation {
     target: Target,
+    include_categories: bool,
     // 保存请求和条目版本的摘要，等待期间不保留解密后的执行任务。
     manual_id: String,
     binding: String,
@@ -165,7 +166,8 @@ impl Permit {
             && old.manual_id == op.manual_id
             && old.binding == op.binding
             && match self.scope.as_str() {
-                "server" | "site" | "metadata" => true,
+                "metadata" => !op.include_categories || old.include_categories,
+                "server" | "site" => true,
                 "method" => old.method == op.method,
                 "fields" => op.fields.is_subset(&old.fields),
                 _ => old.exact == op.exact,
@@ -485,6 +487,7 @@ fn preview(
 ) -> Result<Preview> {
     let p = &policy.on_demand;
     let mut op = Operation {
+        include_categories: false,
         target: Target {
             source,
             tool,
@@ -498,16 +501,24 @@ fn preview(
         key_item: None,
     };
     if tool == "list_authorized_items" {
+        let mut filtered = false;
         for key in ["query", "category", "item_type"] {
-            ensure!(
-                args.get(key).is_none_or(Value::is_string),
-                "INVALID_REQUEST"
-            );
+            if let Some(value) = args.get(key) {
+                filtered |= !value.as_str().context("INVALID_REQUEST")?.trim().is_empty();
+            }
         }
-        let label = if manual.is_empty() {
-            "查询元数据 / Metadata"
-        } else {
+        // 审批摘要、限时复用和实际返回必须使用同一个目录范围。
+        op.include_categories = !filtered
+            && manual.is_empty()
+            && !matches!(op.target.source, Source::Unknown(_))
+            && p.allow_organize
+            && !p.hidden.contains("category");
+        let label = if !manual.is_empty() {
             "扩大授权码查询范围 · 仅本次 / Expand search once"
+        } else if op.include_categories {
+            "查询元数据及全部可见分类目录（含空分类） / Metadata and all visible categories, including empty ones"
+        } else {
+            "查询元数据 / Metadata"
         };
         return Ok(Preview {
             op,
@@ -577,18 +588,7 @@ fn preview(
                         .map_err(|_| anyhow!("INACCESSIBLE"))?,
                 )
             } else if let Some(reference) = field("key").filter(|s| !s.starts_with("-----BEGIN ")) {
-                Some(
-                    v.items()?
-                        .into_iter()
-                        .find(|i| {
-                            i.template_id() == "rsa"
-                                && p.available(i, now)
-                                && (i.id == reference
-                                    || i.name == reference
-                                    || i.alias.as_deref() == Some(reference))
-                        })
-                        .context("INACCESSIBLE")?,
-                )
+                Some(resolve_ssh_key(v, reference, now)?.context("INACCESSIBLE")?)
             } else {
                 None
             };
@@ -818,7 +818,11 @@ impl Session {
                 );
                 bail!("INACCESSIBLE");
             }
-            let result = self.organize(v, p, tool, &args, now);
+            // 关联服务器可能在客户端可见范围之外，具体修改指引仅在桌面端显示。
+            let result = match self.organize(v, p, tool, &args, now) {
+                Err(e) if e.to_string() == "SSH_KEY_IN_USE" => Err(anyhow!("INACCESSIBLE")),
+                result => result,
+            };
             let outcome = match &result {
                 Ok(_) => "ok",
                 Err(e) => audit_outcome(&e.to_string()),
@@ -843,8 +847,6 @@ impl Session {
         })?;
         let lookup = tool == "list_authorized_items";
         let expanded = lookup && !manual.is_empty();
-        let discover_categories =
-            lookup && !expanded && known && p.allow_organize && !p.hidden.contains("category");
         let mut grant_id = String::new();
         if let Some(id) = approval {
             let request = self.requests.get_mut(&id).context("APPROVAL_EXPIRED")?;
@@ -937,7 +939,7 @@ impl Session {
             askpass,
         )?;
         if let AccessPlan::Ready(payload) = &mut plan {
-            if discover_categories {
+            if op.include_categories {
                 payload["categories"] = json!(v
                     .categories()?
                     .into_iter()
@@ -994,7 +996,11 @@ impl Session {
                 }
                 let result = v.command("category_save", &cmd_args)?;
                 let saved_id = result["id"].as_str().context("INVALID_REQUEST")?;
-                Ok(AccessPlan::Ready(json!({"ok":true,"id":saved_id})))
+                let receipt = json!({"ok":true,"id":saved_id});
+                if result["changed"] == false {
+                    return Ok(AccessPlan::Ready(receipt));
+                }
+                Ok(AccessPlan::Changed(receipt))
             }
             "update_item_metadata" => {
                 let item_ref = map
@@ -1013,8 +1019,9 @@ impl Session {
                         "INACCESSIBLE"
                     );
                 }
-                let mut item = v.item(item_ref).map_err(|_| anyhow!("INACCESSIBLE"))?;
-                ensure!(p.available(&item, now), "INACCESSIBLE");
+                let previous = v.item(item_ref).map_err(|_| anyhow!("INACCESSIBLE"))?;
+                ensure!(p.available(&previous, now), "INACCESSIBLE");
+                let mut item = previous.clone();
                 if has_name {
                     let name = map
                         .get("name")
@@ -1051,12 +1058,25 @@ impl Session {
                     if let Some(id) = category {
                         ensure!(v.category_exists(id)?, "INVALID_REQUEST");
                     }
-                    ensure_category_move_preserves_grants(v, &item, category, now)?;
                     item.category = category.map(str::to_owned);
+                    ensure!(
+                        !category_move_expands_grants(
+                            &v.conn,
+                            &v.key,
+                            &v.id,
+                            previous.category.as_deref(),
+                            &item,
+                            now
+                        )?,
+                        "INACCESSIBLE"
+                    );
                 }
-                v.save_item_record(&item)?;
+                let receipt = json!({"ok":true,"item_ref":item.id});
+                if !v.save_item_record(item, Some(&previous))? {
+                    return Ok(AccessPlan::Ready(receipt));
+                }
                 self.invalidate_item(item_ref);
-                Ok(AccessPlan::Ready(json!({"ok":true,"item_ref":item.id})))
+                Ok(AccessPlan::Changed(receipt))
             }
             _ => bail!("UNKNOWN_TOOL"),
         }

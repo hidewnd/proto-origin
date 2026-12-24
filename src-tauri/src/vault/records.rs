@@ -1,5 +1,15 @@
 use super::*;
 
+// 用户未修改的字段沿用最新值。双方改为相同值也无需冲突；密钥字段组整体比较。
+fn merge_edit<T: Eq + Clone>(draft: &mut T, base: &T, latest: &T) -> Result<()> {
+    if draft == base {
+        draft.clone_from(latest);
+    } else if latest != base && draft != latest {
+        bail!("EDIT_CONFLICT");
+    }
+    Ok(())
+}
+
 impl Vault {
     pub fn command(&mut self, action: &str, args: &Value) -> Result<Value> {
         match action {
@@ -83,16 +93,19 @@ impl Vault {
                 )
             }
             "detail" => {
-                let mut item = self.item(required(args, "id")?)?;
+                let (mut item, body) = self.item_record(required(args, "id")?)?;
                 if let Some(id) = &item.category {
                     if !self.categories()?.iter().any(|c| &c.id == id) {
                         item.category = None;
                     }
                 }
-                if !args["edit"].as_bool().unwrap_or(false) {
-                    item = item.masked();
+                if args["edit"] == true {
+                    // 已有密文同时标识版本、绑定条目并提供合并基准，不额外缓存明文草稿。
+                    let mut draft = serde_json::to_value(item)?;
+                    draft["edit_base"] = Value::String(body);
+                    return Ok(draft);
                 }
-                Ok(serde_json::to_value(item)?)
+                Ok(serde_json::to_value(item.masked())?)
             }
             "reveal" => Ok(serde_json::to_value(
                 self.field(required(args, "id")?, required(args, "field")?)?,
@@ -106,15 +119,38 @@ impl Vault {
                 Ok(Value::Null)
             }
             "save" => {
-                let mut item: Item =
-                    serde_json::from_value(args["item"].clone()).context("条目格式无效")?;
-                if item.id.is_empty() {
+                let mut data = args["item"].clone();
+                let base = data.as_object_mut().and_then(|obj| obj.remove("edit_base"));
+                let mut item: Item = serde_json::from_value(data).context("条目格式无效")?;
+                let previous = if item.id.is_empty() {
+                    if base.is_some() {
+                        bail!("EDIT_CONFLICT");
+                    }
                     item.id = uuid();
+                    None
                 } else {
                     valid_id(&item.id)?;
-                    let previous = self.item(&item.id)?;
+                    let (previous, body) = self.item_record(&item.id)?;
+                    if let Some(base) = base {
+                        let base = base.as_str().context("EDIT_CONFLICT")?;
+                        if base != body {
+                            let Record::Item(old) = self.decode(&item.id, base)? else {
+                                bail!("EDIT_CONFLICT");
+                            };
+                            if old.trashed != previous.trashed || old.kind != previous.kind {
+                                bail!("EDIT_CONFLICT");
+                            }
+                            merge_edit(&mut item.name, &old.name, &previous.name)?;
+                            merge_edit(&mut item.alias, &old.alias, &previous.alias)?;
+                            merge_edit(&mut item.category, &old.category, &previous.category)?;
+                            merge_edit(&mut item.notes, &old.notes, &previous.notes)?;
+                            merge_edit(&mut item.expires, &old.expires, &previous.expires)?;
+                            merge_edit(&mut item.fields, &old.fields, &previous.fields)?;
+                        }
+                    }
                     item.trashed_at = previous.trashed_at;
-                }
+                    Some(previous)
+                };
                 if let Some(id) = &item.category {
                     if !self.categories()?.iter().any(|c| &c.id == id) {
                         bail!("分类不存在");
@@ -149,19 +185,9 @@ impl Vault {
                 } else {
                     None
                 };
-                let tx = self.conn.transaction()?;
-                if item.trashed {
-                    crate::grants::remove_item(&tx, &self.key, &self.id, &item.id)?;
-                }
-                write_record(
-                    &tx,
-                    &self.key,
-                    &self.id,
-                    &item.id,
-                    &Record::Item(item.clone()),
-                )?;
-                tx.commit()?;
-                Ok(json!({"id":item.id}))
+                let id = item.id.clone();
+                let changed = self.save_item_record(item, previous.as_ref())?;
+                Ok(json!({"id":id,"changed":changed}))
             }
             "trash" => {
                 let mut item = self.item(required(args, "id")?)?;
@@ -217,6 +243,9 @@ impl Vault {
                     if name.chars().count() > 100 {
                         bail!("分类名称不能超过 100 个字符");
                     }
+                    if self.uncategorized_name()?.as_deref().unwrap_or("") == name {
+                        return Ok(json!({"id":"uncategorized","changed":false}));
+                    }
                     let sealed = if name.is_empty() {
                         None
                     } else {
@@ -232,14 +261,15 @@ impl Vault {
                         }
                     }
                     tx.commit()?;
-                    return Ok(json!({"id": "uncategorized"}));
+                    return Ok(json!({"id":"uncategorized","changed":true}));
                 }
                 let name = required(args, "name")?;
                 let id = match args["id"].as_str() {
                     Some(id) => {
                         valid_id(id)?;
-                        if !self.categories()?.iter().any(|c| c.id == id) {
-                            bail!("分类不存在");
+                        let previous = self.category_name(id)?.context("分类不存在")?;
+                        if previous == name {
+                            return Ok(json!({"id":id,"changed":false}));
                         }
                         id.to_owned()
                     }
@@ -249,7 +279,7 @@ impl Vault {
                 let tx = self.conn.transaction()?;
                 write_record(&tx, &self.key, &self.id, &id, &Record::Category(category))?;
                 tx.commit()?;
-                Ok(json!({"id":id}))
+                Ok(json!({"id":id,"changed":true}))
             }
             "category_reorder" => {
                 let raw_order = args["order"]
@@ -456,16 +486,15 @@ impl Vault {
                 }
                 continue;
             }
+            let mut grant_conflict = false;
             if let Some((_, body)) = &current {
-                if matches!(
-                    serde_json::from_slice::<Record>(&unseal_with(
-                        &self.key,
-                        &self.id,
-                        &format!("record/{}", record.id),
-                        body
-                    )?)?,
-                    Record::Deleted { .. }
-                ) {
+                let local = serde_json::from_slice::<Record>(&unseal_with(
+                    &self.key,
+                    &self.id,
+                    &format!("record/{}", record.id),
+                    body,
+                )?)?;
+                if matches!(local, Record::Deleted { .. }) {
                     tx.execute("DELETE FROM pending WHERE record_id=?1", [&record.id])?;
                     tx.execute("DELETE FROM conflicts WHERE id=?1", [&record.id])?;
                     tx.execute(
@@ -482,6 +511,17 @@ impl Vault {
                         },
                     )?;
                     continue;
+                }
+                // 只隔离会扩大本机授权的移类记录，其他记录和整页游标仍正常提交。
+                if let (Record::Item(previous), Record::Item(moved)) = (&local, &decoded) {
+                    grant_conflict = crate::grants::category_move_expands_grants(
+                        &tx,
+                        &self.key,
+                        &self.id,
+                        previous.category.as_deref(),
+                        moved,
+                        now(),
+                    )?;
                 }
             }
             if let Record::Item(item) = &decoded {
@@ -501,7 +541,7 @@ impl Vault {
                 )
                 .optional()?
                 .is_some();
-            if pending || conflict.is_some() {
+            if pending || conflict.is_some() || grant_conflict {
                 if current.as_ref().is_some_and(|(version, body)| {
                     *version == record.version && *body == record.body
                 }) {

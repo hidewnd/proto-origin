@@ -24,6 +24,10 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
   current = session;
   const { el, invoke: nativeInvoke, t, escape: esc } = ctx;
   const explanations = {
+    CATEGORY_GRANT_CONFLICT: t(
+      "采用远端分类会扩大本机 MCP 授权范围。请保留本机分类，或先撤销相关授权码再采用远端分类。暂停授权码仍会保留范围。",
+      "The remote category would extend an MCP grant on this device. Keep the local category or revoke the affected grant first. Pausing it keeps its scope.",
+    ),
     UNVERIFIED_CLIENT: t("无法验证程序签名。请选择已签名的客户端应用或可执行文件。", "Signature verification failed. Choose a signed client app or executable."),
     BUILTIN_CLIENT: t("该程序已在内置客户端中，可直接恢复信任。", "This client is built in. Restore trust from the built-in list."),
     SHARED_RUNTIME: t("无法单独识别此解释器启动的脚本，请选择专用客户端程序。", "Shared interpreters do not identify a specific script. Choose a dedicated client."),
@@ -2042,6 +2046,9 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
     if (toggleAllBtn) head.append(toggleAllBtn);
     card.append(head);
 
+    if (conflict.grant_conflict) {
+      message(card, explanations.CATEGORY_GRANT_CONFLICT).className = "sync-banner warn";
+    }
     if (!conflict.remote) {
       const note = message(
         card,
@@ -3300,7 +3307,7 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
         <p class="mcp-token-note muted"></p>
         <div class="mcp-verify-strip">
           <span><strong>1</strong> ${h(t("保持本机 ProtoOrigin 已解锁", "Keep ProtoOrigin unlocked"))}</span>
-          <span><strong>2</strong> ${h(t("保存后确认已识别 5 个工具", "Check that 5 tools are available"))}</span>
+          <span><strong>2</strong> ${h(t("保存后确认已识别 7 个工具", "Check that 7 tools are available"))}</span>
           <span><strong>3</strong> ${h(t("按需审批或使用临时授权码", "Use on-demand approval or a temporary code"))}</span>
         </div>
       </div>`,

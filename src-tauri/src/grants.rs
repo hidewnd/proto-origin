@@ -102,6 +102,8 @@ impl Grant {
 
 pub enum AccessPlan {
     Ready(Value),
+    // 只在实际写入后触发桌面刷新。对外回执不暴露原值是否相同。
+    Changed(Value),
     Forward {
         grant_id: String,
         tool: &'static str,
@@ -568,32 +570,34 @@ fn authorized_fields_for_item(g: &Grant, item: &Item) -> Option<Vec<(String, boo
     }
 }
 
-// 在库的独占修改流程中检查，避免整理操作把条目加入仍有效的手动授权。
-fn ensure_category_move_preserves_grants(
-    v: &Vault,
-    item: &Item,
-    target: Option<&str>,
+// 授权码只保存在签发设备。接收同步时必须在本机写入事务内再次判断。
+pub(crate) fn category_move_expands_grants(
+    conn: &Connection,
+    key: &[u8; 32],
+    vault_id: &str,
+    from: Option<&str>,
+    moved: &Item,
     now: i64,
-) -> Result<()> {
-    if item.category.as_deref() == target {
-        return Ok(());
+) -> Result<bool> {
+    if moved.trashed || moved.category.as_deref() == from {
+        return Ok(false);
     }
-    let mut moved = item.clone();
-    moved.category = target.map(str::to_owned);
-    let mut statement = v.conn.prepare("SELECT id,body FROM grants")?;
+    let mut statement = conn.prepare("SELECT id,body FROM grants")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let body: String = row.get(1)?;
-        let grant: Grant = serde_json::from_slice(&v.unseal(&format!("grant/{id}"), &body)?)?;
+        let grant: Grant =
+            serde_json::from_slice(&unseal_with(key, vault_id, &format!("grant/{id}"), &body)?)?;
         if matches!(grant.status(now), "active" | "paused")
-            && authorized_fields_for_item(&grant, item).is_none()
-            && authorized_fields_for_item(&grant, &moved).is_some()
+            && !grant.type_scope.is_empty()
+            && !category_matches(&grant.categories, from)
+            && authorized_fields_for_item(&grant, moved).is_some()
         {
-            bail!("INACCESSIBLE");
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn category_matches(allowed: &[String], item_category: Option<&str>) -> bool {
@@ -644,7 +648,7 @@ fn forward_capabilities_for_item(item: &Item, settings: &ForwardSettings) -> Vec
 pub fn access(v: &mut Vault, token: &str, tool: &str, args: &Value, now: i64) -> Result<Value> {
     let plan = prepare_access(v, token, tool, args, now, &PathBuf::new(), None)?;
     match plan {
-        AccessPlan::Ready(val) => Ok(val),
+        AccessPlan::Ready(val) | AccessPlan::Changed(val) => Ok(val),
         AccessPlan::Forward {
             grant_id,
             tool,
@@ -781,8 +785,8 @@ fn execute_granted(
                     }
 
                     let has_field = |k: &str| allowed.iter().any(|(f, _)| f == k);
-                    let category_id = has_field("category")
-                        .then(|| item.category.as_deref().unwrap_or("uncategorized"));
+                    let current_category = item.category.as_deref().unwrap_or("uncategorized");
+                    let category_id = has_field("category").then_some(current_category);
                     let category_name = if category_id.is_some() {
                         match &item.category {
                             Some(cid) => v.category_name(cid)?,
@@ -792,13 +796,14 @@ fn execute_granted(
                         None
                     };
                     if let Some(cat_filter) = &category_filter {
-                        let Some(category_id) = category_id else {
-                            continue;
-                        };
+                        // 手动码已明确限定的分类 ID 可用作筛选条件，不因此披露分类字段。
+                        let can_filter_id = category_id.is_some()
+                            || (g.demand.is_none()
+                                && g.categories.iter().any(|id| id == current_category));
                         let matched_cat = category_name
                             .as_deref()
                             .is_some_and(|n| n.to_lowercase().contains(cat_filter))
-                            || category_id.eq_ignore_ascii_case(cat_filter);
+                            || (can_filter_id && current_category.eq_ignore_ascii_case(cat_filter));
                         if !matched_cat {
                             continue;
                         }
@@ -1029,7 +1034,7 @@ fn execute_granted(
     })();
 
     match result {
-        Ok((AccessPlan::Ready(value), detail)) => {
+        Ok((plan @ (AccessPlan::Ready(_) | AccessPlan::Changed(_)), detail)) => {
             record_audit(
                 &v.conn,
                 now,
@@ -1038,7 +1043,7 @@ fn execute_granted(
                 "ok",
                 detail.as_deref(),
             );
-            Ok(AccessPlan::Ready(value))
+            Ok(plan)
         }
         Ok((forward_plan @ AccessPlan::Forward { .. }, _)) => {
             // 转发任务的审计在远程执行完成后写入最终结果（ok / timeout / failed）。
@@ -1050,6 +1055,22 @@ fn execute_granted(
             Err(error)
         }
     }
+}
+
+// 审批预览和手动码转发必须选中同一把密钥。ID 优先，旧名称或别名必须唯一。
+fn resolve_ssh_key(v: &Vault, reference: &str, now: i64) -> Result<Option<Item>> {
+    let mut items = v.items()?;
+    if let Some(index) = items.iter().position(|item| item.id == reference) {
+        return Ok(Some(items.swap_remove(index)));
+    }
+    let mut matches = items.into_iter().filter(|item| {
+        item.template_id() == "rsa" && item.available(now) && item.matches_label(reference)
+    });
+    let first = matches.next();
+    if matches.next().is_some() {
+        bail!("INACCESSIBLE");
+    }
+    Ok(first)
 }
 
 fn build_ssh_job(
@@ -1126,12 +1147,26 @@ fn build_ssh_job(
     let mut private_key: Option<Zeroizing<String>> = None;
     let mut passphrase: Option<Zeroizing<String>> = None;
 
-    // 1. 显式指定关联的 SSH/RSA 密钥条目
-    if let Some(key_ref) = args.get("key_item_ref").and_then(Value::as_str) {
-        let key_item = v.item(key_ref).map_err(|_| anyhow!("INACCESSIBLE"))?;
-        if !key_item.available(now)
-            || item_field_authorized(g, &key_item, "private_key").is_none()
-        {
+    let key_item = if let Some(key_ref) = args.get("key_item_ref").and_then(Value::as_str) {
+        let key = v.item(key_ref).map_err(|_| anyhow!("INACCESSIBLE"))?;
+        if item_field_authorized(g, &key, "private_key").is_none() {
+            bail!("INACCESSIBLE");
+        }
+        Some(key)
+    } else if let Some(value) = read_authorized("key")?.filter(|s| !s.trim().is_empty()) {
+        if value.trim_start().starts_with("-----BEGIN ") {
+            private_key = Some(Zeroizing::new(value));
+            None
+        } else {
+            // 仅获准使用服务器密码时，仍可沿用原有的密码转发方式。
+            resolve_ssh_key(v, value.trim(), now)?
+                .filter(|key| item_field_authorized(g, key, "private_key").is_some())
+        }
+    } else {
+        None
+    };
+    if let Some(key_item) = key_item {
+        if !key_item.available(now) || key_item.template_id() != "rsa" {
             bail!("INACCESSIBLE");
         }
         private_key = v
@@ -1143,34 +1178,6 @@ fn build_ssh_job(
                 .item_field_value(&key_item, "passphrase")?
                 .filter(|s| !s.is_empty())
                 .map(Zeroizing::new);
-        }
-    } else if let Some(key_val) = read_authorized("key")?.filter(|s| !s.trim().is_empty()) {
-        // 2. 服务器条目的 key 字段直接包含私钥，或通过名称/别名引用已授权的 rsa 条目
-        if key_val.trim_start().starts_with("-----BEGIN ") {
-            private_key = Some(Zeroizing::new(key_val));
-        } else {
-            let wanted = key_val.trim();
-            for candidate in v.items()? {
-                if !candidate.available(now) || candidate.template_id() != "rsa" {
-                    continue;
-                }
-                let matches = candidate.id == wanted
-                    || candidate.name == wanted
-                    || candidate.alias.as_deref() == Some(wanted);
-                if matches && item_field_authorized(g, &candidate, "private_key").is_some() {
-                    private_key = v
-                        .item_field_value(&candidate, "private_key")?
-                        .filter(|s| !s.trim().is_empty())
-                        .map(Zeroizing::new);
-                    if item_field_authorized(g, &candidate, "passphrase").is_some() {
-                        passphrase = v
-                            .item_field_value(&candidate, "passphrase")?
-                            .filter(|s| !s.is_empty())
-                            .map(Zeroizing::new);
-                    }
-                    break;
-                }
-            }
         }
     }
 

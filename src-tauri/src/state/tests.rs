@@ -9,6 +9,46 @@ fn new_unlocked(root: &Path) -> Result<Engine> {
 }
 
 #[test]
+fn desktop_unchanged_edit_keeps_approvals_and_does_not_enqueue_or_log() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut e = new_unlocked(root.path())?;
+    let id = e.command(
+        "save",
+        &json!({"item":{"kind":"token","name":"Sample",
+        "fields":[{"id":"token","label":"Token","mode":"secret","value":"fixture"}]}}),
+    )?["id"]
+        .clone();
+    e.command("mcp_policy_save", &json!({"on_demand":{"enabled":true}}))?;
+    let category = e.command("category_save", &json!({"name":"Ops"}))?;
+    assert_eq!(category["changed"], true);
+    let grants::AccessPlan::Ready(req) = e.prepare_client_access(
+        grants::demand::Source::Client("Codex"),
+        "",
+        "read_fields",
+        &json!({"item_ref":id,"field_ids":["name"]}),
+    )?
+    else {
+        panic!()
+    };
+    e.vault
+        .as_ref()
+        .unwrap()
+        .set_meta_value("relay_url", "https://example.invalid")?;
+    let operations = e.command("operation_log", &json!({}))?;
+    let item = e.command("detail", &json!({"id":id,"edit":true}))?;
+    assert_eq!(e.command("save", &json!({"item":item}))?["changed"], false);
+    let unchanged = e.command("category_save", &json!({"name":"Ops","id":category["id"]}))?;
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(e.vault.as_ref().unwrap().summary()?["sync_pending"], 0);
+    assert_eq!(e.command("operation_log", &json!({}))?, operations);
+    assert_eq!(
+        e.command("mcp_approvals", &json!({}))?["pending"][0]["id"],
+        req["approval_id"]
+    );
+    Ok(())
+}
+
+#[test]
 fn login_clipboard_formats_only_credentials_from_an_unlocked_active_item() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut engine = new_unlocked(root.path())?;

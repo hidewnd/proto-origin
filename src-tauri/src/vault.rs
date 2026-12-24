@@ -42,7 +42,7 @@ pub struct Vault {
     browser_import: Option<BrowserImport>,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Field {
     pub id: String,
@@ -53,7 +53,7 @@ pub struct Field {
     pub present: Option<bool>,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
     #[serde(default)]
@@ -78,6 +78,9 @@ pub struct Item {
 impl Item {
     pub fn available(&self, now: i64) -> bool {
         !self.trashed && self.expires.is_none_or(|at| now < at)
+    }
+    pub(crate) fn matches_label(&self, reference: &str) -> bool {
+        self.name == reference || self.alias.as_deref() == Some(reference)
     }
     pub fn field_ids(&self) -> Vec<String> {
         ["name", "alias", "category", "notes", "expires"]
@@ -461,6 +464,9 @@ impl Vault {
     }
     pub fn field(&self, id: &str, field: &str) -> Result<Option<String>> {
         let item = self.item(id)?;
+        if field == "item_ref" && item.template_id() == "rsa" {
+            return Ok(Some(item.id));
+        }
         self.item_field_value(&item, field)
     }
     pub fn item_field_value(&self, item: &Item, field: &str) -> Result<Option<String>> {
@@ -547,17 +553,49 @@ impl Vault {
         Ok(categories)
     }
 
-    pub(crate) fn save_item_record(&mut self, item: &Item) -> Result<()> {
+    pub(crate) fn save_item_record(&mut self, item: Item, previous: Option<&Item>) -> Result<bool> {
+        // 相同内容不能生成新版本，否则会误撤销按旧版本批准的操作并重复同步。
+        if previous == Some(&item) {
+            return Ok(false);
+        }
+        if let Some(old) = previous {
+            if old.template_id() == "rsa" && (old.name != item.name || old.alias != item.alias) {
+                // 名称和别名可能仍是服务器的引用。整理权限不能代替用户改写服务器字段。
+                let records = self.items()?;
+                for server in &records {
+                    if server.template_id() != "server" || server.trashed {
+                        continue;
+                    }
+                    let Some(reference) = server
+                        .find_field_by_key("key")
+                        .and_then(|field| server.projected_value(field))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("-----BEGIN "))
+                    else {
+                        continue;
+                    };
+                    // 已按 ID 指定的引用不受重名影响。旧标签不能失效，也不能被另一把密钥占用。
+                    if old.matches_label(reference) == item.matches_label(reference)
+                        || records.iter().any(|key| key.id == reference)
+                    {
+                        continue;
+                    }
+                    if records.iter().any(|key| {
+                        !key.trashed && key.template_id() == "rsa" && key.matches_label(reference)
+                    }) {
+                        bail!("SSH_KEY_IN_USE");
+                    }
+                }
+            }
+        }
+        let id = item.id.clone();
         let tx = self.conn.transaction()?;
-        write_record(
-            &tx,
-            &self.key,
-            &self.id,
-            &item.id,
-            &Record::Item(item.clone()),
-        )?;
+        if item.trashed {
+            crate::grants::remove_item(&tx, &self.key, &self.id, &id)?;
+        }
+        write_record(&tx, &self.key, &self.id, &id, &Record::Item(item))?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     fn category_order(&self) -> Result<Vec<String>> {

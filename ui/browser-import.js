@@ -97,16 +97,12 @@ export function mountBrowserImport(root, context) {
 }
 
 function showPreview({ id, rows, skipped }, title, warning, context) {
-  const { t, esc, icon, modal, invoke, run, onImported, categories, category, uncategorized } = context;
+  const { t, esc, icon, modal, invoke, run, onImported, categoryOptions } = context;
   const duplicates = rows.filter((row) => row.duplicate).length;
   const filterLabel = t("筛选网站或登录名", "Filter sites or usernames");
   const body = `<div class="import-tools">
       <label for="import-category">${t("统一分类", "Category")}</label>
-      <select id="import-category">
-        <option value="">${esc(uncategorized)}</option>
-        ${categories.map((c) => `<option value="${esc(c.id)}" ${category === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
-        <option value="new">${t("新建分类…", "New category…")}</option>
-      </select>
+      <select id="import-category">${categoryOptions()}</select>
       <div class="searchbox">${icon("search")}<input type="search" autocomplete="off" placeholder="${filterLabel}" aria-label="${filterLabel}"></div>
     </div>
     <input class="import-new-category" maxlength="100" required hidden autocomplete="off" aria-label="${t("分类名称", "Category name")}" placeholder="${t("输入新分类名称", "New category name")}">

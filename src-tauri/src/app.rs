@@ -506,24 +506,24 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
     if action == "sync_unbind" {
         let _ = app.emit("changed", ());
     }
-    if matches!(
-        action,
-        "save"
-            | "browser_import"
-            | "trash"
-            | "trash_delete"
-            | "trash_empty"
-            | "category_save"
-            | "category_delete"
-            | "resolve"
-            | "unlock"
-            | "unlock_startup_hello"
-            | "unlock_hello"
-            | "unlock_touch_id"
-            | "restore_hello"
-            | "sync_bind"
-            | "pair_claim"
-    ) {
+    let wake_sync = match action {
+        "save" | "category_save" => result["changed"] == true,
+        "browser_import"
+        | "trash"
+        | "trash_delete"
+        | "trash_empty"
+        | "category_delete"
+        | "resolve"
+        | "unlock"
+        | "unlock_startup_hello"
+        | "unlock_hello"
+        | "unlock_touch_id"
+        | "restore_hello"
+        | "sync_bind"
+        | "pair_claim" => true,
+        _ => false,
+    };
+    if wake_sync {
         let _ = runtime.wake.try_send(());
     }
     if action == "preferences" && args.get("language").is_some() {
@@ -692,7 +692,7 @@ pub fn run() {
                             let _ = events.emit("locked", ());
                         }
                         let plan = prepared?;
-                        if matches!(tool, "save_category" | "update_item_metadata") {
+                        if matches!(plan, crate::grants::AccessPlan::Changed(_)) {
                             state.record_operation(tool);
                         }
                         let vault = state.vault.as_ref().context("VAULT_LOCKED")?;
@@ -725,10 +725,12 @@ pub fn run() {
                             if val.get("sync_seconds").is_some() {
                                 show_main_window(&events);
                                 events.emit("mcp-approval", ())?;
-                            } else if matches!(tool, "save_category" | "update_item_metadata") {
-                                let _ = events.emit("changed", ());
-                                let _ = ipc_wake.try_send(());
                             }
+                            Ok(val)
+                        }
+                        crate::grants::AccessPlan::Changed(val) => {
+                            let _ = events.emit("changed", json!({"local": true}));
+                            let _ = ipc_wake.try_send(());
                             Ok(val)
                         }
                         crate::grants::AccessPlan::Forward {

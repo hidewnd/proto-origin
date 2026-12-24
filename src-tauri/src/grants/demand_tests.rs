@@ -53,7 +53,7 @@ impl Setup {
             self.root.path(),
             None,
         )? {
-            AccessPlan::Ready(v) => Ok(v),
+            AccessPlan::Ready(v) | AccessPlan::Changed(v) => Ok(v),
             AccessPlan::Forward { tool, .. } => Ok(json!({"plan":tool})),
         }
     }
@@ -769,6 +769,139 @@ fn inline_server_private_key_is_isolated_for_both_modes() -> Result<()> {
 }
 
 #[test]
+fn linked_key_rename_requires_stable_reference_and_never_retargets_by_name() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_organize":true}))?;
+    let key = s.vault.command(
+        "save",
+        &json!({"item":{
+            "kind":"rsa","name":"qa-key","alias":"qa-alias",
+            "fields":[{"id":"private_key","label":"Private","mode":"secret","value":"fixture"}]
+        }}),
+    )?["id"]
+        .clone();
+    let mut server = crate::grants::tests::make_server_item("ssh", "qa.invalid", "qa", "fixture");
+    server["fields"][5]["value"] = json!("qa-key");
+    let id = s.vault.command("save", &json!({"item":server}))?["id"].clone();
+    let change = json!({"item_ref":key,"name":"renamed","alias":null});
+    let other = s.vault.command(
+        "save",
+        &json!({"item":{
+            "kind":"rsa","name":"another-key","fields":[
+            {"id":"private_key","label":"Private","mode":"secret","value":"fixture"}]
+        }}),
+    )?["id"]
+        .clone();
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "update_item_metadata",
+            json!({"item_ref":other,"alias":"qa-key"})
+        )
+        .unwrap_err()
+        .to_string(),
+        "INACCESSIBLE"
+    );
+    for reference in [json!("qa-key"), json!("qa-alias")] {
+        let mut item = s.vault.command("detail", &json!({"id":id,"edit":true}))?;
+        item["fields"][5]["value"] = reference;
+        s.vault.command("save", &json!({"item":item}))?;
+        assert_eq!(
+            s.call(CODEX, "", "update_item_metadata", change.clone())
+                .unwrap_err()
+                .to_string(),
+            "INACCESSIBLE"
+        );
+        let mut local = s.vault.command("detail", &json!({"id":key,"edit":true}))?;
+        local["name"] = json!("renamed");
+        local["alias"] = Value::Null;
+        assert_eq!(
+            s.vault
+                .command("save", &json!({"item":local}))
+                .unwrap_err()
+                .to_string(),
+            "SSH_KEY_IN_USE"
+        );
+        let preview = s.call(
+            CODEX,
+            "",
+            "forward_ssh",
+            json!({"item_ref":id,"command":"pwd"}),
+        )?;
+        assert_eq!(preview["status"], "pending");
+    }
+    assert_eq!(
+        s.vault.field(key.as_str().unwrap(), "item_ref")?.as_deref(),
+        key.as_str()
+    );
+    let mut item = s.vault.command("detail", &json!({"id":id,"edit":true}))?;
+    item["fields"][5]["value"] = key.clone();
+    s.vault.command("save", &json!({"item":item}))?;
+    s.call(CODEX, "", "update_item_metadata", change)?;
+    let req = s.call(
+        CODEX,
+        "",
+        "forward_ssh",
+        json!({"item_ref":id,"command":"pwd"}),
+    )?;
+    assert_eq!(req["status"], "pending");
+    Ok(())
+}
+
+#[test]
+fn ambiguous_ssh_labels_are_rejected_and_exact_key_ids_take_priority() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_organize":true}))?;
+    let mut key = json!({"kind":"rsa","name":"primary","fields":[
+        {"id":"private_key","label":"Private","mode":"secret","value":"fixture"}]});
+    let primary = s.vault.command("save", &json!({"item":key}))?["id"].clone();
+    key["name"] = primary.clone();
+    key["alias"] = json!("primary");
+    let other = s.vault.command("save", &json!({"item":key}))?["id"].clone();
+    let mut server = crate::grants::tests::make_server_item("ssh", "qa.invalid", "qa", "");
+    server["fields"][5]["value"] = json!("primary");
+    let id = s.vault.command("save", &json!({"item":server}))?["id"].clone();
+    let grant = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({
+            "mode":"forward","minutes":10,"type_scope":{"server":["host","key"],"rsa":["private_key"]}
+        }),
+    )?;
+    let token = grant["token"].as_str().unwrap();
+    let args = json!({"item_ref":id,"command":"pwd"});
+    for auth in ["", token] {
+        assert_eq!(
+            s.call(CODEX, auth, "forward_ssh", args.clone())
+                .unwrap_err()
+                .to_string(),
+            "INACCESSIBLE"
+        );
+    }
+    let mut server = s.vault.command("detail", &json!({"id":id,"edit":true}))?;
+    server["fields"][5]["value"] = primary.clone();
+    s.vault.command("save", &json!({"item":server}))?;
+    let req = s.call(CODEX, "", "forward_ssh", args.clone())?;
+    let id = req["approval_id"].as_str().unwrap();
+    assert_eq!(
+        s.session.requests[id].operation.key_item.as_deref(),
+        primary.as_str()
+    );
+    assert_eq!(
+        s.call(CODEX, token, "forward_ssh", args)?["plan"],
+        "forward_ssh"
+    );
+    s.call(
+        CODEX,
+        "",
+        "update_item_metadata",
+        json!({"item_ref":other,"name":"secondary"}),
+    )?;
+    Ok(())
+}
+
+#[test]
 fn ssh_reference_checks_exclusions_and_http_capabilities() -> Result<()> {
     let mut s = Setup::new()?;
     let key = s.vault.command(
@@ -1133,6 +1266,164 @@ fn organize_does_not_expand_live_grants_or_move_into_excluded_uncategorized() ->
         );
     }
     assert_eq!(s.vault.item(&s.id)?.category.as_deref(), to.as_str());
+    Ok(())
+}
+
+#[test]
+fn category_id_filter_respects_manual_scope_without_revealing_category() -> Result<()> {
+    let mut s = Setup::new()?;
+    let cat = s.vault.command("category_save", &json!({"name":"Ops"}))?["id"].clone();
+    let mut item = s.vault.item(&s.id)?;
+    item.category = Some(cat.as_str().unwrap().to_owned());
+    s.vault.command("save", &json!({"item":item}))?;
+    let issued = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({"type_scope":{"token":["name"]},"categories":[cat],"minutes":10}),
+    )?;
+    let token = issued["token"].as_str().unwrap();
+    let list = "list_authorized_items";
+    let result = s.call(CODEX, token, list, json!({"category":cat}))?;
+    assert_eq!(result["items"][0]["item_ref"], s.id);
+    assert!(result.get("categories").is_none());
+    for key in ["category", "category_id"] {
+        assert!(result["items"][0].get(key).is_none());
+    }
+    for filter in ["Ops", "uncategorized", "unknown"] {
+        assert_eq!(
+            s.call(CODEX, token, list, json!({"category":filter}))?["items"],
+            json!([])
+        );
+    }
+    s.enable(json!({"hidden":["category"],"allow_organize":true}))?;
+    assert_eq!(
+        s.call(CODEX, "", list, json!({"category":cat}))?["items"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn filtered_metadata_approval_does_not_include_the_directory() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_organize":true,"ask_metadata":true}))?;
+    let cat = s.call(CODEX, "", "save_category", json!({"name":"Other"}))?["id"].clone();
+    let list = "list_authorized_items";
+    for mut args in [
+        json!({"category":cat}),
+        json!({"query":"no-match"}),
+        json!({"item_type":"token"}),
+    ] {
+        let request = s.call(CODEX, "", list, args.clone())?;
+        s.decide(&request["approval_id"], 0, "once")?;
+        args["approval_id"] = request["approval_id"].clone();
+        let result = s.call(CODEX, "", list, args)?;
+        assert!(result.get("categories").is_none());
+        assert!(!result.to_string().contains("Other"));
+    }
+    let request = s.call(CODEX, "", list, json!({"query":"integration"}))?;
+    s.decide(&request["approval_id"], 5, "metadata")?;
+    assert_eq!(
+        s.call(CODEX, "", list, json!({"query":"integration"}))?["items"][0]["item_ref"],
+        s.id
+    );
+    let all = s.call(CODEX, "", list, json!({}))?;
+    assert_eq!(all["status"], "pending");
+    let view = s
+        .session
+        .view(all["approval_id"].as_str().unwrap())
+        .unwrap();
+    assert!(view["summary"].as_str().unwrap().contains("分类目录"));
+    s.decide(&all["approval_id"], 0, "once")?;
+    let result = s.call(CODEX, "", list, json!({"approval_id":all["approval_id"]}))?;
+    assert_eq!(result["categories"][0]["id"], cat);
+    Ok(())
+}
+
+#[test]
+fn unchanged_organization_preserves_record_approvals_and_sync_queue() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_organize":true,"read_minutes":5}))?;
+    let cat = s.call(CODEX, "", "save_category", json!({"name":"Ops"}))?;
+    let args = json!({"item_ref":s.id,"field_ids":["service"]});
+    let request = s.call(OTHER, "", "read_fields", args.clone())?;
+    s.decide(&request["approval_id"], 5, "fields")?;
+    let pending = s.call(CODEX, "", "read_fields", args.clone())?;
+    s.vault
+        .set_meta_value("relay_url", "https://example.invalid")?;
+    let before = s.vault.item_record(&s.id)?.1;
+    let receipt = s.call(
+        CODEX,
+        "",
+        "update_item_metadata",
+        json!({"item_ref":s.id,"name":" integration ","alias":"","category":null}),
+    )?;
+    assert_eq!(receipt, json!({"ok":true,"item_ref":s.id}));
+    assert!(s.vault.item_record(&s.id)?.1 == before);
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "save_category",
+            json!({"id":cat["id"],"name":" Ops "})
+        )?,
+        cat
+    );
+    assert_eq!(s.vault.summary()?["sync_pending"], 0);
+    assert!(s.session.waiting(pending["approval_id"].as_str().unwrap()));
+    assert!(s.call(OTHER, "", "read_fields", args.clone())?["fields"].is_object());
+    s.call(
+        CODEX,
+        "",
+        "update_item_metadata",
+        json!({"item_ref":s.id,"name":"Changed"}),
+    )?;
+    assert_eq!(s.vault.summary()?["sync_pending"], 1);
+    assert!(!s.session.waiting(pending["approval_id"].as_str().unwrap()));
+    assert_eq!(s.call(OTHER, "", "read_fields", args)?["status"], "pending");
+    Ok(())
+}
+
+#[test]
+fn editing_notes_preserves_concurrent_metadata_but_conflicting_edits_are_rejected() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_organize":true}))?;
+    let cat = s.call(CODEX, "", "save_category", json!({"name":"Ops"}))?["id"].clone();
+    let edit = json!({"id":s.id,"edit":true});
+    let mut draft = s.vault.command("detail", &edit)?;
+    draft["notes"] = json!("local notes");
+    s.call(
+        CODEX,
+        "",
+        "update_item_metadata",
+        json!({"item_ref":s.id,"name":"Updated","category":cat}),
+    )?;
+    s.vault.command("save", &json!({"item":draft}))?;
+    let saved = s.vault.item(&s.id)?;
+    assert_eq!(saved.name, "Updated");
+    assert_eq!(saved.category.as_deref(), cat.as_str());
+    assert_eq!(saved.notes.as_deref(), Some("local notes"));
+    let mut other = s.vault.command("detail", &edit)?;
+    other["name"] = json!("User edit");
+    s.call(
+        CODEX,
+        "",
+        "update_item_metadata",
+        json!({"item_ref":s.id,"name":"Newer"}),
+    )?;
+    assert_eq!(
+        s.vault
+            .command("save", &json!({"item":other}))
+            .unwrap_err()
+            .to_string(),
+        "EDIT_CONFLICT"
+    );
+    assert_eq!(s.vault.item(&s.id)?.name, "Newer");
+    assert!(s
+        .vault
+        .command("detail", &json!({"id":s.id}))?
+        .get("edit_base")
+        .is_none());
     Ok(())
 }
 

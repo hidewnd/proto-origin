@@ -42,7 +42,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "list_authorized_items",
-            "description": "未提供授权码且桌面已启用按需授权时可发现条目。requestable_fields 表示可申请字段。返回 pending 时用 get_approval_status 查询。分类字段获准时返回 category_id；受信任客户端在已启用元数据整理且获准查询时还会看到可整理的 categories（含空分类）。按关键词、条目类型（如 server/token/login/database/rsa）或分类检索当前授权码可访问的条目元数据、允许字段及当前运行模式（direct 直连模式或 forward 安全转发模式）。",
+            "description": "按关键词、条目类型或分类检索授权范围内的元数据。未提供授权码时可按桌面策略申请访问，requestable_fields 表示可申请字段。返回 pending 时用 get_approval_status 查询。获准读取分类时返回 category_id。已启用整理的受信任客户端仅在不带任何筛选条件的按需查询获准后，才会看到可见分类目录 categories（含空分类）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -51,7 +51,7 @@ fn tools_schema() -> Value {
                     "scope": {"type":"string","enum":["on_demand"],"description":"仅在用户需要扩大有效授权码的查询范围时指定 on_demand，每次均需弹窗批准。"},
                     "query": {"type": "string", "description": "可选检索关键词，仅在已授权的非敏感字段中匹配。"},
                     "item_type": {"type": "string", "description": "可选条目类型筛选，如 server、token、login、database、rsa、app、custom。"},
-                    "category": {"type": "string", "description": "可选分类名称或分类 ID 筛选。"}
+                    "category": {"type": "string", "description": "按可见分类名称或 ID 筛选。手动授权码未授权分类字段时，只能按授权范围中明确列出的分类 ID 筛选。"}
                 },
                 "additionalProperties": false
             }

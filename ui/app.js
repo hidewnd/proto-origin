@@ -51,6 +51,10 @@ const invoke = async (action, args = {}) => {
     return result;
   } catch (cause) {
     if (epoch !== sessionEpoch) throw new LifecycleCanceled();
+    if (cause === "EDIT_CONFLICT")
+      throw new Error(t("编辑冲突。其他操作也修改了同一字段，草稿已保留。请先复制要保留的内容，再取消编辑查看最新版本。", "Edit conflict. Your draft is intact. Copy the changes you want to keep, then cancel editing to view the latest version."));
+    if (cause === "SSH_KEY_IN_USE")
+      throw new Error(t("修改后，服务器将无法通过名称或别名唯一确定 SSH 密钥。请先把服务器的「关联密钥说明」改为对应密钥详情中的条目 ID。", "A server would lose its key reference or match multiple SSH keys. First set its key reference to the item ID shown in the intended key’s details."));
     throw cause;
   }
 };
@@ -693,13 +697,56 @@ async function refreshUnlockAvailability(retryAfterWake = false) {
 
 async function load() {
   const data = await invoke("list", { category, query });
+  const order = data.category_order || [];
+  const uncategorized = data.uncategorized_name || null;
+  const categoriesChanged =
+    uncategorized !== uncategorizedName ||
+    order.length !== categoryOrder.length ||
+    order.some((id, i) => id !== categoryOrder[i]) ||
+    data.categories.length !== categories.length ||
+    data.categories.some((c, i) => c.id !== categories[i].id || c.name !== categories[i].name);
   items = data.items;
   categories = data.categories;
-  categoryOrder = data.category_order || [];
-  uncategorizedName = data.uncategorized_name || null;
+  categoryOrder = order;
+  uncategorizedName = uncategorized;
   const emptyTrash = app.querySelector('[data-action="trash-empty"]');
   if (emptyTrash) emptyTrash.disabled = !query && items.length === 0;
   scheduleExpiry();
+  return categoriesChanged;
+}
+
+// 搜索与后台通知都能先读到新分类。保留原有的搜索框、导入菜单和未提交的表单。
+async function refreshVaultList() {
+  const categoriesChanged = await load();
+  if (view !== "vault") return;
+  if (categoriesChanged) {
+    const strip = app.querySelector(".cat-strip");
+    if (strip) {
+      const focused = strip.querySelector("[data-cat]:focus")?.dataset.cat;
+      const scroll = strip.scrollLeft;
+      strip.innerHTML = categoryStripMarkup();
+      strip.scrollLeft = scroll;
+      if (focused) strip.querySelector(`[data-cat="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+      for (const title of app.querySelectorAll("#category-title, .list-head h2"))
+        title.textContent = categoryTitle();
+    }
+    const back = app.querySelector('[data-action="return-to-list"]');
+    if (back) back.textContent = "← " + categoryTitle();
+    for (const select of document.querySelectorAll('#edit-form select[name="category"], #import-category')) {
+      if (select.parentElement.querySelector('[aria-expanded="true"]')) closeSelectMenu();
+      select.innerHTML = categoryOptions(select.value, select.id === "import-category");
+    }
+  }
+  if (isCreating()) return;
+  for (const count of app.querySelectorAll("#item-count, .list-head .ef-tag"))
+    count.textContent = String(items.length).padStart(2, "0");
+  const grid = app.querySelector("#grid-pane");
+  if (grid) {
+    grid.innerHTML = gridPaneMarkup();
+    mountTerrains(grid);
+  }
+  const list = app.querySelector("#items");
+  if (list) list.innerHTML = listMarkup();
 }
 
 async function home() {
@@ -1062,10 +1109,9 @@ function setVaultChoicesOpen(open, restoreFocus = true) {
   else if (restoreFocus) trigger.focus();
 }
 
-function vaultTopbar() {
+function categoryStripMarkup() {
   const customCat = !["all", "trash", "uncategorized"].includes(category);
   const renamableCat = customCat || category === "uncategorized";
-  const countText = String(items.length).padStart(2, "0");
   const byId = new Map(categories.map((c) => [c.id, c]));
   const orderedIds = categoryOrder.length
     ? categoryOrder
@@ -1078,12 +1124,21 @@ function vaultTopbar() {
       return c ? categoryPill(c.id, c.name, "folder", true) : "";
     })
     .join("");
+  return `${categoryPill("all", t("全部", "All"), "all")}
+    ${middlePills}
+    ${categoryPill("trash", t("回收站", "Trash"), "trash")}
+    <button type="button" class="cat-add" data-action="category-new" aria-label="${t("新增分类", "Add category")}" title="${t("新增分类", "Add category")}">${icon("plus")}</button>
+    ${renamableCat ? `<span class="cat-manage">${button(t("重命名", "Rename"), "category-rename", "ghost")}${customCat ? button(t("删除", "Delete"), "category-delete", "ghost danger") : ""}</span>` : ""}`;
+}
+
+function vaultTopbar() {
+  const countText = String(items.length).padStart(2, "0");
   return `<header class="vault-topbar">
     <div class="topbar-main">
       <div class="topbar-title-group">
         ${spectrum()}
         <div>
-          <span class="ef-tag"><span class="ef-tag-arrow">↘</span>${efScript("VAULT")} // ${esc(categoryTitle())}</span>
+          <span class="ef-tag"><span class="ef-tag-arrow">↘</span>${efScript("VAULT")} // <span id="category-title">${esc(categoryTitle())}</span></span>
         </div>
         <span id="item-count" class="item-count" title="${t("条目计数", "Item count")}">${countText}</span>
       </div>
@@ -1096,11 +1151,7 @@ function vaultTopbar() {
     </div>
     <div class="topbar-cats">
       <nav class="cat-strip" aria-label="${t("协议库分类", "Vault categories")}">
-        ${categoryPill("all", t("全部", "All"), "all")}
-        ${middlePills}
-        ${categoryPill("trash", t("回收站", "Trash"), "trash")}
-        <button type="button" class="cat-add" data-action="category-new" aria-label="${t("新增分类", "Add category")}" title="${t("新增分类", "Add category")}">${icon("plus")}</button>
-        ${renamableCat ? `<span class="cat-manage">${button(t("重命名", "Rename"), "category-rename", "ghost")}${customCat ? button(t("删除", "Delete"), "category-delete", "ghost danger") : ""}</span>` : ""}
+        ${categoryStripMarkup()}
       </nav>
     </div>
   </header>`;
@@ -1280,8 +1331,8 @@ function shell() {
   </main>`;
   const importMenu = app.querySelector(".browser-import");
   if (importMenu) mountBrowserImport(importMenu, {
-    t, esc, icon, invoke, modal, run, category, categories,
-    uncategorized: uncategorizedTitle(),
+    t, esc, icon, invoke, modal, run,
+    categoryOptions: () => categoryOptions(category, true),
     async onImported(result) {
       // 导入不离开正在编辑的条目，刷新分类选项前先收集未保存的表单输入。
       if (!editing) {
@@ -1386,6 +1437,7 @@ function renderDetail() {
     ],
     ["notes", t("备注", "Notes"), item.notes],
   ];
+  if (template.id === "rsa") meta.unshift(["item_ref", t("密钥条目 ID", "Key item ID"), item.id]);
   el.innerHTML = `<div class="inspect-layout"><div class="inspect-body">
     <div class="breadcrumbs"><button type="button" data-action="return-to-list">← ${esc(categoryTitle())}</button><i>//</i><strong>${esc(t(...template.label))}</strong></div>
     <div class="entry-hero">
@@ -1423,6 +1475,14 @@ function fieldCard(f, template) {
   return `<div class="field-card"><div><span class="field-label">${esc(title)}</span>
     <p class="field-value ${secret ? "masked-value" : ""}" id="value-${esc(f.id)}">${secret ? "••••••••••••" : f.value != null ? esc(f.value) : "—"}</p></div>
     <div class="field-tools">${secret ? `<button type="button" class="icon-button" data-reveal="${esc(f.id)}" title="${reveal}" aria-label="${reveal}" aria-pressed="false">${icon("eye")}</button>` : ""}${present ? copyButton(f.id, title) : ""}</div></div>`;
+}
+
+function categoryOptions(value, allowNew = false) {
+  const options = categories.map((c) =>
+    `<option value="${esc(c.id)}" ${value === c.id ? "selected" : ""}>${esc(c.name)}</option>`,
+  );
+  if (allowNew) options.push(`<option value="new" ${value === "new" ? "selected" : ""}>${t("新建分类…", "New category…")}</option>`);
+  return `<option value="">${esc(uncategorizedTitle())}</option>${options.join("")}`;
 }
 
 function editor(el) {
@@ -1492,7 +1552,7 @@ function editor(el) {
       ${template.id === "custom" ? button(icon("plus") + t("添加字段", "Add field"), "add-field", "add-field") : ""}
       <details class="extra-info" ${item.alias || item.category || item.notes || item.expires != null ? "open" : ""}><summary>${icon("right")}${t("附加信息", "Additional information")}</summary>
         <div class="extra-fields">${input(t("别名", "Alias"), "alias", "text", item.alias || "")}
-          <label>${t("分类", "Category")}<select name="category"><option value="">${esc(uncategorizedTitle())}</option>${categories.map((c) => `<option value="${esc(c.id)}" ${item.category === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>
+          <label>${t("分类", "Category")}<select name="category">${categoryOptions(item.category)}</select></label>
           ${input(t("到期时间（本机时区）", "Expiration (local time)"), "expires", "datetime-local", localDate(item.expires))}
           <label class="wide">${t("备注", "Notes")}<textarea name="notes" rows="3">\n${esc(item.notes || "")}</textarea></label></div>
       </details><p id="edit-error" class="error" role="alert"></p>
@@ -2169,6 +2229,11 @@ const actions = {
       editTemplate = null;
       templateQuery = "";
       dirty = false;
+      if (selected) {
+        selected = items.some((item) => item.id === selected.id)
+          ? await invoke("detail", { id: selected.id })
+          : null;
+      }
       render();
     }),
   "add-field": async () => {
@@ -2659,23 +2724,7 @@ app.addEventListener("input", (e) => {
   if (e.target.id === "search") {
     query = e.target.value;
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(
-      () =>
-        run(async () => {
-          await load();
-          const countNode = document.querySelector("#item-count");
-          if (countNode)
-            countNode.textContent = String(items.length).padStart(2, "0");
-          const gridNode = document.querySelector("#grid-pane");
-          if (gridNode) {
-            gridNode.innerHTML = gridPaneMarkup();
-            mountTerrains(gridNode);
-          }
-          const listNode = document.querySelector("#items");
-          if (listNode) listNode.innerHTML = listMarkup();
-        }),
-      150,
-    );
+    searchTimer = setTimeout(() => run(refreshVaultList), 150);
   }
 });
 
@@ -2882,8 +2931,10 @@ function bindForms() {
               "无法打开本地数据。请重试，或从“更多选项”恢复备份。",
               "Could not open local data. Try again or restore a backup from More options.",
             );
-        } else if (node && form.isConnected) node.textContent = String(e);
-        else error(e);
+        } else if (node && form.isConnected) {
+          node.textContent = e.message || String(e);
+          node.scrollIntoView({ block: "nearest" });
+        } else error(e);
       } finally {
         if (hello && panel?.isConnected) panel.inert = false;
         if (submit?.isConnected) {
@@ -2996,27 +3047,14 @@ async function start() {
       ),
     );
   });
-  await window.__TAURI__.event.listen("changed", () => {
-    syncFailed = false;
+  await window.__TAURI__.event.listen("changed", ({ payload }) => {
+    if (!payload?.local) syncFailed = false;
     const node = document.querySelector("#vault-state");
     if (node) node.innerHTML = syncFooter();
     if (!status.unlocked || view !== "vault") return;
     run(async () => {
-      await load();
-      if (view !== "vault") return;
-      if (isCreating()) return;
-      const countNode = document.querySelector("#item-count");
-      if (countNode)
-        countNode.textContent = String(items.length).padStart(2, "0");
-      const gridNode = document.querySelector("#grid-pane");
-      if (gridNode) {
-        gridNode.innerHTML = gridPaneMarkup();
-        mountTerrains(gridNode);
-      }
-      const list = document.querySelector("#items");
-      if (list) list.innerHTML = listMarkup();
-      // 后台更新只刷新可见内容；即使编辑表单尚未改动，也保留用户当前输入。
-      if (editing) return;
+      await refreshVaultList();
+      if (view !== "vault" || editing) return;
       if (selected) {
         const id = selected.id;
         selected = items.some((item) => item.id === id)

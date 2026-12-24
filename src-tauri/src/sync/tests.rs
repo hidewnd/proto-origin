@@ -41,6 +41,121 @@ fn device_keys_signatures_and_sealed_delivery() {
 }
 
 #[test]
+fn incoming_move_cannot_silently_expand_a_local_category_grant() -> Result<()> {
+    use crate::grants::{
+        self,
+        demand::{Session, Source},
+    };
+    let temp = tempfile::tempdir()?;
+    let mut peer = Vault::prepare("sync-grant-fixture")?.finish(temp.path())?;
+    let mut v = Vault::join(
+        &temp.path().join("receiver"),
+        peer.pair_material()?,
+        "receiver-password",
+    )?;
+    peer.set_meta_value("relay_url", "https://example.invalid")?;
+    let category = peer.command("category_save", &json!({"name":"Scoped"}))?["id"].clone();
+    let saved = peer.command(
+        "save",
+        &json!({"item":{"kind":"token","name":"Before",
+        "fields":[{"id":"token","label":"Token","mode":"secret","value":"fixture"}]}}),
+    )?;
+    let id = saved["id"].as_str().unwrap();
+    // 使用发送端真正入队的记录，只模拟中继分配版本和分页。
+    let page = |peer: &Vault, version: i64| -> Result<Vec<RemoteRecord>> {
+        let mut stmt = peer
+            .conn
+            .prepare("SELECT record_id,body FROM pending ORDER BY seq")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RemoteRecord {
+                id: row.get(0)?,
+                body: row.get(1)?,
+                version,
+                source: "peer".into(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    v.apply_remote(&page(&peer, 1)?, "page-1")?;
+    peer.conn.execute("DELETE FROM pending", [])?;
+    let mut draft = v.command("detail", &json!({"id":id,"edit":true}))?;
+    draft["notes"] = json!("local edit");
+    let grant = grants::command(
+        &mut v,
+        "mcp_issue",
+        &json!({
+            "type_scope":{"token":["name"]},"categories":[category],"minutes":10
+        }),
+    )?;
+    grants::command(
+        &mut peer,
+        "mcp_policy_save",
+        &json!({"on_demand":{"enabled":true,"allow_organize":true}}),
+    )?;
+    Session::default().prepare(
+        &mut peer,
+        Source::Client("Codex"),
+        "",
+        "update_item_metadata",
+        &json!({"item_ref":id,"category":category,"name":"After"}),
+        vault::now(),
+        temp.path(),
+        None,
+    )?;
+    peer.command("category_save", &json!({"id":category,"name":"Renamed"}))?;
+    v.apply_remote(&page(&peer, 2)?, "page-2")?;
+    assert_eq!(v.item(id)?.category, None);
+    assert_eq!(
+        v.category_name(category.as_str().unwrap())?.as_deref(),
+        Some("Renamed")
+    );
+    assert_eq!(v.meta_opt("cursor")?.as_deref(), Some("page-2"));
+    let visible = grants::access(
+        &mut v,
+        grant["token"].as_str().unwrap(),
+        "list_authorized_items",
+        &json!({}),
+        vault::now(),
+    )?;
+    assert_eq!(visible["items"], json!([]));
+    let conflicts = conflicts::command(&mut v, "conflicts", &json!({}))?;
+    assert_eq!(conflicts.as_array().unwrap().len(), 1);
+    assert_eq!(conflicts[0]["remote"]["category"], category);
+    assert_eq!(conflicts[0]["grant_conflict"], true);
+    let accept = json!({"id":id,"choice":"remote"});
+    assert_eq!(
+        conflicts::command(&mut v, "resolve", &accept)
+            .unwrap_err()
+            .to_string(),
+        "CATEGORY_GRANT_CONFLICT"
+    );
+    grants::command(&mut v, "mcp_pause", &json!({"id":grant["id"]}))?;
+    assert_eq!(
+        conflicts::command(
+            &mut v,
+            "resolve",
+            &json!({"id":id,"choice":"merge","fields":{"category":"remote"}})
+        )
+        .unwrap_err()
+        .to_string(),
+        "CATEGORY_GRANT_CONFLICT"
+    );
+    grants::command(&mut v, "mcp_revoke", &json!({"id":grant["id"]}))?;
+    conflicts::command(&mut v, "resolve", &accept)?;
+    assert_eq!(v.item(id)?.category.as_deref(), category.as_str());
+    v.command("save", &json!({"item":draft}))?;
+    let saved = v.item(id)?;
+    assert_eq!(saved.category.as_deref(), category.as_str());
+    assert_eq!(saved.name, "After");
+    assert_eq!(saved.notes.as_deref(), Some("local edit"));
+    assert_eq!(
+        conflicts::command(&mut v, "conflicts", &json!({}))?,
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
 fn reconciliation_conflicts_mask_merge_and_explicit_discard() {
     let temp = tempfile::tempdir().unwrap();
     let creation = Vault::prepare("test password").unwrap();

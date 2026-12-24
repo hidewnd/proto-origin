@@ -100,6 +100,26 @@ fn diff_fields(local: Option<&Value>, remote: Option<&Value>) -> Vec<String> {
     }
     diffs
 }
+fn expands_grant(v: &Vault, local: Option<&Value>, next: Option<&Value>) -> Result<bool> {
+    let (Some(local), Some(next)) = (local, next) else {
+        return Ok(false);
+    };
+    if local["type"] != "item"
+        || next["type"] != "item"
+        || local["data"]["category"] == next["data"]["category"]
+    {
+        return Ok(false);
+    }
+    crate::grants::category_move_expands_grants(
+        &v.conn,
+        &v.key,
+        &v.id,
+        local["data"]["category"].as_str(),
+        &serde_json::from_value(next["data"].clone())?,
+        vault::now(),
+    )
+}
+
 pub(super) fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value> {
     if action == "conflicts" {
         let ids = {
@@ -115,8 +135,9 @@ pub(super) fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value
             let l = local(v, &id)?;
             let kind = l.as_ref().or(r.as_ref()).context("冲突记录缺失")?["type"].clone();
             let diff = diff_fields(l.as_ref(), r.as_ref());
+            let grant_conflict = expands_grant(v, l.as_ref(), r.as_ref())?;
             result.push(
-                json!({"id":id,"kind":kind,"local":masked(l),"remote":masked(r),"source":source,"diff":diff}),
+                json!({"id":id,"kind":kind,"local":masked(l),"remote":masked(r),"source":source,"diff":diff,"grant_conflict":grant_conflict}),
             );
         }
         return Ok(json!(result));
@@ -191,6 +212,10 @@ pub(super) fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value
         || r.as_ref().is_some_and(|r| r["type"] == "deleted");
     if permanently_deleted && !chosen.as_ref().is_some_and(|r| r["type"] == "deleted") {
         bail!("条目已彻底移除，请选择删除标记以完成同步");
+    }
+    // 审查冲突期间授权可能变化，按最终选择的字段重新核对，保留本机分类仍可合并。
+    if expands_grant(v, l.as_ref(), chosen.as_ref())? {
+        bail!("CATEGORY_GRANT_CONFLICT");
     }
     let body = if let Some(record) = chosen.as_mut() {
         record["data"]["id"] = json!(id);

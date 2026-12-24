@@ -357,7 +357,7 @@ export function renderDemandSettings({
         ${switchRow(
           "allow_organize",
           t("允许受信任客户端整理元数据", "Allow trusted clients to organize metadata"),
-          t("启用后，已信任程序可直接新建/重命名分类、修改条目标题、别名与所属分类，不涉及删除或修改密文字段。", "Lets trusted programs create/rename categories and update item names, aliases, or categories without deleting items or touching secret fields."),
+          t("受信任程序可直接新建或重命名分类、修改条目标题、别名和分类，不能删除条目或修改密文字段。分类可见时，获准的无筛选查询还会列出所有可见分类（含空分类）。", "Trusted programs can create or rename categories and update item names, aliases and categories. They cannot delete items or edit secrets. Approved searches without filters also list all visible categories, including empty ones."),
           p.allow_organize,
         )}
 
