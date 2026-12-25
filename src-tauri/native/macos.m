@@ -120,6 +120,206 @@ static LAContext *embeddedTouchIdContext = nil;
 static LAAuthenticationView *embeddedTouchIdView = nil;
 static uint64_t embeddedTouchIdToken = 0;
 
+static __weak NSWindow *poPopupWindow = nil;
+static __weak NSWindow *poMainWindow = nil;
+static NSRunningApplication *poPopupPreviousApp = nil;
+static id poPopupResignObserver = nil;
+static id poMainKeyObserver = nil;
+static uint64_t poPopupToken = 0;
+
+static void clearPopupResignObserverOnMain(void) {
+    if (poPopupResignObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:poPopupResignObserver];
+        poPopupResignObserver = nil;
+    }
+}
+
+static void orderOutPopupImmediatelyOnMain(NSWindow *popupWindow) {
+    poPopupToken += 1;
+    clearPopupResignObserverOnMain();
+    poPopupPreviousApp = nil;
+    NSWindow *target = popupWindow ?: poPopupWindow;
+    if (target) {
+        target.alphaValue = 1.0;
+        target.ignoresMouseEvents = NO;
+        [target orderOut:nil];
+    }
+}
+
+static NSRect fittedPopupFrameOnMain(NSWindow *popupWindow, double width, double height, bool reposition) {
+    NSPoint mouse = [NSEvent mouseLocation];
+    NSScreen *screen = nil;
+    if (reposition || !popupWindow.isVisible) {
+        for (NSScreen *candidate in NSScreen.screens) {
+            if (NSPointInRect(mouse, candidate.frame)) {
+                screen = candidate;
+                break;
+            }
+        }
+    }
+    if (!screen) {
+        screen = popupWindow.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    }
+    if (!screen) {
+        NSRect content = NSMakeRect(0, 0, MAX(460.0, width), MAX(320.0, height));
+        return NSIntegralRect([popupWindow frameRectForContentRect:content]);
+    }
+    NSRect visible = screen.visibleFrame;
+    CGFloat maxW = MAX(460.0, visible.size.width - 48.0);
+    CGFloat maxH = MAX(320.0, visible.size.height - 64.0);
+    CGFloat contentW = MIN(MAX(460.0, width), maxW);
+    CGFloat contentH = MIN(MAX(260.0, height), maxH);
+    NSRect frame = [popupWindow frameRectForContentRect:NSMakeRect(0, 0, contentW, contentH)];
+    if (reposition || !popupWindow.isVisible) {
+        frame.origin.x = NSMidX(visible) - frame.size.width * 0.5;
+        frame.origin.y = visible.origin.y + visible.size.height * 0.54 - frame.size.height * 0.5;
+    } else {
+        // 展开或收起内容时保持顶部与水平中心锚定，避免窗口跳离指针。
+        NSRect current = popupWindow.frame;
+        frame.origin.x = NSMidX(current) - frame.size.width * 0.5;
+        frame.origin.y = NSMaxY(current) - frame.size.height;
+    }
+    CGFloat minX = NSMinX(visible) + 12.0;
+    CGFloat maxX = NSMaxX(visible) - frame.size.width - 12.0;
+    CGFloat minY = NSMinY(visible) + 12.0;
+    CGFloat maxY = NSMaxY(visible) - frame.size.height - 12.0;
+    if (maxX >= minX) frame.origin.x = MIN(MAX(frame.origin.x, minX), maxX);
+    else frame.origin.x = visible.origin.x + (visible.size.width - frame.size.width) * 0.5;
+    if (maxY >= minY) frame.origin.y = MIN(MAX(frame.origin.y, minY), maxY);
+    else frame.origin.y = visible.origin.y + (visible.size.height - frame.size.height) * 0.5;
+    return NSIntegralRect(frame);
+}
+
+bool po_main_window_is_foreground(NSWindow *mainWindow) {
+    __block BOOL foreground = NO;
+    onMain(^{
+        if (!mainWindow) return;
+        BOOL popupVisible = poPopupWindow && [poPopupWindow isVisible];
+        foreground = !popupVisible
+            && [NSApp isActive]
+            && ![NSApp isHidden]
+            && [mainWindow isVisible]
+            && ![mainWindow isMiniaturized]
+            && ([mainWindow isKeyWindow] || [mainWindow isMainWindow]);
+    });
+    return foreground;
+}
+
+void po_clear_popup_return_app(void) {
+    onMain(^{
+        poPopupPreviousApp = nil;
+    });
+}
+
+void po_present_popup_window(NSWindow *popupWindow, NSWindow *mainWindow, double width, double height, bool reposition) {
+    onMain(^{
+        if (!popupWindow) return;
+        poPopupToken += 1;
+        clearPopupResignObserverOnMain();
+        poPopupWindow = popupWindow;
+        if (mainWindow) poMainWindow = mainWindow;
+        BOOL wasActive = [NSApp isActive];
+        if (!wasActive) {
+            NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+            if (front && ![front isEqual:NSRunningApplication.currentApplication]) {
+                poPopupPreviousApp = front;
+            } else {
+                poPopupPreviousApp = nil;
+            }
+        }
+        // Cmd+H 后先让主窗口退出恢复队列，再解除应用隐藏，避免审批窗可见却无法接收点击。
+        if ([NSApp isHidden]) {
+            [mainWindow orderOut:nil];
+            [NSApp unhideWithoutActivation];
+        }
+        popupWindow.level = NSFloatingWindowLevel;
+        popupWindow.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace
+            | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        popupWindow.hidesOnDeactivate = NO;
+        popupWindow.alphaValue = 1.0;
+        popupWindow.ignoresMouseEvents = NO;
+        NSRect frame = fittedPopupFrameOnMain(popupWindow, width, height, reposition);
+        [popupWindow setFrame:frame display:YES animate:NO];
+        if ([popupWindow canBecomeMainWindow]) {
+            [popupWindow makeMainWindow];
+        }
+        [popupWindow makeKeyAndOrderFront:nil];
+        [popupWindow orderFrontRegardless];
+        if (!wasActive) {
+            // 不带 NSApplicationActivateAllWindows，只将设为 main/key 的独立审批窗带到前台。
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [[NSRunningApplication currentApplication]
+                activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+        }
+    });
+}
+
+void po_resize_popup_window(NSWindow *popupWindow, double width, double height) {
+    onMain(^{
+        if (!popupWindow || !popupWindow.isVisible) return;
+        NSRect frame = fittedPopupFrameOnMain(popupWindow, width, height, false);
+        [popupWindow setFrame:frame display:YES animate:NO];
+    });
+}
+
+void po_hide_popup_window(NSWindow *popupWindow, NSWindow *mainWindow) {
+    onMain(^{
+        poPopupToken += 1;
+        uint64_t token = poPopupToken;
+        clearPopupResignObserverOnMain();
+        NSRunningApplication *prev = poPopupPreviousApp;
+        poPopupPreviousApp = nil;
+        NSWindow *target = popupWindow ?: poPopupWindow;
+        NSWindow *main = mainWindow ?: poMainWindow;
+        BOOL mainVisibleInBackground = main && [main isVisible] && ![main isMiniaturized];
+        BOOL shouldRestorePrev = prev
+            && !prev.terminated
+            && ![prev isEqual:NSRunningApplication.currentApplication];
+        if (target && shouldRestorePrev && [NSApp isActive] && mainVisibleInBackground) {
+            // 先视觉隐藏但不立即 orderOut，避免 AppKit 在当前进程失活前把主窗口提为 key。
+            target.alphaValue = 0.0;
+            target.ignoresMouseEvents = YES;
+            __weak NSWindow *weakTarget = target;
+            void (^finishOrderOut)(void) = ^{
+                if (poPopupToken != token) return;
+                clearPopupResignObserverOnMain();
+                NSWindow *win = weakTarget;
+                if (win) {
+                    [win orderOut:nil];
+                    win.alphaValue = 1.0;
+                    win.ignoresMouseEvents = NO;
+                }
+            };
+            poPopupResignObserver = [NSNotificationCenter.defaultCenter
+                addObserverForName:NSApplicationDidResignActiveNotification
+                            object:NSApp
+                             queue:NSOperationQueue.mainQueue
+                        usingBlock:^(__unused NSNotification *n) {
+                            finishOrderOut();
+                        }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), finishOrderOut);
+            if (@available(macOS 14.0, *)) {
+                [NSApp yieldActivationToApplication:prev];
+            }
+            [prev activateWithOptions:0];
+        } else {
+            if (target) {
+                target.alphaValue = 1.0;
+                target.ignoresMouseEvents = NO;
+                [target orderOut:nil];
+            }
+            if (shouldRestorePrev && [NSApp isActive]) {
+                if (@available(macOS 14.0, *)) {
+                    [NSApp yieldActivationToApplication:prev];
+                }
+                [prev activateWithOptions:0];
+            }
+        }
+    });
+}
+
 static void stopEmbeddedTouchIdOnMain(void) {
     embeddedTouchIdToken += 1;
     if (embeddedTouchIdView) {
@@ -149,11 +349,29 @@ static void positionEmbeddedTouchId(NSWindow *window, LAAuthenticationView *view
 }
 
 void po_watch_session(NSWindow *window, void *owner, POLockCallback callback) {
+    onMain(^{
+        poMainWindow = window;
+        if (poMainKeyObserver) {
+            [NSNotificationCenter.defaultCenter removeObserver:poMainKeyObserver];
+            poMainKeyObserver = nil;
+        }
+        if (window) {
+            poMainKeyObserver = [NSNotificationCenter.defaultCenter
+                addObserverForName:NSWindowDidBecomeKeyNotification
+                            object:window
+                             queue:NSOperationQueue.mainQueue
+                        usingBlock:^(__unused NSNotification *n) {
+                            // 用户主动切回主窗口后，关闭审批窗不应再跳转回原前台应用。
+                            poPopupPreviousApp = nil;
+                        }];
+        }
+    });
     // 系统先发锁屏通知，再经主队列显示锁屏界面。即使没人操作窗口也须锁库。
     void (^lock)(NSNotification *) = ^(__unused NSNotification *n){
         // 睡眠时 WebKit 可被挂起，先从原生窗口遮住内容，等前端清除表单后再显示。
         onMain(^{
             stopEmbeddedTouchIdOnMain();
+            orderOutPopupImmediatelyOnMain(nil);
             window.contentView.hidden = YES;
         });
         callback(owner);

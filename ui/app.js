@@ -429,7 +429,15 @@ function modal(title, body, buttons) {
   return d;
 }
 
-const showApproval = approvalPresenter({invoke, t, esc, modal, error, unlocked: () => status.unlocked});
+const showApproval = approvalPresenter({
+  invoke,
+  t,
+  esc,
+  modal,
+  error,
+  unlocked: () => status.unlocked,
+  onPresented: () => invoke("approval_window_hide").catch(() => {}),
+});
 
 const updates = {
   available: null,
@@ -3029,6 +3037,7 @@ async function start() {
       .catch(error);
   });
   await window.__TAURI__.event.listen("mcp-approval", () => showApproval());
+  await window.__TAURI__.event.listen("mcp-approval-updated", () => showApproval.sync());
   await window.__TAURI__.event.listen("mcp-phone-unavailable", () => {
     if (status.unlocked) toast(t("手机联动不可用，请在桌面审批", "Phone unavailable. Review on this desktop."));
   });

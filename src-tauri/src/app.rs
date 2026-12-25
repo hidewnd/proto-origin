@@ -16,6 +16,7 @@ use tauri::{
 };
 
 fn show_main_window(app: &AppHandle) {
+    native::clear_popup_return_app();
     if let Some(window) = app.get_webview_window("main") {
         if let Err(error) = window
             .unminimize()
@@ -25,6 +26,74 @@ fn show_main_window(app: &AppHandle) {
             eprintln!("ProtoOrigin: could not show main window: {error}");
         }
     }
+}
+
+fn approval_window_title(english: bool) -> &'static str {
+    if english {
+        "ProtoOrigin · Approval"
+    } else {
+        "协议源石 · 授权确认"
+    }
+}
+
+fn hide_approval_window(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(popup) = handle.get_webview_window("approval") {
+            let main = handle.get_webview_window("main");
+            if let Err(error) = native::hide_popup_window(&popup, main.as_ref()) {
+                eprintln!("ProtoOrigin: could not hide approval window: {error}");
+            }
+        }
+    });
+}
+
+fn present_approval_request(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let main = handle.get_webview_window("main");
+        if main.as_ref().is_some_and(native::main_window_is_foreground) {
+            if let Some(popup) = handle.get_webview_window("approval") {
+                if popup.is_visible().unwrap_or(false) {
+                    let _ = native::hide_popup_window(&popup, main.as_ref());
+                }
+            }
+            let _ = handle.emit_to("main", "mcp-approval", ());
+            return;
+        }
+        if handle.get_webview_window("approval").is_some() {
+            let _ = handle.emit_to("approval", "mcp-approval", ());
+            return;
+        }
+        let runtime = handle.state::<Runtime>();
+        let english = guard(&runtime.engine)
+            .map(|e| e.prefers_english())
+            .unwrap_or(false);
+        let builder = tauri::WebviewWindowBuilder::new(
+            &handle,
+            "approval",
+            tauri::WebviewUrl::App("approval.html".into()),
+        )
+        .title(approval_window_title(english))
+        .inner_size(660.0, 520.0)
+        .min_inner_size(460.0, 320.0)
+        .resizable(true)
+        .minimizable(false)
+        .maximizable(false)
+        .always_on_top(true)
+        .visible(false)
+        .focused(false)
+        .incognito(true);
+        #[cfg(windows)]
+        let builder = builder
+            .skip_taskbar(true)
+            .data_directory(runtime.root.join("webview"));
+        if let Err(error) = builder.build() {
+            eprintln!("ProtoOrigin: could not create approval window: {error}");
+            show_main_window(&handle);
+            let _ = handle.emit_to("main", "mcp-approval", ());
+        }
+    });
 }
 
 fn tray_menu(app: &AppHandle, english: bool) -> Result<Menu<tauri::Wry>> {
@@ -80,6 +149,8 @@ pub(crate) fn refresh_update_tray(app: &AppHandle) {
 }
 
 struct Runtime {
+    #[cfg(windows)]
+    root: std::path::PathBuf,
     engine: Arc<Mutex<Engine>>,
     sync: Arc<SyncService>,
     wake: SyncSender<()>,
@@ -92,6 +163,7 @@ fn guard(engine: &Mutex<Engine>) -> Result<MutexGuard<'_, Engine>> {
 }
 
 fn lock_session(app: &AppHandle, engine: &Mutex<Engine>) {
+    hide_approval_window(app);
     let result = guard(engine).and_then(|mut e| e.lock());
     let _ = app.emit("locked", ());
     if result.is_err() {
@@ -184,15 +256,54 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
         let mut state = guard(&runtime.engine)?;
         if state.needs_lock() {
             state.lock()?;
+            drop(state);
+            hide_approval_window(app);
             let _ = app.emit("locked", ());
+            let state = guard(&runtime.engine)?;
+            state.generation
+        } else {
+            state.generation
         }
-        state.generation
     };
     let result = match action {
         "locked_view_ready" => {
             let locked = guard(&runtime.engine)?.vault.is_none();
             if locked {
                 native::show_locked_view(&app.get_webview_window("main").context("主窗口未创建")?)?;
+            }
+            Value::Null
+        }
+        "approval_window_show" => {
+            let (unlocked, english) = {
+                let state = guard(&runtime.engine)?;
+                (state.vault.is_some(), state.prefers_english())
+            };
+            let main = app.get_webview_window("main");
+            if let Some(popup) = app.get_webview_window("approval") {
+                if !unlocked {
+                    native::hide_popup_window(&popup, main.as_ref())?;
+                } else {
+                    let _ = popup.set_title(approval_window_title(english));
+                    let width = args["width"].as_f64().unwrap_or(660.0);
+                    let height = args["height"].as_f64().unwrap_or(520.0);
+                    let reposition = args["reposition"].as_bool().unwrap_or(false);
+                    native::present_popup_window(&popup, main.as_ref(), width, height, reposition)?;
+                }
+            }
+            Value::Null
+        }
+        "approval_window_resize" => {
+            if let Some(popup) = app.get_webview_window("approval") {
+                let width = args["width"].as_f64().unwrap_or(660.0);
+                let height = args["height"].as_f64().unwrap_or(520.0);
+                native::resize_popup_window(&popup, width, height)?;
+            }
+            Value::Null
+        }
+        "approval_window_hide" => {
+            if let Some(popup) = app.get_webview_window("approval") {
+                let main = app.get_webview_window("main");
+                native::hide_popup_window(&popup, main.as_ref())?;
             }
             Value::Null
         }
@@ -498,6 +609,7 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
     };
     if action == "lock" {
         native::touch_id_embed_stop();
+        hide_approval_window(app);
         let _ = app.emit("locked", ());
     }
     if action == "unlock" {
@@ -505,6 +617,15 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
     }
     if action == "sync_unbind" {
         let _ = app.emit("changed", ());
+    }
+    if matches!(action, "mcp_decide" | "mcp_withdraw")
+        || (action == "mcp_policy_save"
+            && (args.get("on_demand").is_some() || args.get("forward").is_some()))
+    {
+        let _ = app.emit("mcp-approval-updated", ());
+    }
+    if action == "preferences" {
+        let _ = app.emit("preferences-changed", ());
     }
     let wake_sync = match action {
         "save" | "category_save" => result["changed"] == true,
@@ -552,6 +673,9 @@ async fn dispatch(
             | "mcp_copy_token"
             | "copy_mcp_config"
             | "locked_view_ready"
+            | "approval_window_show"
+            | "approval_window_resize"
+            | "approval_window_hide"
             | "touch_id_embed_start"
             | "touch_id_embed_frame"
             | "touch_id_embed_stop"
@@ -689,6 +813,7 @@ pub fn run() {
                         };
                         let prepared = state.prepare_client_access(source, token, tool, args);
                         if was_open && state.vault.is_none() {
+                            hide_approval_window(&events);
                             let _ = events.emit("locked", ());
                         }
                         let plan = prepared?;
@@ -723,8 +848,7 @@ pub fn run() {
                     match plan {
                         crate::grants::AccessPlan::Ready(val) => {
                             if val.get("sync_seconds").is_some() {
-                                show_main_window(&events);
-                                events.emit("mcp-approval", ())?;
+                                present_approval_request(&events);
                             }
                             Ok(val)
                         }
@@ -779,6 +903,7 @@ pub fn run() {
                 if state.needs_lock() {
                     let result = state.lock();
                     drop(state);
+                    hide_approval_window(&handle);
                     let _ = handle.emit("locked", ());
                     if result.is_err() {
                         eprintln!("ProtoOrigin: idle lock persistence failed");
@@ -786,6 +911,8 @@ pub fn run() {
                 }
             });
             app.manage(Runtime {
+                #[cfg(windows)]
+                root,
                 engine,
                 sync,
                 wake,
@@ -802,6 +929,14 @@ pub fn run() {
                     if let Err(error) = window.hide() {
                         eprintln!("ProtoOrigin: could not hide main window: {error}");
                     }
+                }
+            } else if window.label() == "approval" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window
+                        .app_handle()
+                        .emit_to("approval", "approval-window-dismiss", ());
+                    hide_approval_window(window.app_handle());
                 }
             }
         })

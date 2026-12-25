@@ -48,6 +48,17 @@ extern "C" {
         dark: bool,
     );
     fn po_touch_id_embed_stop();
+    fn po_main_window_is_foreground(main_window: *mut c_void) -> bool;
+    fn po_clear_popup_return_app();
+    fn po_present_popup_window(
+        popup_window: *mut c_void,
+        main_window: *mut c_void,
+        width: f64,
+        height: f64,
+        reposition: bool,
+    );
+    fn po_resize_popup_window(popup_window: *mut c_void, width: f64, height: f64);
+    fn po_hide_popup_window(popup_window: *mut c_void, main_window: *mut c_void);
 }
 
 fn key_query(account: &str) -> Result<(CString, CString)> {
@@ -186,6 +197,52 @@ pub(crate) fn touch_id_embed_frame(
 
 pub(crate) fn touch_id_embed_stop() {
     unsafe { po_touch_id_embed_stop() };
+}
+
+pub(crate) fn main_window_is_foreground(main: &tauri::WebviewWindow) -> bool {
+    main.ns_window()
+        .is_ok_and(|ns| unsafe { po_main_window_is_foreground(ns) })
+}
+
+pub(crate) fn clear_popup_return_app() {
+    unsafe { po_clear_popup_return_app() };
+}
+
+pub(crate) fn present_popup_window(
+    popup: &tauri::WebviewWindow,
+    main: Option<&tauri::WebviewWindow>,
+    width: f64,
+    height: f64,
+    reposition: bool,
+) -> Result<()> {
+    let popup_ns = popup.ns_window()?;
+    let main_ns = main
+        .and_then(|w| w.ns_window().ok())
+        .unwrap_or(std::ptr::null_mut());
+    unsafe { po_present_popup_window(popup_ns, main_ns, width, height, reposition) };
+    Ok(())
+}
+
+pub(crate) fn resize_popup_window(
+    popup: &tauri::WebviewWindow,
+    width: f64,
+    height: f64,
+) -> Result<()> {
+    let popup_ns = popup.ns_window()?;
+    unsafe { po_resize_popup_window(popup_ns, width, height) };
+    Ok(())
+}
+
+pub(crate) fn hide_popup_window(
+    popup: &tauri::WebviewWindow,
+    main: Option<&tauri::WebviewWindow>,
+) -> Result<()> {
+    let popup_ns = popup.ns_window()?;
+    let main_ns = main
+        .and_then(|w| w.ns_window().ok())
+        .unwrap_or(std::ptr::null_mut());
+    unsafe { po_hide_popup_window(popup_ns, main_ns) };
+    Ok(())
 }
 
 fn hardware_uuid() -> Result<String> {

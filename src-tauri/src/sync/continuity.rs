@@ -200,7 +200,7 @@ impl SyncService {
                 vault::now(),
             )?;
             drop(state);
-            app.emit("mcp-approval", ())?;
+            app.emit("mcp-approval-updated", ())?;
             break;
         }
         send(

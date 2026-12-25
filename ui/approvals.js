@@ -381,7 +381,7 @@ function renderRequestPreview(req, { t, esc }) {
   };
 }
 
-function wirePreviewControls(dialog, codeBlocks, t) {
+function wirePreviewControls(dialog, codeBlocks, t, onResize) {
   dialog.querySelectorAll("[data-cmd-panel]").forEach((panel) => {
     const idx = Number(panel.dataset.cmdPanel);
     const bodyEl = panel.querySelector(".demand-cmd-body");
@@ -416,6 +416,7 @@ function wirePreviewControls(dialog, codeBlocks, t) {
       expandBtn.setAttribute("aria-pressed", String(next));
       expandBtn.textContent = next ? t("收起", "Collapse") : t("展开", "Expand");
       requestAnimationFrame(syncOverflow);
+      onResize?.(dialog);
     };
 
     wrapBtn.addEventListener("click", () => {
@@ -423,6 +424,7 @@ function wirePreviewControls(dialog, codeBlocks, t) {
       bodyEl.dataset.wrap = String(next);
       wrapBtn.setAttribute("aria-pressed", String(next));
       requestAnimationFrame(syncOverflow);
+      onResize?.(dialog);
     });
     expandBtn.addEventListener("click", toggleExpand);
     if (cueBtn) {
@@ -1431,26 +1433,44 @@ export function renderDemandSettings({
 }
 
 // 监听器属于应用窗口，切换设置页时仍须接收审批。锁库统一销毁窗口里的敏感内容。
-export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
+export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPresented, onResize, onIdle }) {
   let current;
   let checking = false;
   let refreshRequested = false;
-  return async function showApproval(id) {
-    if (!unlocked()) return;
+  let refreshOpenIfClosed = false;
+  async function showApproval(id, { openIfClosed = true } = {}) {
+    if (!unlocked()) {
+      onIdle?.();
+      return;
+    }
+    if (!openIfClosed && !current?.open) return;
     if (checking) {
       refreshRequested = true;
+      refreshOpenIfClosed = refreshOpenIfClosed || openIfClosed;
       return;
     }
     checking = true;
     try {
       const { pending } = await invoke("mcp_approvals");
-      if (!unlocked()) return;
-      if (current?.open) {
-        if (pending.some((r) => r.id === current.dataset.id)) return;
-        current.close();
+      if (!unlocked()) {
+        onIdle?.();
+        return;
       }
-      const req = pending.find((r) => r.id === id) || pending[0];
-      if (!req) return;
+      if (current?.open) {
+        if (pending.some((r) => r.id === current.dataset.id)) {
+          if (openIfClosed) onPresented?.(current, { reposition: false });
+          return;
+        }
+        // 替换失效弹窗前先清空引用，避免 close 回调误触发 onIdle 隐藏独立窗口。
+        const prev = current;
+        current = null;
+        prev.close();
+      }
+      const req = openIfClosed ? (pending.find((r) => r.id === id) || pending[0]) : null;
+      if (!req) {
+        onIdle?.();
+        return;
+      }
       const names = labels(t);
       const minutes = [...new Set([1, 5, 15, 30, 60, req.max_minutes])]
         .filter((m) => m > 0 && m <= req.max_minutes)
@@ -1556,7 +1576,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
       current = d;
       d.dataset.id = req.id;
       d.classList.add("connection-dialog", "demand-dialog");
-      wirePreviewControls(d, preview.codeBlocks, t);
+      wirePreviewControls(d, preview.codeBlocks, t, onResize);
       const input = d.querySelector("[name=minutes]");
       const durErr = d.querySelector("[data-dur-error]");
       if (input) {
@@ -1575,6 +1595,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
           d.querySelectorAll("[data-min]").forEach((b) =>
             b.setAttribute("aria-pressed", String(valid && Number(b.dataset.min) === val)),
           );
+          onResize?.(d);
         };
         input.oninput = syncDuration;
         d.querySelectorAll("[data-min]").forEach(
@@ -1597,22 +1618,34 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
         timerEl.textContent = `${left} s`;
         timerEl.classList.toggle("is-urgent", left <= 15);
         if (left <= 0) d.close();
-        else if (++ticks % 3 === 0) showApproval();
+        else if (++ticks % 3 === 0) showApproval.sync();
       };
       const timer = setInterval(tick, 1000);
       tick();
+      onPresented?.(d, { reposition: true });
       d.addEventListener("close", () => {
         clearInterval(timer);
-        if (current !== d || !unlocked()) return;
+        if (current !== d) return;
         current = null;
+        if (!unlocked()) {
+          onIdle?.();
+          return;
+        }
         invoke("mcp_approvals")
           .then((s) => {
             // 仅关闭窗口时申请仍在“当前授权”中，不在多份待办之间循环弹窗。
-            if (s.pending.some((r) => r.id === req.id)) return;
+            if (s.pending.some((r) => r.id === req.id)) {
+              onIdle?.();
+              return;
+            }
             const next = s.pending[0];
             if (next) showApproval(next.id);
+            else onIdle?.();
           })
-          .catch(error);
+          .catch((e) => {
+            error(e);
+            if (!current?.open) onIdle?.();
+          });
       });
     } catch (e) {
       error(e);
@@ -1620,9 +1653,21 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
       checking = false;
       // 查询期间可能已收到另一份申请，旧快照为空时也需要再次读取。
       if (refreshRequested) {
+        const reopen = refreshOpenIfClosed;
         refreshRequested = false;
-        void showApproval();
+        refreshOpenIfClosed = false;
+        void showApproval(undefined, { openIfClosed: reopen });
       }
     }
+  }
+  showApproval.sync = () => showApproval(undefined, { openIfClosed: false });
+  showApproval.dismiss = () => {
+    if (current?.open) {
+      const prev = current;
+      current = null;
+      prev.close();
+    }
+    onIdle?.();
   };
+  return showApproval;
 }

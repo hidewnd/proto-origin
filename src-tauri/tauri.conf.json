@@ -32,6 +32,16 @@
             "core:event:allow-listen",
             "core:event:allow-unlisten"
           ]
+        },
+        {
+          "identifier": "approval-window",
+          "windows": [
+            "approval"
+          ],
+          "permissions": [
+            "core:event:allow-listen",
+            "core:event:allow-unlisten"
+          ]
         }
       ]
     }

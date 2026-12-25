@@ -3338,6 +3338,10 @@ body.dark .demand-cmd-panel {
   .demand-dialog.is-expanded {
     width: calc(100vw - 24px);
   }
+  .approval-card.demand-dialog,
+  .approval-card.demand-dialog.is-expanded {
+    width: 100%;
+  }
   .demand-kv-grid {
     grid-template-columns: 1fr;
     gap: 3px;
@@ -3345,6 +3349,55 @@ body.dark .demand-cmd-panel {
   .demand-kv-grid dd {
     margin-bottom: 6px;
   }
+}
+
+/* ─── 独立后台审批弹窗窗口 ─── */
+body.approval-window {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--panel);
+  color: var(--ink);
+}
+.approval-shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.approval-card,
+.approval-card.connection-dialog,
+.approval-card.demand-dialog,
+.approval-card.demand-dialog.is-expanded {
+  width: 100%;
+  height: 100%;
+  max-height: 100vh;
+  margin: 0;
+  border: 0;
+  border-top: 3px solid var(--accent);
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--panel);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.approval-card .dialog-close {
+  display: none;
+}
+.approval-card .actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+.approval-card .dialog-foot > .actions:first-child,
+.approval-card .dialog-foot > .error:empty + .actions {
+  margin-top: 0;
 }
 
 /* ─── MCP 受信任客户端 ─── */

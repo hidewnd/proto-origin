@@ -8,10 +8,90 @@ mod macos;
 pub use macos::{secret_delete, secret_get, secret_set};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    touch_id_available, touch_id_embed_frame, touch_id_embed_start, touch_id_embed_stop,
-    touch_id_error_code, touch_id_secret_delete, touch_id_secret_get, touch_id_secret_set,
-    touch_id_verify,
+    clear_popup_return_app, hide_popup_window, main_window_is_foreground, present_popup_window,
+    resize_popup_window, touch_id_available, touch_id_embed_frame, touch_id_embed_start,
+    touch_id_embed_stop, touch_id_error_code, touch_id_secret_delete, touch_id_secret_get,
+    touch_id_secret_set, touch_id_verify,
 };
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn main_window_is_foreground(main: &tauri::WebviewWindow) -> bool {
+    main.is_visible().unwrap_or(false)
+        && !main.is_minimized().unwrap_or(false)
+        && main.is_focused().unwrap_or(false)
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn clear_popup_return_app() {}
+#[cfg(not(target_os = "macos"))]
+fn clamp_popup_logical_size(
+    popup: &tauri::WebviewWindow,
+    width: f64,
+    height: f64,
+) -> (f64, f64, Option<tauri::Monitor>) {
+    let monitor = popup
+        .cursor_position()
+        .ok()
+        .and_then(|pos| popup.monitor_from_point(pos.x, pos.y).ok().flatten())
+        .or_else(|| popup.current_monitor().ok().flatten());
+    if let Some(m) = monitor.as_ref() {
+        let scale = m.scale_factor();
+        let size = m.size().to_logical::<f64>(scale);
+        let max_w = (size.width - 48.0).max(460.0);
+        let max_h = (size.height - 80.0).max(320.0);
+        (width.clamp(460.0, max_w), height.clamp(260.0, max_h), monitor)
+    } else {
+        (width.max(460.0), height.max(260.0), None)
+    }
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn present_popup_window(
+    popup: &tauri::WebviewWindow,
+    _main: Option<&tauri::WebviewWindow>,
+    width: f64,
+    height: f64,
+    reposition: bool,
+) -> Result<()> {
+    let (w, h, monitor) = clamp_popup_logical_size(popup, width, height);
+    let was_visible = popup.is_visible().unwrap_or(false);
+    popup.set_size(tauri::LogicalSize::new(w, h))?;
+    if reposition || !was_visible {
+        if let Some(m) = monitor {
+            let scale = m.scale_factor();
+            let origin = m.position().to_logical::<f64>(scale);
+            let size = m.size().to_logical::<f64>(scale);
+            let x = origin.x + (size.width - w) * 0.5;
+            let y = origin.y + (size.height - h) * 0.44;
+            let _ = popup.set_position(tauri::LogicalPosition::new(x, y));
+        } else {
+            let _ = popup.center();
+        }
+    }
+    popup.set_always_on_top(true)?;
+    popup.unminimize()?;
+    popup.show()?;
+    popup.set_focus()?;
+    Ok(())
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn resize_popup_window(
+    popup: &tauri::WebviewWindow,
+    width: f64,
+    height: f64,
+) -> Result<()> {
+    if !popup.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
+    let (w, h, _) = clamp_popup_logical_size(popup, width, height);
+    popup.set_size(tauri::LogicalSize::new(w, h))?;
+    Ok(())
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn hide_popup_window(
+    popup: &tauri::WebviewWindow,
+    _main: Option<&tauri::WebviewWindow>,
+) -> Result<()> {
+    popup.hide()?;
+    Ok(())
+}
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn touch_id_available() -> bool {
     false
