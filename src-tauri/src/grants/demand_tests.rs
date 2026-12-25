@@ -1899,3 +1899,164 @@ fn disabled_organize_policy_omits_new_key_from_old_format() -> Result<()> {
     assert!(!load_policy(&s.vault)?.on_demand.allow_organize);
     Ok(())
 }
+
+#[test]
+fn desktop_snapshot_includes_structured_details_without_changing_relay_view() -> Result<()> {
+    let mut s = Setup::new()?;
+    command(
+        &mut s.vault,
+        "mcp_policy_save",
+        &json!({
+            "on_demand": {
+                "enabled": true,
+                "ask_metadata": true,
+                "ssh_minutes": 15,
+                "http_minutes": 15,
+                "read_minutes": 5
+            },
+            "forward": {
+                "enabled": true,
+                "allow_ssh": true,
+                "allow_http": true,
+                "allow_unpinned_hosts": true
+            }
+        }),
+    )?;
+    let key_id = s.vault.command(
+        "save",
+        &json!({"item":{"name":"ops-key","kind":"rsa","fields":[
+            {"id":"private_key","label":"Private Key","mode":"secret","value":"PRIVATE-KEY-SENTINEL"}
+        ]}}),
+    )?["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut server =
+        crate::grants::tests::make_server_item("prod-web", "192.0.2.10", "ops", "SSH-PASS-SENTINEL");
+    server["fields"][5]["value"] = json!(key_id);
+    let server_id = s.vault.command("save", &json!({"item":server}))?["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let find_pending = |session: &mut Session, id: &str| -> Value {
+        session.snapshot()["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+
+    // 1. metadata
+    let meta_req = s.call(
+        CODEX,
+        "",
+        "list_authorized_items",
+        json!({"query":"prod","category":"","item_type":"server"}),
+    )?;
+    let meta_id = meta_req["approval_id"].as_str().unwrap();
+    assert!(s.session.view(meta_id).unwrap().get("details").is_none());
+    let meta_details = find_pending(&mut s.session, meta_id)["details"].clone();
+    assert_eq!(meta_details["kind"], "metadata");
+    assert_eq!(meta_details["mode"], "standard");
+    assert_eq!(meta_details["query"], "prod");
+    assert!(meta_details["category"].is_null());
+    assert_eq!(meta_details["item_type"], "server");
+
+    // 2. read_fields
+    let read_req = s.call(CODEX, "", "read_fields", json!({"item_ref":s.id,"field_ids":["service","url"]}))?;
+    let read_id = read_req["approval_id"].as_str().unwrap();
+    assert!(s.session.view(read_id).unwrap().get("details").is_none());
+    let read_details = find_pending(&mut s.session, read_id)["details"].clone();
+    assert_eq!(read_details["kind"], "read_fields");
+    assert_eq!(read_details["item_name"], "integration");
+    assert_eq!(read_details["fields"], json!(["service", "url"]));
+
+    // 3. HTTP
+    let http_req = s.call(
+        CODEX,
+        "",
+        "forward_http",
+        json!({
+            "item_ref": s.id,
+            "method": "POST",
+            "url": "https://qa.invalid/v1/deploy?env=staging&token=QUERY-SECRET",
+            "headers": {"X-Trace": "trace-1"},
+            "body": {"action": "publish", "secret": "BODY-SECRET"}
+        }),
+    )?;
+    let http_id = http_req["approval_id"].as_str().unwrap();
+    assert!(s.session.view(http_id).unwrap().get("details").is_none());
+    let http_details = find_pending(&mut s.session, http_id)["details"].clone();
+    assert_eq!(http_details["kind"], "http");
+    assert_eq!(http_details["method"], "POST");
+    assert_eq!(http_details["origin"], "https://qa.invalid");
+    assert_eq!(http_details["path"], "/v1/deploy");
+    assert_eq!(http_details["headers"], json!(["X-Trace"]));
+    assert_eq!(http_details["body"]["action"], "publish");
+    assert_eq!(http_details["body"]["secret"], "•••");
+    let http_text = http_details.to_string();
+    for secret in ["private-qa-value", "QUERY-SECRET", "BODY-SECRET", "trace-1"] {
+        assert!(!http_text.contains(secret));
+    }
+
+    // 4. SSH 基础查询
+    let ssh_basic = s.call(CODEX, "", "forward_ssh", json!({"item_ref":server_id,"command":"pwd"}))?;
+    let basic_id = ssh_basic["approval_id"].as_str().unwrap();
+    assert!(s.session.view(basic_id).unwrap().get("details").is_none());
+    let basic_details = find_pending(&mut s.session, basic_id)["details"].clone();
+    assert_eq!(basic_details["kind"], "ssh");
+    assert_eq!(basic_details["review"], "none");
+    assert_eq!(basic_details["item_name"], "prod-web");
+    assert_eq!(basic_details["username"], "ops");
+    assert_eq!(basic_details["host"], "192.0.2.10");
+    assert_eq!(basic_details["port"], 22);
+    assert_eq!(basic_details["key_name"], "ops-key");
+    assert_eq!(basic_details["command"], "command -p pwd");
+
+    // 5. SSH 未确认命令（两段式：access_first -> unverified）
+    let script = "python3 - <<'PY'\nprint('hello')\nPY";
+    let ssh_first = s.call(CODEX, "", "forward_ssh", json!({"item_ref":server_id,"command":script}))?;
+    let first_id = ssh_first["approval_id"].as_str().unwrap();
+    let first_details = find_pending(&mut s.session, first_id)["details"].clone();
+    assert_eq!(first_details["review"], "access_first");
+    assert_eq!(first_details["command"], script);
+    s.decide(&ssh_first["approval_id"], 0, "once")?;
+    let ssh_second = s.call(
+        CODEX,
+        "",
+        "forward_ssh",
+        json!({"item_ref":server_id,"command":script,"approval_id":first_id}),
+    )?;
+    let second_id = ssh_second["approval_id"].as_str().unwrap();
+    assert!(s.session.view(second_id).unwrap().get("details").is_none());
+    let second_details = find_pending(&mut s.session, second_id)["details"].clone();
+    assert_eq!(second_details["review"], "unverified");
+    assert_eq!(second_details["command"], script);
+
+    // 6. SSH sudo_password
+    let sudo_first = s.call(
+        CODEX,
+        "",
+        "forward_ssh",
+        json!({"item_ref":server_id,"command":"sudo -u backup id"}),
+    )?;
+    s.decide(&sudo_first["approval_id"], 0, "once")?;
+    let sudo_second = s.call(
+        CODEX,
+        "",
+        "forward_ssh",
+        json!({"item_ref":server_id,"command":"sudo -u backup id","approval_id":sudo_first["approval_id"]}),
+    )?;
+    let sudo_id = sudo_second["approval_id"].as_str().unwrap();
+    let sudo_details = find_pending(&mut s.session, sudo_id)["details"].clone();
+    assert_eq!(sudo_details["review"], "sudo_password");
+    for secret in ["SSH-PASS-SENTINEL", "PRIVATE-KEY-SENTINEL"] {
+        assert!(!sudo_details.to_string().contains(secret));
+        assert!(!second_details.to_string().contains(secret));
+        assert!(!basic_details.to_string().contains(secret));
+    }
+    Ok(())
+}

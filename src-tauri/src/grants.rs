@@ -1070,6 +1070,8 @@ fn resolve_ssh_key(v: &Vault, reference: &str, now: i64) -> Result<Option<Item>>
 struct PreparedSsh {
     job: SshJob,
     summary: String,
+    item_name: String,
+    key_name: Option<String>,
     binding: String,
     key_item: Option<String>,
 }
@@ -1179,6 +1181,7 @@ fn build_ssh_job(
     binding.update(record.as_bytes());
     binding.update([u8::from(g.demand.is_some())]);
     let mut key_label = String::new();
+    let mut key_name = None;
     let mut key_id = None;
     let mut expires = item.expires;
     if let Some(key_item) = key_item {
@@ -1198,6 +1201,7 @@ fn build_ssh_job(
         binding.update(Zeroizing::new(serde_json::to_vec(&key_item)?).as_slice());
         expires = expires.into_iter().chain(key_item.expires).min();
         key_label = format!(" · {}", key_item.name);
+        key_name = Some(key_item.name.clone());
         key_id = Some(key_item.id.clone());
         if item_field_authorized(g, &key_item, "passphrase").is_some() {
             passphrase = v
@@ -1239,6 +1243,8 @@ fn build_ssh_job(
     );
     Ok(PreparedSsh {
         summary,
+        item_name: item.name.clone(),
+        key_name,
         binding: hex::encode(binding.finalize()),
         key_item: key_id,
         job: SshJob {

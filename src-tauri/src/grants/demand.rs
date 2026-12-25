@@ -188,6 +188,8 @@ struct Request {
     parent_permit: Option<String>,
     phone: Option<String>,
     view: Value,
+    // 桌面端结构化预览独立存放，避免增大手机中继载荷并保持旧版消息协议兼容。
+    details: Value,
     expires: i64,
     state: State,
 }
@@ -325,7 +327,13 @@ impl Session {
             .requests
             .values()
             .filter(|r| r.state == State::Waiting)
-            .map(|r| &r.view)
+            .map(|r| {
+                let mut view = r.view.clone();
+                if let Some(obj) = view.as_object_mut() {
+                    obj.insert("details".into(), r.details.clone());
+                }
+                view
+            })
             .collect();
         let active: Vec<_> = self
             .permits
@@ -511,6 +519,7 @@ fn preview_value(key: &str, value: &Value) -> Value {
 struct Preview {
     op: Operation,
     summary: String,
+    details: Value,
     max: u32,
     scopes: Vec<&'static str>,
 }
@@ -555,19 +564,33 @@ fn preview(
             && !matches!(op.target.source, Source::Unknown(_))
             && p.allow_organize
             && !p.hidden.contains("category");
-        let label = if !manual.is_empty() {
-            "扩大授权码查询范围 · 仅本次 / Expand search once"
+        let (mode, label) = if !manual.is_empty() {
+            (
+                "expand",
+                "扩大授权码查询范围 · 仅本次 / Expand search once",
+            )
         } else if op.include_categories {
-            "查询元数据及全部可见分类目录（含空分类） / Metadata and all visible categories, including empty ones"
+            (
+                "with_categories",
+                "查询元数据及全部可见分类目录（含空分类） / Metadata and all visible categories, including empty ones",
+            )
         } else {
-            "查询元数据 / Metadata"
+            ("standard", "查询元数据 / Metadata")
         };
+        let details = json!({
+            "kind": "metadata",
+            "mode": mode,
+            "query": args.get("query").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+            "category": args.get("category").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+            "item_type": args.get("item_type").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+        });
         return Ok(Preview {
             op,
             summary: format!(
                 "{label}\n{}",
                 json!({"query":args["query"],"category":args["category"],"type":args["item_type"]})
             ),
+            details,
             max: if manual.is_empty() {
                 p.metadata_minutes
             } else {
@@ -585,9 +608,20 @@ fn preview(
         if p.ssh_all {
             scopes.push("server");
         }
+        let details = json!({
+            "kind": "ssh",
+            "review": "none",
+            "item_name": ssh.item_name,
+            "username": ssh.job.username.as_deref().unwrap_or("(local user)"),
+            "host": ssh.job.host,
+            "port": ssh.job.port,
+            "key_name": ssh.key_name,
+            "command": ssh.job.command,
+        });
         return Ok(Preview {
             op,
             summary: ssh.summary.clone(),
+            details,
             max: p.ssh_minutes,
             scopes,
         });
@@ -596,7 +630,7 @@ fn preview(
     ensure!(p.available(&item, now), "INACCESSIBLE");
     let mut binding = Sha256::new();
     binding.update(record.as_bytes());
-    let (summary, max, scopes) = match tool {
+    let (summary, details, max, scopes) = match tool {
         "read_fields" => {
             let ids: Vec<String> = serde_json::from_value(args["field_ids"].clone())
                 .map_err(|_| anyhow!("INVALID_REQUEST"))?;
@@ -614,12 +648,14 @@ fn preview(
                 ensure!(!(*secret && policy.forward.enabled), "SECRET_ISOLATED");
                 op.fields.insert(key.to_owned());
             }
+            let fields: Vec<String> = op.fields.iter().cloned().collect();
             (
-                format!(
-                    "{}\n{}",
-                    item.name,
-                    op.fields.iter().cloned().collect::<Vec<_>>().join(", ")
-                ),
+                format!("{}\n{}", item.name, fields.join(", ")),
+                json!({
+                    "kind": "read_fields",
+                    "item_name": item.name,
+                    "fields": fields,
+                }),
                 p.read_minutes,
                 vec!["fields"],
             )
@@ -695,18 +731,25 @@ fn preview(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+            let field_refs: Vec<Value> = refs
+                .iter()
+                .map(|(location, field)| json!({"location": location, "field": field}))
+                .collect();
+            let mut query_items: Vec<Value> = Vec::new();
             // 只投影注入前的业务参数。认证头及自由文本不进入跨端审批消息。
             for (key, value) in url.query_pairs() {
                 let display = preview_value(&key, &json!(value));
                 summary.push_str(&format!("\n?{key} = {display}"));
+                query_items.push(json!({"key": key, "value": display}));
             }
-            if let Some(headers) = args["headers"].as_object() {
-                summary.push_str(&format!(
-                    "\nHeaders: {}",
-                    headers.keys().cloned().collect::<Vec<_>>().join(", ")
-                ));
+            let header_names: Vec<String> = args["headers"]
+                .as_object()
+                .map(|headers| headers.keys().cloned().collect())
+                .unwrap_or_default();
+            if args["headers"].as_object().is_some() {
+                summary.push_str(&format!("\nHeaders: {}", header_names.join(", ")));
             }
-            if let Some(body) = args.get("body") {
+            let body_preview = args.get("body").map(|body| {
                 let details = if let Some(raw) = body.as_str() {
                     serde_json::from_str::<Value>(raw)
                         .map(|v| preview_value("", &v))
@@ -715,8 +758,21 @@ fn preview(
                     preview_value("", body)
                 };
                 summary.push_str(&format!("\nBody: {details}"));
-            }
-            (summary, p.http_minutes, scopes)
+                details
+            });
+            let details = json!({
+                "kind": "http",
+                "item_name": item.name,
+                "method": method,
+                "origin": origin,
+                "path": url.path(),
+                "auth_mode": input.auth_mode,
+                "fields": field_refs,
+                "query": query_items,
+                "headers": header_names,
+                "body": body_preview,
+            });
+            (summary, details, p.http_minutes, scopes)
         }
         _ => bail!("UNKNOWN_TOOL"),
     };
@@ -724,6 +780,7 @@ fn preview(
     Ok(Preview {
         op,
         summary,
+        details,
         max,
         scopes,
     })
@@ -1025,6 +1082,7 @@ impl Session {
         let Preview {
             op,
             mut summary,
+            mut details,
             mut max,
             mut scopes,
         } = preview;
@@ -1048,19 +1106,24 @@ impl Session {
             if target.elevation {
                 max = 0;
                 scopes = vec!["once"];
-                let title = match review {
-                    forward::SshReview::SudoPassword(_) => {
-                        "sudo · 按需代填服务器密码一次 / sudo · Allow password once"
-                    }
-                    forward::SshReview::Elevated => {
-                        "SSH 提权 · 仅本次，不代填密码 / Elevation · No autofill"
-                    }
-                    forward::SshReview::Unverified => {
-                        "权限未知 · 仅本次，不代填密码 / Unverified · No autofill"
-                    }
+                let (title, review_key) = match review {
+                    forward::SshReview::SudoPassword(_) => (
+                        "sudo · 按需代填服务器密码一次 / sudo · Allow password once",
+                        "sudo_password",
+                    ),
+                    forward::SshReview::Elevated => (
+                        "SSH 提权 · 仅本次，不代填密码 / Elevation · No autofill",
+                        "elevated",
+                    ),
+                    forward::SshReview::Unverified => (
+                        "权限未知 · 仅本次，不代填密码 / Unverified · No autofill",
+                        "unverified",
+                    ),
                 };
+                details["review"] = json!(review_key);
                 summary = format!("{title}\n{summary}");
             } else {
+                details["review"] = json!("access_first");
                 summary = format!("SSH 访问 · 命令将另行确认 / SSH access · Command confirmed separately\n{summary}");
             }
         }
@@ -1086,6 +1149,7 @@ impl Session {
                     .and_then(|peer| peer["id"].as_str())
                     .map(str::to_owned),
                 view,
+                details,
                 expires,
                 state: State::Waiting,
             },

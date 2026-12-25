@@ -105,6 +105,349 @@ function toolTone({ tool, elevation }) {
   return "neutral";
 }
 
+async function copyTextInDialog(dialog, text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 系统剪贴板不可用时退回 dialog 内临时文本框，避免被 showModal() top-layer 拦截。
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.readOnly = true;
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  area.style.pointerEvents = "none";
+  dialog.append(area);
+  area.focus();
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } finally {
+    area.remove();
+  }
+  return ok;
+}
+
+function renderCodePanel({ index, label, text, tone = "neutral", prompt = "$", t, esc }) {
+  const raw = String(text ?? "").replace(/\r\n/g, "\n");
+  const lines = raw.split("\n");
+  const isMulti = lines.length > 1;
+  const gutterDigits = Math.max(2, String(lines.length).length);
+  const statText = isMulti
+    ? t(`${lines.length} 行`, `${lines.length} lines`)
+    : t("单行", "1 line");
+  const statDetail =
+    raw.length > 200 ? ` · ${raw.length} ${t("字符", "chars")}` : "";
+  const defaultExpandable = lines.length > 6 || raw.length > 260;
+  const lineRows = lines
+    .map(
+      (line, idx) =>
+        `<div class="demand-cmd-line"><span class="demand-cmd-ln${isMulti ? "" : " is-prompt"}" aria-hidden="true">${isMulti ? idx + 1 : esc(prompt)}</span><span class="demand-cmd-code">${esc(line)}</span></div>`,
+    )
+    .join("");
+  const cueText = t(
+    `向下滚动或点击「展开」查看全部 ${lines.length} 行`,
+    `Scroll or expand to view all ${lines.length} lines`,
+  );
+  return {
+    raw,
+    html: `
+      <div class="demand-cmd-panel is-${esc(tone)}" data-cmd-panel="${index}" data-lines="${lines.length}">
+        <div class="demand-cmd-head">
+          <div class="demand-cmd-title">
+            <span class="demand-cmd-dot" aria-hidden="true"></span>
+            <span class="demand-cmd-label">${esc(label)}</span>
+            <span class="demand-cmd-stat">${esc(statText + statDetail)}</span>
+          </div>
+          <div class="demand-cmd-tools">
+            <button type="button" class="demand-cmd-btn" data-cmd-wrap aria-pressed="true">${esc(t("换行", "Wrap"))}</button>
+            <button type="button" class="demand-cmd-btn" data-cmd-expand aria-pressed="false"${defaultExpandable ? "" : " hidden"}>${esc(t("展开", "Expand"))}</button>
+            <button type="button" class="demand-cmd-btn" data-cmd-copy="${index}"><span class="glyph" style="--glyph:url('icons/copy.png')" aria-hidden="true"></span><span data-copy-label>${esc(t("复制", "Copy"))}</span></button>
+          </div>
+        </div>
+        <div class="demand-cmd-body" dir="ltr" data-wrap="true" style="--ln-ch:${gutterDigits}ch">${lineRows}</div>
+        <button type="button" class="demand-cmd-cue" data-cmd-cue hidden>${esc(cueText)}</button>
+      </div>`,
+  };
+}
+
+function formatPreviewScalar(value) {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  return JSON.stringify(value);
+}
+
+function httpMethodTone(method) {
+  const m = String(method || "").toUpperCase();
+  if (m === "DELETE") return "danger";
+  if (m === "POST" || m === "PUT" || m === "PATCH") return "warn";
+  return "ok";
+}
+
+function renderRequestPreview(req, { t, esc }) {
+  const d = req.details;
+  const codeBlocks = [];
+  const pushCode = (opts) => {
+    const block = renderCodePanel({ ...opts, index: codeBlocks.length, t, esc });
+    codeBlocks.push(block.raw);
+    return block.html;
+  };
+  const badge = (text, tone = "neutral") =>
+    `<span class="demand-badge is-${esc(tone)}">${esc(text)}</span>`;
+
+  if (d?.kind === "ssh") {
+    const reviewMap = {
+      unverified: {
+        tone: "danger",
+        badges: [
+          badge(t("权限未知", "Unverified"), "danger"),
+          badge(t("仅本次", "Once only"), "neutral"),
+          badge(t("不代填密码", "No autofill"), "neutral"),
+        ],
+      },
+      sudo_password: {
+        tone: "danger",
+        badges: [
+          badge(t("sudo 提权", "sudo elevation"), "danger"),
+          badge(t("按需代填密码一次", "Password autofill once"), "warn"),
+          badge(t("仅本次", "Once only"), "neutral"),
+        ],
+      },
+      elevated: {
+        tone: "danger",
+        badges: [
+          badge(t("SSH 提权", "SSH elevation"), "danger"),
+          badge(t("仅本次", "Once only"), "neutral"),
+          badge(t("不代填密码", "No autofill"), "neutral"),
+        ],
+      },
+      access_first: {
+        tone: "warn",
+        badges: [
+          badge(t("第一步：SSH 访问", "Step 1: SSH access"), "warn"),
+          badge(t("命令将另行确认", "Command confirmed separately"), "neutral"),
+        ],
+      },
+      none: {
+        tone: "ok",
+        badges: [
+          badge(t("基础查询", "Basic query"), "ok"),
+          badge(t("标准 PATH", "Standard PATH"), "neutral"),
+        ],
+      },
+    };
+    const meta = reviewMap[d.review] || reviewMap.none;
+    const keyChip = d.key_name
+      ? `<span class="demand-key-chip"><span class="glyph glyph-rsa" style="--glyph:url('icons/rsa.png')" aria-hidden="true"></span><span>${esc(d.key_name)}</span></span>`
+      : "";
+    const overview = `
+      <div class="demand-overview">
+        <div class="demand-overview-target">
+          <span class="glyph demand-target-icon" style="--glyph:url('icons/server.png')" aria-hidden="true"></span>
+          <strong class="demand-target-name">${esc(d.item_name)}</strong>
+          <span class="demand-endpoint" dir="ltr"><span class="demand-endpoint-user">${esc(d.username)}</span><span class="demand-endpoint-sep">@</span><span class="demand-endpoint-host">${esc(d.host)}:${esc(d.port)}</span></span>
+          ${keyChip}
+        </div>
+        <div class="demand-overview-badges">${meta.badges.join("")}</div>
+      </div>`;
+    const cmdHtml = pushCode({
+      label: t("待执行命令", "COMMAND"),
+      text: d.command,
+      tone: meta.tone,
+      prompt: "$",
+    });
+    return {
+      html: `<div class="demand-preview">${overview}${cmdHtml}</div>`,
+      codeBlocks,
+    };
+  }
+
+  if (d?.kind === "http") {
+    const methodTone = httpMethodTone(d.method);
+    const fieldChips = Array.isArray(d.fields) && d.fields.length
+      ? d.fields
+          .map(
+            (f) =>
+              `<span class="demand-kv-chip is-mono" dir="ltr">${esc(f.location)} → ${esc(f.field)}</span>`,
+          )
+          .join("")
+      : "";
+    const queryChips = Array.isArray(d.query) && d.query.length
+      ? d.query
+          .map(
+            (q) =>
+              `<span class="demand-kv-chip is-mono" dir="ltr">${esc(q.key)} = ${esc(formatPreviewScalar(q.value))}</span>`,
+          )
+          .join("")
+      : "";
+    const headerChips = Array.isArray(d.headers) && d.headers.length
+      ? d.headers
+          .map((hName) => `<span class="demand-kv-chip is-mono" dir="ltr">${esc(hName)}</span>`)
+          .join("")
+      : "";
+    const rows = [
+      `<dt>${esc(t("目标条目", "Target"))}</dt><dd>${esc(d.item_name)}</dd>`,
+      `<dt>${esc(t("认证注入", "Auth"))}</dt><dd><div class="demand-chip-list">${badge(d.auth_mode || "none", "neutral")}${fieldChips}</div></dd>`,
+    ];
+    if (queryChips) {
+      rows.push(`<dt>${esc(t("查询参数", "Query"))}</dt><dd><div class="demand-chip-list">${queryChips}</div></dd>`);
+    }
+    if (headerChips) {
+      rows.push(`<dt>${esc(t("请求头", "Headers"))}</dt><dd><div class="demand-chip-list">${headerChips}</div></dd>`);
+    }
+    const overview = `
+      <div class="demand-overview">
+        <div class="demand-http-line" dir="ltr">
+          <span class="demand-method-badge is-${esc(methodTone)}">${esc(d.method)}</span>
+          <span class="demand-http-url"><span class="demand-http-origin">${esc(d.origin)}</span><strong class="demand-http-path">${esc(d.path)}</strong></span>
+        </div>
+        <dl class="demand-kv-grid">${rows.join("")}</dl>
+      </div>`;
+    let bodyHtml = "";
+    if (d.body !== null && d.body !== undefined) {
+      const bodyText =
+        typeof d.body === "string" ? d.body : JSON.stringify(d.body, null, 2);
+      bodyHtml = pushCode({
+        label: t("请求体", "REQUEST BODY"),
+        text: bodyText,
+        tone: "neutral",
+        prompt: "1",
+      });
+    }
+    return {
+      html: `<div class="demand-preview">${overview}${bodyHtml}</div>`,
+      codeBlocks,
+    };
+  }
+
+  if (d?.kind === "read_fields") {
+    const fields = Array.isArray(d.fields) ? d.fields : [];
+    const chips = fields
+      .map((f) => `<span class="demand-kv-chip is-mono is-danger" dir="ltr">${esc(f)}</span>`)
+      .join("");
+    const overview = `
+      <div class="demand-overview">
+        <div class="demand-overview-target">
+          <span class="glyph demand-target-icon" style="--glyph:url('icons/token.png')" aria-hidden="true"></span>
+          <strong class="demand-target-name">${esc(d.item_name)}</strong>
+          ${badge(t("读取明文", "Plaintext read"), "danger")}
+          ${badge(t(`${fields.length} 个字段`, `${fields.length} field(s)`), "neutral")}
+        </div>
+        <div class="demand-chip-list">${chips}</div>
+      </div>`;
+    return { html: `<div class="demand-preview">${overview}</div>`, codeBlocks };
+  }
+
+  if (d?.kind === "metadata") {
+    const modeTitle = {
+      expand: t("扩大授权码查询范围", "Expand code search scope"),
+      with_categories: t("查询元数据与全部分类目录（含空分类）", "Metadata and all visible categories"),
+      standard: t("查询元数据", "Metadata search"),
+    }[d.mode] || t("查询元数据", "Metadata search");
+    const modeTone = d.mode === "expand" ? "warn" : "neutral";
+    const anyLabel = `<span class="demand-kv-any">${esc(t("全部", "Any"))}</span>`;
+    const filterVal = (v) =>
+      v ? `<span class="demand-kv-chip is-mono" dir="ltr">${esc(v)}</span>` : anyLabel;
+    const overview = `
+      <div class="demand-overview">
+        <div class="demand-overview-target">
+          <span class="glyph demand-target-icon" style="--glyph:url('icons/search.png')" aria-hidden="true"></span>
+          <strong class="demand-target-name">${esc(modeTitle)}</strong>
+          ${d.mode === "expand" ? badge(t("仅本次", "Once only"), modeTone) : ""}
+        </div>
+        <dl class="demand-kv-grid">
+          <dt>${esc(t("关键词", "Query"))}</dt><dd>${filterVal(d.query)}</dd>
+          <dt>${esc(t("分类", "Category"))}</dt><dd>${filterVal(d.category)}</dd>
+          <dt>${esc(t("类型", "Type"))}</dt><dd>${filterVal(d.item_type)}</dd>
+        </dl>
+      </div>`;
+    return { html: `<div class="demand-preview">${overview}</div>`, codeBlocks };
+  }
+
+  // 向后兼容旧格式响应（无结构化 details 时直接呈现完整摘要）。
+  return {
+    html: `<div class="demand-preview">${pushCode({
+      label: t("请求摘要", "REQUEST DETAILS"),
+      text: req.summary,
+      tone: "neutral",
+      prompt: "1",
+    })}</div>`,
+    codeBlocks,
+  };
+}
+
+function wirePreviewControls(dialog, codeBlocks, t) {
+  dialog.querySelectorAll("[data-cmd-panel]").forEach((panel) => {
+    const idx = Number(panel.dataset.cmdPanel);
+    const bodyEl = panel.querySelector(".demand-cmd-body");
+    const wrapBtn = panel.querySelector("[data-cmd-wrap]");
+    const expandBtn = panel.querySelector("[data-cmd-expand]");
+    const copyBtn = panel.querySelector("[data-cmd-copy]");
+    const cueBtn = panel.querySelector("[data-cmd-cue]");
+    const lineCount = Number(panel.dataset.lines || 1);
+    let copyTimer = null;
+
+    const syncOverflow = () => {
+      if (!bodyEl.isConnected) return;
+      const overflowing = bodyEl.scrollHeight - bodyEl.clientHeight > 6;
+      const atBottom = bodyEl.scrollTop + bodyEl.clientHeight >= bodyEl.scrollHeight - 6;
+      if (overflowing && expandBtn.hidden) expandBtn.hidden = false;
+      const expanded = panel.classList.contains("is-expanded");
+      if (cueBtn) {
+        cueBtn.hidden = !(overflowing && !atBottom && !expanded);
+        if (!cueBtn.hidden) {
+          cueBtn.textContent = t(
+            `向下滚动或点击「展开」查看全部 ${lineCount} 行`,
+            `Scroll or expand to view all ${lineCount} lines`,
+          );
+        }
+      }
+    };
+
+    const toggleExpand = () => {
+      const next = !panel.classList.contains("is-expanded");
+      panel.classList.toggle("is-expanded", next);
+      dialog.classList.toggle("is-expanded", next);
+      expandBtn.setAttribute("aria-pressed", String(next));
+      expandBtn.textContent = next ? t("收起", "Collapse") : t("展开", "Expand");
+      requestAnimationFrame(syncOverflow);
+    };
+
+    wrapBtn.addEventListener("click", () => {
+      const next = bodyEl.dataset.wrap !== "true";
+      bodyEl.dataset.wrap = String(next);
+      wrapBtn.setAttribute("aria-pressed", String(next));
+      requestAnimationFrame(syncOverflow);
+    });
+    expandBtn.addEventListener("click", toggleExpand);
+    if (cueBtn) {
+      cueBtn.addEventListener("click", () => {
+        if (!panel.classList.contains("is-expanded")) toggleExpand();
+      });
+    }
+    bodyEl.addEventListener("scroll", syncOverflow, { passive: true });
+    copyBtn.addEventListener("click", async () => {
+      const ok = await copyTextInDialog(dialog, codeBlocks[idx] ?? "");
+      const labelEl = copyBtn.querySelector("[data-copy-label]");
+      if (!labelEl || !copyBtn.isConnected) return;
+      clearTimeout(copyTimer);
+      copyBtn.classList.toggle("is-copied", ok);
+      labelEl.textContent = ok ? t("已复制", "Copied") : t("复制失败", "Failed");
+      copyTimer = setTimeout(() => {
+        if (!copyBtn.isConnected) return;
+        copyBtn.classList.remove("is-copied");
+        labelEl.textContent = t("复制", "Copy");
+      }, 1500);
+    });
+    requestAnimationFrame(syncOverflow);
+  });
+}
+
 export function renderDemandSettings({
   addPanel,
   policy,
@@ -1164,6 +1507,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
         });
       };
       const cooldownOptions = [req.cooldown, ...[300, 900, 3600].filter((v) => v > req.cooldown)];
+      const preview = renderRequestPreview(req, { t, esc });
       const d = modal(
         title,
         `
@@ -1176,12 +1520,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
             <span class="demand-timer-pill" data-timer></span>
           </div>
           ${warning ? `<p class="demand-warning">${warning}</p>` : ""}
-          <div class="demand-summary-box">
-            <div class="mcp-snippet-tools">
-              <span class="mcp-format">${esc(t("请求摘要 / REQUEST DETAILS", "REQUEST DETAILS"))}</span>
-            </div>
-            <pre dir="ltr">${esc(req.summary)}</pre>
-          </div>
+          ${preview.html}
           ${
             req.max_minutes
               ? `<div class="demand-dur-block">
@@ -1217,6 +1556,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked }) {
       current = d;
       d.dataset.id = req.id;
       d.classList.add("connection-dialog", "demand-dialog");
+      wirePreviewControls(d, preview.codeBlocks, t);
       const input = d.querySelector("[name=minutes]");
       const durErr = d.querySelector("[data-dur-error]");
       if (input) {
