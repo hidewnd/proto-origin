@@ -22,8 +22,8 @@ android {
         targetSdk = 36
         // 依赖也带 x86 动态库，只打包具备完整加密核心的架构。
         ndk { abiFilters += abis.keys }
-        versionCode = 2
-        versionName = "0.3.5"
+        versionCode = 3
+        versionName = "0.3.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures {

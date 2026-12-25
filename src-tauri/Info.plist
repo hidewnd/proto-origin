@@ -6,8 +6,8 @@
 <key>CFBundleName</key><string>ProtoOrigin</string>
 <key>CFBundleDisplayName</key><string>协议源石 ProtoOrigin</string>
 <key>CFBundleIdentifier</key><string>com.protoorigin.desktop</string>
-<key>CFBundleVersion</key><string>14</string>
-<key>CFBundleShortVersionString</key><string>0.3.5</string>
+<key>CFBundleVersion</key><string>15</string>
+<key>CFBundleShortVersionString</key><string>0.3.6</string>
 <key>CFBundleExecutable</key><string>ProtoOrigin</string>
 <key>CFBundleIconFile</key><string>ProtoOrigin.icns</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>

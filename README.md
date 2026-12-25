@@ -4,7 +4,7 @@
 
 <p align="center"><strong>Offline-first personal secret manager for macOS, Windows, iOS, and Android — with end-to-end encrypted relay sync and secure MCP access for AI clients.</strong></p>
 
-<p align="center"><a href="#installation"><img src="https://img.shields.io/badge/version-v0.3.5-blue.svg" alt="Version" /></a> <a href="#installation"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey.svg" alt="Platform" /></a> <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="Stack" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License" /></a></p>
+<p align="center"><a href="#installation"><img src="https://img.shields.io/badge/version-v0.3.6-blue.svg" alt="Version" /></a> <a href="#installation"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey.svg" alt="Platform" /></a> <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="Stack" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License" /></a></p>
 
 <p align="center"><strong>English</strong> | <a href="docs/README.zh-CN.md">简体中文</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Report a vulnerability</a></p>
 
@@ -59,18 +59,22 @@
 
 ### macOS (Universal)
 
-- Open `dist/ProtoOrigin-0.3.5-macOS-Universal.dmg` and drag **ProtoOrigin** into **Applications**, or launch `dist/ProtoOrigin.app` directly.
+- Open `dist/ProtoOrigin-0.3.6-macOS-Universal.dmg` and drag **ProtoOrigin** into **Applications**, or launch `dist/ProtoOrigin.app` directly.
 - Universal binary supporting Apple Silicon and Intel (`macOS 12+`), ad-hoc signed locally.
 - Local vaults and device settings are stored in `~/Library/Application Support/com.protoorigin.desktop/`.
 
-### Windows x64 (Portable)
+### Windows x64
 
-- Extract `dist/ProtoOrigin-0.3.5-Windows-x64.zip` into a directory where you have write permissions.
-- Keep both `.exe` files in the same directory and double-click `protoorigin.exe` to launch.
+- **Installer** — Run `ProtoOrigin-0.3.6-Windows-x64-Setup.exe` to install for the current user.
+- **Portable** — Extract `ProtoOrigin-0.3.6-Windows-x64.zip` into a writable directory. Keep both executables together and run `protoorigin.exe`.
 - Vaults, device settings, local credentials, and WebView2 data are stored in a `data\` folder next to the executables.
-- **Upgrading**: Exit the previous version first. On first launch, the portable build copies existing app data from `%LOCALAPPDATA%\com.protoorigin.desktop` into `data\` while keeping the old files intact.
+- **Upgrading** — For an existing portable copy, use the in-app updater or quit the app and replace both executables in the same folder. A new installation in a different folder will not pick up that copy's `data\`. First launch can migrate legacy data from `%LOCALAPPDATA%\com.protoorigin.desktop` and preserves the original files.
 - **Relocating**: Move both `.exe` files together with `data\`. To migrate across machines, use an encrypted backup and recovery key.
-- This portable build is unsigned. If **WebView2 Runtime** is missing, download it from [Microsoft Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/#download).
+- The Windows binaries have no Authenticode signature. If **WebView2 Runtime** is missing, download it from [Microsoft Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/#download).
+
+### Android 10+
+
+`ProtoOrigin-0.3.6-Android-Debug.apk` is **for testing only**. It uses the same debug certificate as v0.3.5. Use a separate test vault and keep real credentials out of it.
 
 ### App updates
 
@@ -223,10 +227,10 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 Keep the release signing key on the signing Mac. Apps installed from v0.3.3 onward trust the public key in `~/.tauri/protoorigin.key.pub`.
 
 1. Match the release version in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `src-tauri/Info.plist`. Before building the macOS Universal app and the Windows x64 portable ZIP, set `PROTOORIGIN_UPDATER_PUBKEY` in both build environments to the contents of the public key file.
-2. On the Mac, collect the DMG and Windows ZIP for that version in one release directory. Archive the complete app with `COPYFILE_DISABLE=1 tar -czf "ProtoOrigin-${version}-macOS-Universal.app.tar.gz" -C dist ProtoOrigin.app`, using the version without the `v` prefix. Place the archive in the same directory.
-3. Set `TAURI_SIGNING_PRIVATE_KEY_PATH` to the local path of the encrypted signing key. Use Tauri CLI 2.13.0 or later to run `cargo tauri signer sign --app-version "$version" "$package"` for the macOS update archive and the Windows ZIP. Use the signing password stored in the Mac login keychain.
+2. On the Mac, collect the DMG, Windows installer, and Windows ZIP for that version in one release directory. Archive the complete app with `COPYFILE_DISABLE=1 tar -czf "ProtoOrigin-${version}-macOS-Universal.app.tar.gz" -C dist ProtoOrigin.app`, using the version without the `v` prefix. Place the archive in the same directory.
+3. Set `TAURI_SIGNING_PRIVATE_KEY_PATH` to the local path of the encrypted signing key. Use Tauri CLI 2.13.0 or later to run `cargo tauri signer sign --app-version "$version" "$package"` for the DMG, Windows installer, macOS update archive, and Windows ZIP. Use the signing password stored in the Mac login keychain.
 4. With Python 3.11 or later and `minisign` installed, run `python3 scripts/release.py manifest "v$version" --directory "$release_dir" --notes "$notes_file"` from the repository root. The script verifies both signed packages and writes `latest.json`.
-5. Open GitHub Releases in Safari and draft a release for the version tag at the tested commit. Upload the DMG, macOS update archive, Windows ZIP, both `.sig` files, and `latest.json`. Publish it as **Latest** after all six uploads finish.
+5. In Safari, draft a GitHub release for the version tag at the tested commit. Upload the DMG, Windows installer, macOS update archive, Windows ZIP, their detached signatures, and `latest.json`. Label any Android debug APK as test-only. Verify all uploads before publishing as **Latest**.
 
 ### Personal Relay (Docker)
 

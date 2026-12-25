@@ -4,7 +4,7 @@
 
 <p align="center"><strong>面向 macOS、Windows、iOS 与 Android 的离线优先个人密钥管理器 —— 支持端到端加密同步与面向 AI 客户端的 MCP 安全授权。</strong></p>
 
-<p align="center"><a href="#安装与部署"><img src="https://img.shields.io/badge/version-v0.3.5-blue.svg" alt="版本" /></a> <a href="#安装与部署"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey.svg" alt="平台" /></a> <a href="#从源码构建"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="技术栈" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="许可证" /></a></p>
+<p align="center"><a href="#安装与部署"><img src="https://img.shields.io/badge/version-v0.3.6-blue.svg" alt="版本" /></a> <a href="#安装与部署"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey.svg" alt="平台" /></a> <a href="#从源码构建"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="技术栈" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="许可证" /></a></p>
 
 <p align="center"><a href="../README.md">English</a> | <strong>简体中文</strong> · <a href="../CONTRIBUTING.md">贡献指南</a> · <a href="../SECURITY.md">报告安全漏洞</a></p>
 
@@ -59,17 +59,22 @@
 
 ### macOS（通用构建）
 
-- 打开 `dist/ProtoOrigin-0.3.5-macOS-Universal.dmg`，将 **ProtoOrigin** 拖入“应用程序”，也可以直接打开 `dist/ProtoOrigin.app`。
+- 打开 `dist/ProtoOrigin-0.3.6-macOS-Universal.dmg`，将 **ProtoOrigin** 拖入“应用程序”，也可以直接打开 `dist/ProtoOrigin.app`。
 - 通用构建支持 Apple Silicon 和 Intel，最低系统版本为 `macOS 12`，采用本机 ad hoc 签名。
 - 个人库及设备设置存放在 `~/Library/Application Support/com.protoorigin.desktop/`。
 
-### Windows x64（便携版）
+### Windows x64
 
-- 解压 `dist/ProtoOrigin-0.3.5-Windows-x64.zip` 到你有写入权限的目录。
-- 两个 EXE 保持同级，双击 `protoorigin.exe` 启动。密钥库、设备设置、本机凭据和 WebView2 数据都在 EXE 同级的 `data\` 中。
-- **升级**：升级前先退出旧版，首次启动会把旧目录 `%LOCALAPPDATA%\com.protoorigin.desktop` 的应用数据复制到新目录，同时保留旧文件。
+- **安装版**　运行 `ProtoOrigin-0.3.6-Windows-x64-Setup.exe`，为当前用户安装。
+- **便携版**　将 `ProtoOrigin-0.3.6-Windows-x64.zip` 解压到可写目录，保持两个 EXE 同级，双击 `protoorigin.exe` 启动。
+- 两个版本都将密钥库、设备设置、本机凭据和 WebView2 数据保存在 EXE 同级的 `data\` 目录中。
+- **升级**　已有便携版请使用应用内更新，或退出程序并在原目录替换两个 EXE。安装到其他目录后，程序无法自动找到原便携版的 `data\`。首次启动可从早期版本的 `%LOCALAPPDATA%\com.protoorigin.desktop` 目录迁移数据，保留原文件。
 - **迁移**：移动安装位置时请一并移动两个 EXE 和 `data\`；跨机器恢复请使用加密备份与恢复密钥。
-- 此便携包未签名。缺少 WebView2 Runtime 时可从[微软官网下载](https://developer.microsoft.com/microsoft-edge/webview2/#download)。
+- Windows 程序未经 Authenticode 签名。缺少 WebView2 Runtime 时可从[微软官网下载](https://developer.microsoft.com/microsoft-edge/webview2/#download)。
+
+### Android 10 及以上
+
+`ProtoOrigin-0.3.6-Android-Debug.apk` **仅供测试**，沿用 v0.3.5 的调试证书。请使用独立测试库，勿存放真实凭据。
 
 ### 程序更新
 
@@ -220,10 +225,10 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 正式私钥保存在签名用的 Mac 上。从 v0.3.3 开始，已安装的客户端信任 `~/.tauri/protoorigin.key.pub` 中的公钥。
 
 1. 将 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 和 `src-tauri/Info.plist` 中的桌面版本号设为同一值。构建 macOS Universal 应用和 Windows x64 便携 ZIP 前，在两个构建环境中都把 `PROTOORIGIN_UPDATER_PUBKEY` 设为该公钥文件的内容。
-2. 在 Mac 上将本版 DMG 和 Windows ZIP 放入同一个发布目录。用 `COPYFILE_DISABLE=1 tar -czf "ProtoOrigin-${version}-macOS-Universal.app.tar.gz" -C dist ProtoOrigin.app` 归档完整应用，并将归档放入该目录。`version` 使用不带 `v` 前缀的版本号。
-3. 将 `TAURI_SIGNING_PRIVATE_KEY_PATH` 设为本机加密私钥的路径。使用 Tauri CLI 2.13.0 或更新版本，对 macOS 更新归档和 Windows ZIP 分别执行 `cargo tauri signer sign --app-version "$version" "$package"`。签名密码保存在这台 Mac 的登录钥匙串中。
+2. 在 Mac 上将本版 DMG、Windows 安装程序和 Windows ZIP 放入同一个发布目录。用 `COPYFILE_DISABLE=1 tar -czf "ProtoOrigin-${version}-macOS-Universal.app.tar.gz" -C dist ProtoOrigin.app` 归档完整应用，并将归档放入该目录。`version` 使用不带 `v` 前缀的版本号。
+3. 将 `TAURI_SIGNING_PRIVATE_KEY_PATH` 设为本机加密私钥的路径。使用 Tauri CLI 2.13.0 或更新版本，对 DMG、Windows 安装程序、macOS 更新归档和 Windows ZIP 分别执行 `cargo tauri signer sign --app-version "$version" "$package"`。签名密码保存在这台 Mac 的登录钥匙串中。
 4. 安装 Python 3.11 或更新版本及 `minisign` 后，在仓库根目录执行 `python3 scripts/release.py manifest "v$version" --directory "$release_dir" --notes "$notes_file"`。脚本校验两个更新包的签名，在发布目录生成 `latest.json`。
-5. 用 Safari 打开 GitHub Releases，选择指向已验证提交的版本标签，创建发布草稿。上传 DMG、macOS 更新归档、Windows ZIP、两份 `.sig` 签名和 `latest.json`。六个附件全部上传完成后，选中 **Latest** 并发布。
+5. 用 Safari 打开 GitHub Releases，选择指向已验证提交的版本标签，创建发布草稿。上传 DMG、Windows 安装程序、macOS 更新归档、Windows ZIP、各自的独立签名和 `latest.json`。如附带 Android 调试版 APK，须注明仅供测试。核对全部附件后，选中 **Latest** 并发布。
 
 ### 个人中继（Docker 部署）
 
