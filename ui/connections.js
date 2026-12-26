@@ -3281,7 +3281,7 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
       <p class="mcp-setup-intro muted">${h(t("选择你的 AI 客户端，可按图形界面逐项复制填写，或直接复制配置文件片段。连接时请保持 ProtoOrigin 运行并解锁当前协议库。", "Choose your AI client to copy fields one by one for GUI setup or paste a config snippet. Keep ProtoOrigin running with this vault unlocked."))}</p>
       <div class="mcp-prompt-tip">
         <strong>${h(t("推荐用法：一次接入，提示词按需附带临时授权码", "Recommended: configure once, pass a temporary auth_code in your prompt"))}</strong>
-        <p class="muted">${h(t("例如：「请帮我登录「测试服务器」检查 nginx 状态，ProtoOrigin 授权码：po_xxxx」。AI 会先调用 list_authorized_items 定位服务器，直接读取模式下调用 read_fields 获取凭据，安全转发模式下则调用 forward_ssh / forward_http 由本机终端代为执行。", "Example: “Check nginx status on Staging Server using ProtoOrigin auth_code: po_xxxx”. The AI locates the server via list_authorized_items, then either reads authorized fields (direct mode) or invokes forward_ssh / forward_http (proxied mode)."))}</p>
+        <p class="muted">${h(t("可以说「用 run_task 检查测试服务器的运行时间和磁盘空间」。AI 可一次提交目标、要读取的非敏感字段和多条 SSH 命令或 HTTP 请求。本机负责定位和登录，提权及权限不明的命令仍须逐条确认。", "Try “Use run_task to check uptime and disk space on Staging Server.” The AI can submit one target, non-secret fields and multiple SSH commands or HTTP requests together. This device handles lookup and login. Elevation and unverified commands require individual approval."))}</p>
         <p class="muted">${h(t("也可以开启「按需审批」，不填授权码，由桌面端确认申请。开启元数据整理后，受信任客户端可以查询可见分类、整理分类和条目。", "Alternatively, enable on-demand approvals and leave the token blank to approve requests in the desktop app. Enable metadata organization to let trusted clients discover visible categories and organize categories and items."))}</p>
       </div>
       <div class="mcp-client-tabs" role="tablist" aria-label="${h(t("选择 MCP 客户端", "Choose MCP client"))}">
@@ -3307,7 +3307,7 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
         <p class="mcp-token-note muted"></p>
         <div class="mcp-verify-strip">
           <span><strong>1</strong> ${h(t("保持本机 ProtoOrigin 已解锁", "Keep ProtoOrigin unlocked"))}</span>
-          <span><strong>2</strong> ${h(t("保存后确认已识别 7 个工具", "Check that 7 tools are available"))}</span>
+          <span><strong>2</strong> ${h(t("保存后确认已识别 8 个工具", "Check that 8 tools are available"))}</span>
           <span><strong>3</strong> ${h(t("按需审批或使用临时授权码", "Use on-demand approval or a temporary code"))}</span>
         </div>
       </div>`,

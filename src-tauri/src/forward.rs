@@ -1,7 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::Url;
+use reqwest::{header::HeaderMap, Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -67,12 +66,12 @@ pub(crate) enum SshReview {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct SshAccess {
+pub(crate) struct ForwardAccess {
     pub(crate) session: Weak<()>,
     pub(crate) expires: Option<i64>,
 }
 
-impl SshAccess {
+impl ForwardAccess {
     // 尚未交给审批会话的任务也视为失效。认证和运行期间均不依赖下一次界面刷新。
     pub(crate) fn active(&self) -> bool {
         self.session.strong_count() != 0 && self.expires.is_none_or(|at| crate::vault::now() < at)
@@ -81,41 +80,167 @@ impl SshAccess {
 
 pub struct SshJob {
     pub(crate) review: Option<SshReview>,
-    pub(crate) access: SshAccess,
+    pub(crate) access: ForwardAccess,
+    pub(crate) command: String,
+    pub(crate) timeout_secs: u64,
+    pub(crate) login: Arc<SshLogin>,
+}
+
+// 同一任务只解析一次登录信息。每条命令仍独立启动 SSH，不能共享 sudo 认证通道。
+pub(crate) struct SshLogin {
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) username: Option<String>,
     pub(crate) password: Option<Zeroizing<String>>,
     pub(crate) private_key: Option<Zeroizing<String>>,
     pub(crate) passphrase: Option<Zeroizing<String>>,
-    pub(crate) command: String,
-    pub(crate) timeout_secs: u64,
     pub(crate) root: PathBuf,
     pub(crate) askpass_bin: Option<PathBuf>,
     pub(crate) target_summary: String,
     pub(crate) secrets: Vec<Zeroizing<String>>,
 }
 
+pub(crate) fn timeout_secs(args: &Value, limit: u64) -> Result<u64> {
+    match args.get("timeout_secs") {
+        None => Ok(limit),
+        Some(value) => value
+            .as_u64()
+            .filter(|seconds| (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(seconds))
+            .map(|seconds| seconds.min(limit))
+            .ok_or_else(|| anyhow!("INVALID_REQUEST")),
+    }
+}
+
+impl SshJob {
+    pub(crate) fn new(
+        login: Arc<SshLogin>,
+        expires: Option<i64>,
+        args: &Value,
+        max_timeout: u64,
+    ) -> Result<Self> {
+        let command = args["command"]
+            .as_str()
+            .ok_or_else(|| anyhow!("INVALID_REQUEST"))?;
+        validate_ssh_command(command)?;
+        let review = ssh_review(command, login.username.as_deref(), login.password.is_some());
+        // 密码登录和 sudo 都只接受单行输入。提权的长度限制在整份清单获批前检查。
+        let sudo = matches!(review, Some(SshReview::SudoPassword(_)));
+        if (sudo || login.private_key.is_none())
+            && login.password.as_ref().is_some_and(|password| {
+                (sudo && password.len() > 1023) || password.contains(['\n', '\r', '\0'])
+            })
+        {
+            bail!("INVALID_REQUEST");
+        }
+        // 基础查询走标准路径，其他命令保留原文供逐条确认。
+        Ok(Self {
+            command: if review.is_none() {
+                format!("command -p {command}")
+            } else {
+                command.into()
+            },
+            review,
+            login,
+            access: ForwardAccess {
+                expires,
+                ..Default::default()
+            },
+            timeout_secs: timeout_secs(args, max_timeout)?,
+        })
+    }
+}
+
 pub struct HttpJob {
-    pub method: String,
-    pub url: String,
-    pub headers: Vec<(String, Zeroizing<String>)>,
+    pub method: Method,
+    pub url: Url,
+    pub headers: HeaderMap,
     pub body: Option<Zeroizing<String>>,
     pub timeout_secs: u64,
     pub target_summary: String,
     pub secrets: Vec<Zeroizing<String>>,
 }
 
+pub(crate) enum TaskStep {
+    Read(Value),
+    Ssh(SshJob),
+    Http(Box<HttpJob>),
+}
+
+pub struct TaskJob {
+    pub(crate) item_ref: String,
+    pub(crate) access: ForwardAccess,
+    pub(crate) steps: Vec<TaskStep>,
+}
+
+impl TaskJob {
+    fn execute(self) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(MAX_TIMEOUT_SECS);
+        // 单个 IPC 帧还要容纳条目 ID、步骤编号、错误信息及外层 JSON。
+        let mut remaining_bytes = crate::ipc::MAX_FRAME - 4096;
+        let mut results = Vec::with_capacity(self.steps.len());
+        let mut response = json!({"item_ref":self.item_ref});
+        for (index, step) in self.steps.into_iter().enumerate() {
+            if !self.access.active() {
+                bail!("APPROVAL_CANCELLED");
+            }
+            let result = match step {
+                _ if Instant::now() >= deadline => Err(anyhow!("FORWARD_TIMEOUT")),
+                TaskStep::Read(fields) => Ok((json!({"fields":fields}), true)),
+                TaskStep::Ssh(mut job) => {
+                    job.access = self.access.clone();
+                    system_ssh().and_then(|cmd| execute_ssh(job, cmd, deadline))
+                }
+                TaskStep::Http(job) => execute_http(*job, deadline),
+            };
+            let error = match result {
+                Ok((value, success)) => {
+                    let size = serde_json::to_vec(&value)?.len() + 1;
+                    if size > remaining_bytes {
+                        "RESULT_TOO_LARGE"
+                    } else {
+                        remaining_bytes -= size;
+                        results.push(value);
+                        if success {
+                            continue;
+                        }
+                        "TASK_STEP_FAILED"
+                    }
+                }
+                Err(e) => match e.to_string().as_str() {
+                    "FORWARD_TIMEOUT" => "FORWARD_TIMEOUT",
+                    "INVALID_REQUEST" => "INVALID_REQUEST",
+                    "APPROVAL_CANCELLED" => bail!("APPROVAL_CANCELLED"),
+                    _ => "FORWARD_FAILED",
+                },
+            };
+            response["failed_step"] = json!(index + 1);
+            response["error"] = json!(error);
+            response["message"] = json!(
+                "Task stopped. Earlier steps may have taken effect. Do not retry automatically."
+            );
+            break;
+        }
+        // 锁库或撤销后，不把已暂存的结果交给客户端。
+        if !self.access.active() {
+            bail!("APPROVAL_CANCELLED");
+        }
+        response["results"] = Value::Array(results);
+        Ok(response)
+    }
+}
+
 pub enum ForwardJob {
     Ssh(SshJob),
-    Http(HttpJob),
+    Http(Box<HttpJob>),
+    Task(TaskJob),
 }
 
 impl ForwardJob {
     pub fn target_summary(&self) -> &str {
         match self {
-            Self::Ssh(job) => &job.target_summary,
+            Self::Ssh(job) => &job.login.target_summary,
             Self::Http(job) => &job.target_summary,
+            Self::Task(job) => &job.item_ref,
         }
     }
 }
@@ -426,37 +551,43 @@ fn percent_encode_simple(raw: &str) -> String {
     out
 }
 
-pub fn execute(job: ForwardJob) -> Result<Value> {
-    match job {
-        ForwardJob::Ssh(ssh) => {
-            #[cfg(target_os = "macos")]
-            let program = PathBuf::from("/usr/bin/ssh");
-            #[cfg(windows)]
-            let program = crate::native::system_ssh_path()?;
-            execute_ssh(ssh, Command::new(program))
-        }
-        ForwardJob::Http(http) => execute_http(http),
-    }
+fn system_ssh() -> Result<Command> {
+    #[cfg(target_os = "macos")]
+    let program = Path::new("/usr/bin/ssh");
+    #[cfg(windows)]
+    let program = crate::native::system_ssh_path()?;
+    Ok(Command::new(program))
 }
 
-fn execute_ssh(mut job: SshJob, mut cmd: Command) -> Result<Value> {
+pub fn execute(job: ForwardJob) -> Result<Value> {
+    // 单次转发保留原目标摘要。任务只返回 item_ref，避免带出被隐藏的地址或 URL。
+    let target = job.target_summary().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(MAX_TIMEOUT_SECS);
+    let (mut value, _) = match job {
+        ForwardJob::Ssh(ssh) => execute_ssh(ssh, system_ssh()?, deadline)?,
+        ForwardJob::Http(http) => execute_http(*http, deadline)?,
+        ForwardJob::Task(task) => return task.execute(),
+    };
+    value["target"] = Value::String(target);
+    Ok(value)
+}
+
+fn execute_ssh(job: SshJob, mut cmd: Command, deadline: Instant) -> Result<(Value, bool)> {
     if !job.access.active() {
         bail!("APPROVAL_CANCELLED");
     }
     // 只有已经过本次提权审批的直接 sudo 请求才有认证通道。私钥口令不参与 sudo。
+    let login_info = &job.login;
     let sudo = if let Some(SshReview::SudoPassword(argv)) = job.review {
-        let password = job
+        let password = login_info
             .password
             .as_ref()
             .ok_or_else(|| anyhow!("INVALID_REQUEST"))?;
-        if password.len() > 1023 || password.contains(['\n', '\r', '\0']) {
-            bail!("INVALID_REQUEST");
-        }
         Some((argv, password.clone()))
     } else {
         None
     };
-    let known_hosts = job.root.join("ssh_known_hosts");
+    let known_hosts = login_info.root.join("ssh_known_hosts");
     // 私钥和密码均只用于校验过主机密钥的连接。不读本机别名、代理和复用配置。
     cmd.stdin(if sudo.is_some() {
         Stdio::piped()
@@ -474,7 +605,7 @@ fn execute_ssh(mut job: SshJob, mut cmd: Command) -> Result<Value> {
         "none",
         "-T",
         "-p",
-        &job.port.to_string(),
+        &login_info.port.to_string(),
         "-o",
         "ConnectTimeout=15",
         "-o",
@@ -490,12 +621,12 @@ fn execute_ssh(mut job: SshJob, mut cmd: Command) -> Result<Value> {
         ),
     ]);
     let mut key_file = None;
-    let login_secret = if let Some(private_key) = &job.private_key {
+    let login_secret = if let Some(private_key) = &login_info.private_key {
         let mut key_bytes = Zeroizing::new(private_key.as_bytes().to_vec());
         if !key_bytes.ends_with(b"\n") {
             key_bytes.push(b'\n');
         }
-        let temp_key = TempSecretFile::create(&job.root, "po-ssh-key", &key_bytes)?;
+        let temp_key = TempSecretFile::create(&login_info.root, "po-ssh-key", &key_bytes)?;
         cmd.arg("-i").arg(&temp_key.path).args([
             "-o",
             "IdentitiesOnly=yes",
@@ -503,7 +634,7 @@ fn execute_ssh(mut job: SshJob, mut cmd: Command) -> Result<Value> {
             "PreferredAuthentications=publickey",
         ]);
         key_file = Some(temp_key);
-        job.passphrase.take()
+        login_info.passphrase.clone()
     } else {
         cmd.args([
             "-o",
@@ -513,30 +644,20 @@ fn execute_ssh(mut job: SshJob, mut cmd: Command) -> Result<Value> {
             "-o",
             "NumberOfPasswordPrompts=1",
         ]);
-        Some(
-            job.password
-                .take()
-                .ok_or_else(|| anyhow!("INVALID_REQUEST"))?,
-        )
+        login_info.password.clone()
     };
 
     // 先占有锁再启动 ssh，确保子进程发起的第一次 askpass 只能在 PID 已登记后领取。
-    if login_secret
-        .as_ref()
-        .is_some_and(|s| s.contains(['\n', '\r', '\0']))
-    {
-        bail!("INVALID_REQUEST");
-    }
     let login = Arc::new(Mutex::new((0u32, login_secret)));
     let mut owner = login.lock().map_err(|_| anyhow!("FORWARD_FAILED"))?;
     let _askpass = if owner.1.is_some() {
-        let helper = job
+        let helper = login_info
             .askpass_bin
             .as_ref()
             .ok_or_else(|| anyhow!("FORWARD_FAILED"))?
             .canonicalize()
             .map_err(|_| anyhow!("FORWARD_FAILED"))?;
-        let mut socket = crate::ipc::socket_path(&job.root)?;
+        let mut socket = crate::ipc::socket_path(&login_info.root)?;
         // 复用当前用户专属 IPC 目录。macOS 域套接字路径长度有限。
         socket.set_file_name(&uuid::Uuid::new_v4().simple().to_string()[..10]);
         let token = uuid::Uuid::new_v4().to_string();
@@ -568,9 +689,9 @@ fn execute_ssh(mut job: SshJob, mut cmd: Command) -> Result<Value> {
         None
     };
 
-    let destination = match &job.username {
-        Some(user) => format!("{user}@{}", job.host),
-        None => job.host.clone(),
+    let destination = match &login_info.username {
+        Some(user) => format!("{user}@{}", login_info.host),
+        None => login_info.host.clone(),
     };
     cmd.arg("--").arg(destination);
     if sudo.is_some() {
@@ -590,8 +711,13 @@ fn execute_ssh(mut job: SshJob, mut cmd: Command) -> Result<Value> {
     let stderr = child.stderr.take().unwrap();
 
     // 为跨过输出上限的密值预留最长编码长度，在截断前识别并移除整个密值。
-    let lookahead = job.secrets.iter().map(|s| s.len() * 3).max().unwrap_or(0);
-    let deadline = Instant::now() + Duration::from_secs(job.timeout_secs);
+    let lookahead = login_info
+        .secrets
+        .iter()
+        .map(|s| s.len() * 3)
+        .max()
+        .unwrap_or(0);
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(job.timeout_secs));
     let stderr_handle = thread::spawn(move || read_capped(stderr, lookahead));
     let stdout_handle = if let Some((argv, password)) = sudo {
         let input = child.stdin.take().unwrap();
@@ -629,17 +755,19 @@ fn execute_ssh(mut job: SshJob, mut cmd: Command) -> Result<Value> {
     if !job.access.active() {
         bail!("APPROVAL_CANCELLED");
     }
-    let (stdout, out_trunc) = ssh_output(&stdout_raw, &job.secrets);
-    let (stderr, err_trunc) = ssh_output(&stderr_raw, &job.secrets);
-    Ok(json!({
-        "forwarded": true,
-        "protocol": "ssh",
-        "target": job.target_summary,
-        "exit_code": status.code().unwrap_or(-1),
-        "stdout": stdout,
-        "stderr": stderr,
-        "truncated": out_trunc || err_trunc,
-    }))
+    let (stdout, out_trunc) = ssh_output(&stdout_raw, &login_info.secrets);
+    let (stderr, err_trunc) = ssh_output(&stderr_raw, &login_info.secrets);
+    Ok((
+        json!({
+            "forwarded": true,
+            "protocol": "ssh",
+            "exit_code": status.code().unwrap_or(-1),
+            "stdout": stdout,
+            "stderr": stderr,
+            "truncated": out_trunc || err_trunc,
+        }),
+        status.success(),
+    ))
 }
 
 /// 认证通道以移交写端所有权开始，返回时关闭，后续的命令输出无法再次触发代填。
@@ -648,7 +776,7 @@ fn sudo_handshake(
     stdout: &mut impl Read,
     argv: Vec<String>,
     password: Zeroizing<String>,
-    access: &SshAccess,
+    access: &ForwardAccess,
     deadline: Instant,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -703,26 +831,18 @@ fn ssh_output(raw: &[u8], secrets: &[Zeroizing<String>]) -> (String, bool) {
     (output, truncated)
 }
 
-fn execute_http(job: HttpJob) -> Result<Value> {
-    let method = reqwest::Method::from_bytes(job.method.as_bytes())
-        .map_err(|_| anyhow!("INVALID_REQUEST"))?;
+fn execute_http(job: HttpJob, deadline: Instant) -> Result<(Value, bool)> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(job.timeout_secs))
+        .timeout(
+            Duration::from_secs(job.timeout_secs)
+                .min(deadline.saturating_duration_since(Instant::now())),
+        )
         // 禁止自动跟随重定向，防止携带 Authorization 等敏感头跳转到第三方域名。
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| anyhow!("FORWARD_FAILED"))?;
 
-    let mut headers = HeaderMap::new();
-    for (name, value) in &job.headers {
-        let header_name =
-            HeaderName::from_bytes(name.as_bytes()).map_err(|_| anyhow!("INVALID_REQUEST"))?;
-        let header_val =
-            HeaderValue::from_str(value).map_err(|_| anyhow!("INVALID_REQUEST"))?;
-        headers.append(header_name, header_val);
-    }
-
-    let mut req = client.request(method, &job.url).headers(headers);
+    let mut req = client.request(job.method, job.url).headers(job.headers);
     if let Some(body) = &job.body {
         req = req.body(body.as_str().to_owned());
     }
@@ -735,7 +855,7 @@ fn execute_http(job: HttpJob) -> Result<Value> {
         }
     })?;
 
-    let status = resp.status().as_u16();
+    let status = resp.status();
     let mut resp_headers = serde_json::Map::new();
     for (name, value) in resp.headers() {
         let lower = name.as_str().to_ascii_lowercase();
@@ -759,15 +879,17 @@ fn execute_http(job: HttpJob) -> Result<Value> {
     let body_raw = String::from_utf8_lossy(&buf);
     let body = redact_secrets(&body_raw, &job.secrets);
 
-    Ok(json!({
-        "forwarded": true,
-        "protocol": "http",
-        "target": job.target_summary,
-        "status": status,
-        "headers": resp_headers,
-        "body": body,
-        "truncated": truncated,
-    }))
+    Ok((
+        json!({
+            "forwarded": true,
+            "protocol": "http",
+            "status": status.as_u16(),
+            "headers": resp_headers,
+            "body": body,
+            "truncated": truncated,
+        }),
+        status.is_success(),
+    ))
 }
 
 #[cfg(test)]
@@ -912,7 +1034,7 @@ mod tests {
             let (client_in, server_in) = UnixStream::pair()?;
             let (mut client_out, mut server_out) = UnixStream::pair()?;
             let session = Arc::new(());
-            let access = SshAccess {
+            let access = ForwardAccess {
                 session: Arc::downgrade(&session),
                 expires: None,
             };
@@ -1010,22 +1132,24 @@ mod tests {
             let secret = Zeroizing::new("qa-only-login".to_owned());
             let job = SshJob {
                 review: ssh_review(command, Some("ops"), true),
-                access: SshAccess {
+                access: ForwardAccess {
                     session: Arc::downgrade(&session),
                     expires: None,
                 },
-                host: "qa.invalid".into(),
-                port: 22,
-                username: Some("ops".into()),
-                secrets: vec![secret.clone()],
-                password: Some(secret),
-                private_key: None,
-                passphrase: None,
                 command: command.into(),
                 timeout_secs: 5,
-                root: root.path().to_owned(),
-                askpass_bin: Some(std::env::current_exe()?),
-                target_summary: "ssh:qa.invalid:22".into(),
+                login: Arc::new(SshLogin {
+                    host: "qa.invalid".into(),
+                    port: 22,
+                    username: Some("ops".into()),
+                    secrets: vec![secret.clone()],
+                    password: Some(secret),
+                    private_key: None,
+                    passphrase: None,
+                    root: root.path().to_owned(),
+                    askpass_bin: Some(std::env::current_exe()?),
+                    target_summary: "ssh:qa.invalid:22".into(),
+                }),
             };
             // 只核对生成的 SSH 调用和管道状态，不运行远端命令。
             let mut mock = Command::new("/bin/sh");
@@ -1042,7 +1166,9 @@ mod tests {
             "#,
                 "ssh",
             ]);
-            let result = execute_ssh(job, mock)?;
+            let (result, success) =
+                execute_ssh(job, mock, Instant::now() + Duration::from_secs(5))?;
+            assert!(success);
             assert_eq!(result["exit_code"], 0);
             assert_eq!(result["stdout"], "ok");
             assert_eq!(result["stderr"], "Password: ");
@@ -1123,18 +1249,20 @@ mod tests {
             }
         });
         let secret = Zeroizing::new("TEST-ISOLATED-BEARER-9999".to_owned());
-        let result = execute(ForwardJob::Http(HttpJob {
-            method: "GET".into(),
-            url: format!("http://{addr}/check"),
-            headers: vec![(
-                "Authorization".into(),
-                Zeroizing::new(format!("Bearer {}", secret.as_str())),
-            )],
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Authorization",
+            format!("Bearer {}", secret.as_str()).parse()?,
+        );
+        let result = execute(ForwardJob::Http(Box::new(HttpJob {
+            method: Method::GET,
+            url: Url::parse(&format!("http://{addr}/check"))?,
+            headers,
             body: None,
             timeout_secs: 5,
             target_summary: format!("GET http://{addr}/check"),
             secrets: vec![secret],
-        }))?;
+        })))?;
         let _ = server.join();
         assert_eq!(result["status"], 200);
         assert!(!result.to_string().contains("fixture-session"));

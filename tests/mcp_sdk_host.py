@@ -19,6 +19,7 @@ async def main():
             tools = await session.list_tools()
             assert {tool.name for tool in tools.tools} == {
                 'read_fields',
+                'run_task',
                 'list_authorized_items',
                 'forward_ssh',
                 'forward_http',

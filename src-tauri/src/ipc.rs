@@ -28,7 +28,7 @@ pub fn serve(
     })
 }
 
-const MAX_FRAME: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 
 fn encode_request(token: &str, tool: &str, args: &Value) -> Result<Vec<u8>> {
     let request = json!({"token":token,"tool":tool,"args":args});

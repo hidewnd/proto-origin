@@ -43,6 +43,7 @@ function labels(t) {
     site: t("同站点所有请求（含删除）", "All requests on this origin, including DELETE"),
     server: t("当前服务器的基础查询", "Basic queries on this server"),
     read_fields: t("读取明文", "Read plaintext"),
+    run_task: t("任务审批", "Task approval"),
     forward_ssh: t("SSH 转发", "SSH forwarding"),
     elevation: t("SSH 提权", "SSH elevation"),
     unverified: t("SSH 命令复核", "SSH command review"),
@@ -189,9 +190,20 @@ function httpMethodTone(method) {
   return "ok";
 }
 
+function sshTarget(d, { t, esc }) {
+  const keyLabel = d.key_name || (d.login === "key" ? t("内嵌私钥", "Inline key") : t("密码登录", "Password login"));
+  return `
+    <div class="demand-overview-target">
+      <span class="glyph demand-target-icon" style="--glyph:url('icons/server.png')" aria-hidden="true"></span>
+      <strong class="demand-target-name">${esc(d.item_name)}</strong>
+      <span class="demand-endpoint" dir="ltr"><span class="demand-endpoint-user">${esc(d.username)}</span><span class="demand-endpoint-sep">@</span><span class="demand-endpoint-host">${esc(d.host)}:${esc(d.port)}</span></span>
+      <span class="demand-key-chip"><span class="glyph" style="--glyph:url('icons/${d.login === "password" ? "safe" : "rsa"}.png')" aria-hidden="true"></span><span>${esc(keyLabel)}</span></span>
+    </div>`;
+}
+
 function renderRequestPreview(req, { t, esc }) {
-  const d = req.details;
   const codeBlocks = [];
+  const d = req.details;
   const pushCode = (opts) => {
     const block = renderCodePanel({ ...opts, index: codeBlocks.length, t, esc });
     codeBlocks.push(block.raw);
@@ -199,6 +211,100 @@ function renderRequestPreview(req, { t, esc }) {
   };
   const badge = (text, tone = "neutral") =>
     `<span class="demand-badge is-${esc(tone)}">${esc(text)}</span>`;
+
+  const renderHttp = (d) => {
+    const methodTone = httpMethodTone(d.method);
+    const fieldChips = d.fields
+      .map(
+        (f) =>
+          `<span class="demand-kv-chip is-mono" dir="ltr">${esc(f.location)} → ${esc(f.field)}</span>`,
+      )
+      .join("");
+    const queryChips = d.query
+      .map(
+        (q) =>
+          `<span class="demand-kv-chip is-mono" dir="ltr">${esc(q.key)} = ${esc(formatPreviewScalar(q.value))}</span>`,
+      )
+      .join("");
+    const headerChips = d.headers
+      .map((hName) => `<span class="demand-kv-chip is-mono" dir="ltr">${esc(hName)}</span>`)
+      .join("");
+    const rows = [];
+    if (d.item_name) {
+      rows.push(`<dt>${esc(t("目标条目", "Target"))}</dt><dd>${esc(d.item_name)}</dd>`);
+    }
+    rows.push(`<dt>${esc(t("认证注入", "Auth"))}</dt><dd><div class="demand-chip-list">${badge(d.auth_mode)}${fieldChips}</div></dd>`);
+    if (queryChips) {
+      rows.push(`<dt>${esc(t("查询参数", "Query"))}</dt><dd><div class="demand-chip-list">${queryChips}</div></dd>`);
+    }
+    if (headerChips) {
+      rows.push(`<dt>${esc(t("请求头", "Headers"))}</dt><dd><div class="demand-chip-list">${headerChips}</div></dd>`);
+    }
+    const overview = `
+      <div class="demand-overview">
+        <div class="demand-http-line" dir="ltr">
+          <span class="demand-method-badge is-${esc(methodTone)}">${esc(d.method)}</span>
+          <span class="demand-http-url"><span class="demand-http-origin">${esc(d.origin)}</span><strong class="demand-http-path">${esc(d.path)}</strong></span>
+        </div>
+        <dl class="demand-kv-grid">${rows.join("")}</dl>
+      </div>`;
+    let bodyHtml = "";
+    if (d.body !== null) {
+      const bodyText =
+        typeof d.body === "string" ? d.body : JSON.stringify(d.body, null, 2);
+      bodyHtml = pushCode({
+        label: t("请求体", "REQUEST BODY"),
+        text: bodyText,
+        tone: "neutral",
+        prompt: "1",
+      });
+    }
+    return `<div class="demand-preview">${overview}${bodyHtml}</div>`;
+  };
+
+  if (d?.kind === "task") {
+    const { ssh, steps } = d;
+    const reviewLabels = {
+      unverified: t("权限未知 · 另行确认", "Unverified · Separate approval"),
+      sudo_password: t("sudo 密码代填 · 另行确认", "sudo password · Separate approval"),
+      elevated: t("提权 · 另行确认", "Elevation · Separate approval"),
+    };
+    const reviews = steps.filter((step) => step.review).length;
+    const target = ssh ? sshTarget(ssh, { t, esc }) : `<strong class="demand-target-name">${esc(d.item_name)}</strong>`;
+    const rows = steps.map((step, index) => {
+      let content;
+      if (step.kind === "ssh") {
+        const review = step.review ? badge(reviewLabels[step.review], "danger") : "";
+        content = `<div class="demand-task-command"><code dir="ltr">${esc(step.command)}</code>${review}</div>`;
+      } else if (step.kind === "read_fields") {
+        content = `<div class="demand-overview-target">
+          <strong>${esc(t("向 AI 返回明文", "Return plaintext to AI"))}</strong>
+          ${step.fields.map((key) => `<span class="demand-kv-chip is-mono" dir="ltr">${esc(key)}</span>`).join("")}
+        </div>`;
+      } else {
+        content = renderHttp(step);
+      }
+      return `<li><span class="demand-task-index">${index + 1}</span>${content}</li>`;
+    }).join("");
+    const note = reviews
+      ? t(`其中 ${reviews} 条命令需要单独确认。全部获批后按顺序执行，任一步失败即停止。`, `${reviews === 1 ? "One command needs" : reviews + " commands need"} separate approval. After all approvals, steps run in order and stop on failure.`)
+      : t("仅按清单顺序执行一次，任一步失败即停止。", "Run these steps once, in order. Stop on failure.");
+    return {
+      html: `<div class="demand-preview">
+        <div class="demand-overview">
+          <strong class="demand-task-goal">${esc(d.goal)}</strong>
+          ${target}
+          ${ssh ? `<span class="muted">${esc(t("由本机使用登录凭据，密码和私钥不会发给 AI。", "This device handles login. Passwords and private keys stay out of AI responses."))}</span>` : ""}
+        </div>
+        <div class="demand-task-caption">
+          <strong>${esc(t(`共 ${steps.length} 步`, steps.length === 1 ? "1 step" : `${steps.length} steps`))}</strong>
+          <span>${esc(note)}</span>
+        </div>
+        <ol class="demand-task-steps">${rows}</ol>
+      </div>`,
+      codeBlocks,
+    };
+  }
 
   if (d?.kind === "ssh") {
     const reviewMap = {
@@ -242,17 +348,10 @@ function renderRequestPreview(req, { t, esc }) {
       },
     };
     const meta = reviewMap[d.review] || reviewMap.none;
-    const keyChip = d.key_name
-      ? `<span class="demand-key-chip"><span class="glyph glyph-rsa" style="--glyph:url('icons/rsa.png')" aria-hidden="true"></span><span>${esc(d.key_name)}</span></span>`
-      : "";
     const overview = `
       <div class="demand-overview">
-        <div class="demand-overview-target">
-          <span class="glyph demand-target-icon" style="--glyph:url('icons/server.png')" aria-hidden="true"></span>
-          <strong class="demand-target-name">${esc(d.item_name)}</strong>
-          <span class="demand-endpoint" dir="ltr"><span class="demand-endpoint-user">${esc(d.username)}</span><span class="demand-endpoint-sep">@</span><span class="demand-endpoint-host">${esc(d.host)}:${esc(d.port)}</span></span>
-          ${keyChip}
-        </div>
+        ${d.goal ? `<strong class="demand-task-goal">${esc(t(`第 ${d.step}/${d.total} 步`, `Step ${d.step}/${d.total}`))} · ${esc(d.goal)}</strong>` : ""}
+        ${sshTarget(d, { t, esc })}
         <div class="demand-overview-badges">${meta.badges.join("")}</div>
       </div>`;
     const cmdHtml = pushCode({
@@ -268,61 +367,7 @@ function renderRequestPreview(req, { t, esc }) {
   }
 
   if (d?.kind === "http") {
-    const methodTone = httpMethodTone(d.method);
-    const fieldChips = Array.isArray(d.fields) && d.fields.length
-      ? d.fields
-          .map(
-            (f) =>
-              `<span class="demand-kv-chip is-mono" dir="ltr">${esc(f.location)} → ${esc(f.field)}</span>`,
-          )
-          .join("")
-      : "";
-    const queryChips = Array.isArray(d.query) && d.query.length
-      ? d.query
-          .map(
-            (q) =>
-              `<span class="demand-kv-chip is-mono" dir="ltr">${esc(q.key)} = ${esc(formatPreviewScalar(q.value))}</span>`,
-          )
-          .join("")
-      : "";
-    const headerChips = Array.isArray(d.headers) && d.headers.length
-      ? d.headers
-          .map((hName) => `<span class="demand-kv-chip is-mono" dir="ltr">${esc(hName)}</span>`)
-          .join("")
-      : "";
-    const rows = [
-      `<dt>${esc(t("目标条目", "Target"))}</dt><dd>${esc(d.item_name)}</dd>`,
-      `<dt>${esc(t("认证注入", "Auth"))}</dt><dd><div class="demand-chip-list">${badge(d.auth_mode || "none", "neutral")}${fieldChips}</div></dd>`,
-    ];
-    if (queryChips) {
-      rows.push(`<dt>${esc(t("查询参数", "Query"))}</dt><dd><div class="demand-chip-list">${queryChips}</div></dd>`);
-    }
-    if (headerChips) {
-      rows.push(`<dt>${esc(t("请求头", "Headers"))}</dt><dd><div class="demand-chip-list">${headerChips}</div></dd>`);
-    }
-    const overview = `
-      <div class="demand-overview">
-        <div class="demand-http-line" dir="ltr">
-          <span class="demand-method-badge is-${esc(methodTone)}">${esc(d.method)}</span>
-          <span class="demand-http-url"><span class="demand-http-origin">${esc(d.origin)}</span><strong class="demand-http-path">${esc(d.path)}</strong></span>
-        </div>
-        <dl class="demand-kv-grid">${rows.join("")}</dl>
-      </div>`;
-    let bodyHtml = "";
-    if (d.body !== null && d.body !== undefined) {
-      const bodyText =
-        typeof d.body === "string" ? d.body : JSON.stringify(d.body, null, 2);
-      bodyHtml = pushCode({
-        label: t("请求体", "REQUEST BODY"),
-        text: bodyText,
-        tone: "neutral",
-        prompt: "1",
-      });
-    }
-    return {
-      html: `<div class="demand-preview">${overview}${bodyHtml}</div>`,
-      codeBlocks,
-    };
+    return { html: renderHttp(d), codeBlocks };
   }
 
   if (d?.kind === "read_fields") {
@@ -412,7 +457,7 @@ function wirePreviewControls(dialog, codeBlocks, t, onResize) {
     const toggleExpand = () => {
       const next = !panel.classList.contains("is-expanded");
       panel.classList.toggle("is-expanded", next);
-      dialog.classList.toggle("is-expanded", next);
+      dialog.classList.toggle("is-expanded", Boolean(dialog.querySelector("[data-cmd-panel].is-expanded")));
       expandBtn.setAttribute("aria-pressed", String(next));
       expandBtn.textContent = next ? t("收起", "Collapse") : t("展开", "Expand");
       requestAnimationFrame(syncOverflow);
@@ -1499,6 +1544,9 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
           "此命令可能以 root 或其他用户身份执行，请核对服务器、账号和完整命令。",
           "This command may run as root or another user. Check the server, account, and full command.",
         );
+      } else if (req.tool === "run_task") {
+        title = t("确认任务清单", "Review task");
+        allow = t("批准本次任务", "Approve task once");
       } else if (req.tool === "read_fields") {
         allow = t("允许读取明文", "Allow plaintext");
         warning = t(
@@ -1528,6 +1576,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
       };
       const cooldownOptions = [req.cooldown, ...[300, 900, 3600].filter((v) => v > req.cooldown)];
       const preview = renderRequestPreview(req, { t, esc });
+      const once = req.details?.kind === "task" ? "" : `<div class="demand-once-row"><span class="demand-field-title">${esc(t("授权时长", "Approval duration"))}</span><span class="mcp-gui-tag">${esc(req.elevation ? names.once : t("仅本次生效（受策略上限限制）", "Once only (policy limit)"))}</span></div>`;
       const d = modal(
         title,
         `
@@ -1563,7 +1612,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
                   <label class="connection-field">${esc(t("授权范围", "Scope"))}<select name="scope">${req.scopes.map((s) => `<option value="${esc(s)}">${esc(names[s])}</option>`).join("")}</select></label>
                   <p class="muted">${esc(t("限时授权由此客户端的所有任务共享，使用不会延长有效期。", "All tasks in this client share the grant. Use does not extend expiry."))}</p>
                 </div>`
-              : `<div class="demand-once-row"><span class="demand-field-title">${esc(t("授权时长", "Approval duration"))}</span><span class="mcp-gui-tag">${esc(req.elevation ? names.once : t("仅本次生效（受策略上限限制）", "Once only (policy limit)"))}</span></div>`
+              : once
           }
           <label class="connection-field">${esc(t("拒绝后冷却", "Cooldown if denied"))}<select name="cooldown">
             ${cooldownOptions.map((v) => `<option value="${v}">${esc(formatCooldown(v, t))}</option>`).join("")}</select></label>

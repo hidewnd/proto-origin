@@ -57,6 +57,25 @@ impl Setup {
             AccessPlan::Forward { tool, .. } => Ok(json!({"plan":tool})),
         }
     }
+    fn approved_task(&mut self, args: &Value) -> Result<forward::TaskJob> {
+        let AccessPlan::Forward {
+            job: ForwardJob::Task(task),
+            ..
+        } = self.session.prepare(
+            &mut self.vault,
+            CODEX,
+            "",
+            "run_task",
+            args,
+            self.now,
+            self.root.path(),
+            None,
+        )?
+        else {
+            panic!("expected approved task")
+        };
+        Ok(task)
+    }
     fn decide(&mut self, id: &Value, minutes: u32, scope: &str) -> Result<()> {
         self.session.decide(
             &self.vault,
@@ -248,6 +267,569 @@ fn unverified_source_cancellation_expiry_and_denial_do_not_grant_access() -> Res
 }
 
 #[test]
+fn task_groups_target_lookup_fields_and_ssh_but_reviews_each_elevation() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"ask_metadata":true,"ssh_all":false,"ssh_minutes":0}))?;
+    let key = s.vault.command("save", &json!({"item":{
+        "name":"qa-key","kind":"rsa","fields":[
+            {"id":"private_key","label":"Private Key","mode":"secret","value":"TEST-PRIVATE-KEY"}
+        ]
+    }}))?;
+    let mut server =
+        crate::grants::tests::make_server_item("staging", "192.0.2.8", "ops", "TEST-PASSWORD");
+    server["fields"][5]["value"] = key["id"].clone();
+    let id = s.vault.command("save", &json!({"item":server}))?["id"].clone();
+    let mut args = json!({
+        "goal":"检查测试服务", "target":"staging",
+        "steps":[
+            {"tool":"read_fields","field_ids":["host","username"]},
+            {"tool":"forward_ssh","command":"id"},
+            {"tool":"forward_ssh","command":"sudo id"},
+            {"tool":"forward_ssh","command":"pwd"},
+            {"tool":"forward_ssh","command":"sudo id"}
+        ]
+    });
+    let first = s.call(CODEX, "", "run_task", args.clone())?;
+    assert_eq!(first["status"], "pending");
+    assert!(!first.to_string().contains("192.0.2.8"));
+    let snapshot = s.session.snapshot();
+    assert_eq!(snapshot["pending"].as_array().unwrap().len(), 1);
+    let view = &snapshot["pending"][0];
+    assert_eq!(view["item"], id);
+    assert_eq!(view["max_minutes"], 0);
+    assert_eq!(view["details"]["goal"], "检查测试服务");
+    assert_eq!(
+        view["details"]["steps"][0]["fields"],
+        json!(["host", "username"])
+    );
+    assert_eq!(view["details"]["ssh"]["key_name"], "qa-key");
+    assert_eq!(view["details"]["ssh"]["host"], "192.0.2.8");
+    assert_eq!(view["details"]["steps"][1]["command"], "command -p id");
+    assert!(view["details"]["steps"][1]["review"].is_null());
+    assert_eq!(view["details"]["steps"][2]["review"], "sudo_password");
+    assert_eq!(view["details"]["steps"][3]["command"], "command -p pwd");
+    for expected in [
+        "检查测试服务",
+        "ops@192.0.2.8:22",
+        "qa-key",
+        "sudo id",
+        "另行确认",
+    ] {
+        assert!(
+            view["summary"].as_str().unwrap().contains(expected),
+            "{expected}"
+        );
+    }
+    for secret in ["TEST-PRIVATE-KEY", "TEST-PASSWORD"] {
+        assert!(!view.to_string().contains(secret));
+    }
+    assert!(s.decide(&first["approval_id"], 5, "server").is_err());
+    s.decide(&first["approval_id"], 0, "once")?;
+    args["approval_id"] = first["approval_id"].clone();
+    assert!(s.call(OTHER, "", "run_task", args.clone()).is_err());
+    let mut reordered = args.clone();
+    reordered["steps"].as_array_mut().unwrap().swap(1, 3);
+    assert_eq!(
+        s.call(CODEX, "", "run_task", reordered)
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    for step in [3, 5] {
+        let mut changed = args.clone();
+        changed["steps"][3]["command"] = json!("date");
+        assert!(s.call(CODEX, "", "run_task", changed).is_err());
+        let pending = s.call(CODEX, "", "run_task", args.clone())?;
+        assert_eq!(pending["status"], "pending");
+        assert_ne!(pending["approval_id"], args["approval_id"]);
+        assert_eq!(
+            s.call(CODEX, "", "run_task", args.clone())
+                .unwrap_err()
+                .to_string(),
+            "APPROVAL_USED"
+        );
+        let snapshot = s.session.snapshot();
+        assert_eq!(snapshot["pending"].as_array().unwrap().len(), 1);
+        let review = &snapshot["pending"][0];
+        assert_eq!(review["elevation"], true);
+        assert_eq!(review["sudo_password"], true);
+        assert_eq!(review["details"]["command"], "sudo id");
+        assert_eq!(review["details"]["step"], step);
+        assert_eq!(review["max_minutes"], 0);
+        s.decide(&pending["approval_id"], 0, "once")?;
+        args["approval_id"] = pending["approval_id"].clone();
+    }
+    let task = s.approved_task(&args)?;
+    let [forward::TaskStep::Read(fields), commands @ ..] = task.steps.as_slice() else {
+        panic!("expected field read first")
+    };
+    assert_eq!(fields["host"]["value"], "192.0.2.8");
+    assert_eq!(commands.len(), 4);
+    for (command, expected) in
+        commands
+            .iter()
+            .zip(["command -p id", "sudo id", "command -p pwd", "sudo id"])
+    {
+        let forward::TaskStep::Ssh(job) = command else {
+            panic!("expected SSH command")
+        };
+        assert_eq!(job.command, expected);
+        assert_eq!(
+            matches!(job.review, Some(forward::SshReview::SudoPassword(_))),
+            expected == "sudo id"
+        );
+    }
+    assert_eq!(
+        s.call(CODEX, "", "run_task", args).unwrap_err().to_string(),
+        "APPROVAL_USED"
+    );
+    assert!(s.session.permits.is_empty());
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "forward_ssh",
+            json!({"item_ref":id,"command":"pwd"})
+        )?["status"],
+        "pending"
+    );
+    let audit = command(&mut s.vault, "audit", &json!({}))?.to_string();
+    assert!(audit.contains("run_task"));
+    for text in [
+        "TEST-PRIVATE-KEY",
+        "TEST-PASSWORD",
+        "sudo id",
+        "检查测试服务",
+    ] {
+        assert!(!audit.contains(text));
+    }
+    Ok(())
+}
+
+#[test]
+fn task_keeps_the_approving_phone_through_desktop_elevation() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"phone":{"id":"phone","box_pk":"fixture","sign_pk":"fixture"}}))?;
+    s.session.mobile_peers.insert("phone".into());
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "fixture");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let mut args = json!({"goal":"核对账号","item_ref":id,"steps":[
+        {"tool":"forward_ssh","command":"id"},
+        {"tool":"forward_ssh","command":"sudo id"}
+    ]});
+    let first = s.call(CODEX, "", "run_task", args.clone())?;
+    s.session.decide(
+        &s.vault,
+        &json!({"id":first["approval_id"],"approved":true,"minutes":0}),
+        "phone",
+        s.now,
+    )?;
+    args["approval_id"] = first["approval_id"].clone();
+    let sudo = s.call(CODEX, "", "run_task", args.clone())?;
+    s.decide(&sudo["approval_id"], 0, "once")?;
+    args["approval_id"] = sudo["approval_id"].clone();
+    s.session.disconnect_mobile(Some("phone"));
+    assert_eq!(
+        s.call(CODEX, "", "run_task", args).unwrap_err().to_string(),
+        "APPROVAL_EXPIRED"
+    );
+    Ok(())
+}
+
+#[test]
+fn task_and_single_http_respect_the_same_item_capabilities_with_manual_access() -> Result<()> {
+    let mut s = Setup::new()?;
+    command(
+        &mut s.vault,
+        "mcp_policy_save",
+        &json!({"forward":{"allow_unpinned_hosts":true}}),
+    )?;
+    let key = s.vault.command(
+        "save",
+        &json!({"item":{"kind":"rsa","name":"qa-key","fields":[
+            {"id":"private_key","label":"Private Key","mode":"secret","value":"QA-KEY"}
+        ]}}),
+    )?;
+    let grant = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({
+            "mode":"forward","minutes":10,"type_scope":{"rsa":["private_key"]}
+        }),
+    )?;
+    let code = grant["token"].as_str().unwrap();
+    let task = json!({"goal":"检查服务","item_ref":key["id"],"steps":[
+        {"tool":"forward_http","method":"GET","url":"https://qa.invalid/"}
+    ]});
+    let single = json!({"item_ref":key["id"],"method":"GET","url":"https://qa.invalid/"});
+    for (tool, args) in [("run_task", task), ("forward_http", single)] {
+        assert_eq!(
+            s.call(CODEX, code, tool, args).unwrap_err().to_string(),
+            "UNSUPPORTED_PROTOCOL"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn task_denial_cools_down_the_same_elevation_without_blocking_normal_ssh() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"cooldown_seconds":10}))?;
+    let server = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "TEST-PASSWORD");
+    let id = s.vault.command("save", &json!({"item":server}))?["id"].clone();
+    let mut args = json!({"goal":"核对账号","target":"qa.invalid","steps":[
+        {"tool":"forward_ssh","command":"id"},
+        {"tool":"forward_ssh","command":"sudo id"}
+    ]});
+    let original = args.clone();
+    let first = s.call(CODEX, "", "run_task", args.clone())?;
+    s.decide(&first["approval_id"], 0, "once")?;
+    args["approval_id"] = first["approval_id"].clone();
+    let second = s.call(CODEX, "", "run_task", args.clone())?;
+    args["approval_id"] = second["approval_id"].clone();
+    s.session.decide(
+        &s.vault,
+        &json!({"id":second["approval_id"],"approved":false}),
+        "desktop",
+        s.now,
+    )?;
+    assert_eq!(
+        s.call(CODEX, "", "run_task", args).unwrap_err().to_string(),
+        "APPROVAL_DENIED"
+    );
+    assert_eq!(
+        s.call(CODEX, "", "run_task", original.clone())?["error"],
+        "APPROVAL_COOLDOWN"
+    );
+    let sudo = json!({"item_ref":id,"command":"sudo id"});
+    assert_eq!(
+        s.call(CODEX, "", "forward_ssh", sudo.clone())?["error"],
+        "APPROVAL_COOLDOWN"
+    );
+    assert!(s.session.snapshot()["pending"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let plain =
+        json!({"goal":"核对账号","item_ref":id,"steps":[{"tool":"forward_ssh","command":"id"}]});
+    assert_eq!(s.call(CODEX, "", "run_task", plain)?["status"], "pending");
+    s.now += 10;
+    let single = s.call(CODEX, "", "forward_ssh", sudo.clone())?;
+    s.decide(&single["approval_id"], 0, "once")?;
+    let review = s.call(
+        CODEX,
+        "",
+        "forward_ssh",
+        json!({"item_ref":id,"command":"sudo id","approval_id":single["approval_id"]}),
+    )?;
+    s.session.decide(
+        &s.vault,
+        &json!({"id":review["approval_id"],"approved":false}),
+        "desktop",
+        s.now,
+    )?;
+    assert_eq!(
+        s.call(CODEX, "", "run_task", original)?["error"],
+        "APPROVAL_COOLDOWN"
+    );
+    Ok(())
+}
+
+#[test]
+fn task_rejects_ambiguous_targets_hidden_data_and_out_of_scope_steps_before_prompting() -> Result<()>
+{
+    let mut s = Setup::new()?;
+    s.enable(json!({"hidden":["host","notes"]}))?;
+    let item = crate::grants::tests::make_server_item("qa", "192.0.2.9", "ops", "TEST-PASSWORD");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let other =
+        crate::grants::tests::make_server_item("other", "192.0.2.10", "ops", "TEST-PASSWORD");
+    s.vault.command("save", &json!({"item":other}))?;
+    let step = json!({"tool":"forward_ssh","command":"pwd"});
+    for args in [
+        json!({"goal":" ","target":"qa","steps":[step]}),
+        json!({"goal":"x","target":"qa","steps":[]}),
+        json!({"goal":"x","target":"qa","steps":vec![step.clone();17]}),
+        json!({"goal":"x","target":"qa","item_ref":id,"steps":[step]}),
+        json!({"goal":"x","target":"qa","steps":[step,{"tool":"save_category","name":"x"}]}),
+        json!({"goal":"x","item_ref":id,"steps":[{"tool":"forward_ssh","item_ref":id,"command":"id"}]}),
+        json!({"goal":"x","item_ref":id,"steps":[{"tool":"forward_ssh","command":"id","approval_id":"other"}]}),
+        json!({"goal":"x","item_ref":id,"steps":[{"tool":"forward_ssh","command":"id","timeout_secs":-1}]}),
+        json!({"goal":"x","item_ref":id,"steps":[{"tool":"read_fields","field_ids":[]}]}),
+    ] {
+        assert_eq!(
+            s.call(CODEX, "", "run_task", args).unwrap_err().to_string(),
+            "INVALID_REQUEST"
+        );
+    }
+    // 两个服务器的别名相同，隐藏地址也不能用来定位。
+    for target in ["prod-alias", "192.0.2.9", "absent"] {
+        let args = json!({"goal":"查看目录","target":target,"steps":[step]});
+        assert_eq!(
+            s.call(CODEX, "", "run_task", args).unwrap_err().to_string(),
+            "INACCESSIBLE"
+        );
+    }
+    for (key, error) in [("host", "INACCESSIBLE"), ("password", "SECRET_ISOLATED")] {
+        let args = json!({"goal":"查看目录","item_ref":id,"steps":[step,{"tool":"read_fields","field_ids":[key]}]});
+        assert_eq!(
+            s.call(CODEX, "", "run_task", args).unwrap_err().to_string(),
+            error
+        );
+    }
+    let server = crate::grants::tests::make_server_item(
+        "long-password",
+        "qa.invalid",
+        "ops",
+        &"x".repeat(1024),
+    );
+    let invalid = s.vault.command("save", &json!({"item":server}))?["id"].clone();
+    let args = json!({"goal":"核对账号","item_ref":invalid,"steps":[step,{"tool":"forward_ssh","command":"sudo id"}]});
+    assert_eq!(
+        s.call(CODEX, "", "run_task", args).unwrap_err().to_string(),
+        "INVALID_REQUEST"
+    );
+    let args = json!({"goal":"查看目录","item_ref":id,"steps":[step]});
+    assert!(s.session.requests.is_empty());
+    assert_eq!(
+        s.call(CODEX, "", "run_task", args.clone())?["status"],
+        "pending"
+    );
+    s.enable(json!({"exclude_items":[id]}))?;
+    assert_eq!(
+        s.call(CODEX, "", "run_task", args).unwrap_err().to_string(),
+        "INACCESSIBLE"
+    );
+    Ok(())
+}
+
+#[test]
+fn task_binds_the_key_revision_and_stops_on_cancellation_lock_or_expiry() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({}))?;
+    let key = s.vault.command(
+        "save",
+        &json!({"item":{"name":"test-key","kind":"rsa","fields":[
+            {"id":"private_key","label":"Private Key","mode":"secret","value":"QA-KEY-ORIGINAL"}
+        ]}}),
+    )?["id"]
+        .clone();
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "TEST-PASSWORD");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let args = json!({"goal":"查看账号","item_ref":id,"key_item_ref":key,
+        "steps":[{"tool":"forward_ssh","command":"id"},{"tool":"forward_ssh","command":"pwd"}]});
+    let approve = |s: &mut Setup| -> Result<Value> {
+        let mut retry = args.clone();
+        retry["approval_id"] = s.call(CODEX, "", "run_task", args.clone())?["approval_id"].clone();
+        s.decide(&retry["approval_id"], 0, "once")?;
+        Ok(retry)
+    };
+    let retry = approve(&mut s)?;
+    let mut edited = s.vault.command("detail", &json!({"id":key,"edit":true}))?;
+    edited["fields"][0]["value"] = json!("QA-KEY-CHANGED");
+    s.vault.command("save", &json!({"item":edited}))?;
+    assert_eq!(
+        s.call(CODEX, "", "run_task", retry.clone())
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+
+    let retry = approve(&mut s)?;
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "get_approval_status",
+            json!({"approval_id":retry["approval_id"],"cancel":true})
+        )
+        .unwrap_err()
+        .to_string(),
+        "APPROVAL_CANCELLED"
+    );
+    assert_eq!(
+        s.call(CODEX, "", "run_task", retry)
+            .unwrap_err()
+            .to_string(),
+        "APPROVAL_CANCELLED"
+    );
+
+    let retry = approve(&mut s)?;
+    s.now += 61;
+    assert_eq!(
+        s.call(CODEX, "", "run_task", retry)
+            .unwrap_err()
+            .to_string(),
+        "APPROVAL_EXPIRED"
+    );
+
+    let retry = approve(&mut s)?;
+    let task = s.approved_task(&retry)?;
+    assert!(task.access.active());
+    s.session.lock(true);
+    assert!(!task.access.active());
+
+    let retry = approve(&mut s)?;
+    let task = s.approved_task(&retry)?;
+    assert!(task.access.active());
+    s.session.invalidate_item(key.as_str().unwrap());
+    assert!(!task.access.active());
+    Ok(())
+}
+
+#[test]
+fn task_manual_code_never_expands_scope_or_skips_ssh_review() -> Result<()> {
+    let mut s = Setup::new()?;
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "TEST-PASSWORD");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let issued = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({
+            "mode":"forward","minutes":10,"type_scope":{"server":["host","username","password"]}
+        }),
+    )?;
+    let token = issued["token"].as_str().unwrap();
+    let mut args = json!({"goal":"查看主机","item_ref":id,"steps":[
+        {"tool":"read_fields","field_ids":["host"]},{"tool":"forward_ssh","command":"id"}
+    ]});
+    assert_eq!(
+        s.call(CODEX, token, "run_task", args.clone())?["plan"],
+        "run_task"
+    );
+    args["steps"][0]["field_ids"] = json!(["port"]);
+    assert_eq!(
+        s.call(CODEX, token, "run_task", args.clone())
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    args["steps"][0]["field_ids"] = json!(["host"]);
+    args["steps"][1]["command"] = json!("id && sudo id");
+    let request = s.call(CODEX, token, "run_task", args.clone())?;
+    let view = s
+        .session
+        .view(request["approval_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(view["unverified_command"], true);
+    assert_eq!(view["sudo_password"], false);
+    s.decide(&request["approval_id"], 0, "once")?;
+    args["approval_id"] = request["approval_id"].clone();
+    command(&mut s.vault, "mcp_pause", &json!({"id":issued["id"]}))?;
+    assert_eq!(
+        s.call(CODEX, token, "run_task", args)
+            .unwrap_err()
+            .to_string(),
+        "AUTH_PAUSED"
+    );
+    Ok(())
+}
+
+#[test]
+fn task_http_uses_one_filtered_preview_and_stops_at_the_failed_step() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+
+    let mut s = Setup::new()?;
+    s.enable(json!({"ask_metadata":true,"hidden":["url"]}))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let mut item = s.vault.command("detail", &json!({"id":s.id,"edit":true}))?;
+    item["fields"][2]["value"] = json!(url);
+    s.vault.command("save", &json!({"item":item}))?;
+    let mut args = json!({"goal":"检查应用状态","target":"integration","steps":[
+        {"tool":"read_fields","field_ids":["service"]},
+        {"tool":"forward_http","method":"GET","url":"/health?token=QUERY-QA"},
+        {"tool":"forward_http","method":"GET","url":"/version"},
+        {"tool":"forward_http","method":"GET","url":"/never"}
+    ]});
+    let mut other = args.clone();
+    other["steps"][1]["url"] = json!("https://other.invalid/");
+    assert_eq!(
+        s.call(CODEX, "", "run_task", other)
+            .unwrap_err()
+            .to_string(),
+        "HOST_NOT_ALLOWED"
+    );
+    let mut malformed = args.clone();
+    malformed["steps"][3]["headers"] = json!({"X-Check":"bad\r\nvalue"});
+    assert_eq!(
+        s.call(CODEX, "", "run_task", malformed)
+            .unwrap_err()
+            .to_string(),
+        "INVALID_REQUEST"
+    );
+    assert!(s.session.snapshot()["pending"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let first = s.call(CODEX, "", "run_task", args.clone())?;
+    let snapshot = s.session.snapshot();
+    assert_eq!(snapshot["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["pending"][0]["details"]["steps"][1]["origin"], url);
+    for secret in ["private-qa-value", "QUERY-QA"] {
+        assert!(!snapshot.to_string().contains(secret));
+    }
+    s.decide(&first["approval_id"], 0, "once")?;
+    args["approval_id"] = first["approval_id"].clone();
+    let mut changed = args.clone();
+    changed["steps"][2]["method"] = json!("DELETE");
+    assert_eq!(
+        s.call(CODEX, "", "run_task", changed)
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    let job = ForwardJob::Task(s.approved_task(&args)?);
+    let server = std::thread::spawn(move || -> Result<()> {
+        for (path, status) in [
+            ("/health?token=QUERY-QA", "200 OK"),
+            ("/version", "503 Unavailable"),
+        ] {
+            let (mut socket, _) = listener.accept()?;
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+            let mut auth = false;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                    break;
+                }
+                auth |= line.eq_ignore_ascii_case("Authorization: Bearer private-qa-value\r\n");
+            }
+            assert!(auth);
+            let body = "private-qa-value";
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+        Ok(())
+    });
+    let result = forward::execute(job);
+    assert_eq!(forward_outcome(&result), "failed");
+    let result = result?;
+    assert_eq!(result["error"], "TASK_STEP_FAILED");
+    assert_eq!(result["failed_step"], 3);
+    assert_eq!(result["results"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        result["results"][0]["fields"]["service"]["value"],
+        "synthetic-api"
+    );
+    assert_eq!(result["results"][1]["status"], 200);
+    assert_eq!(result["results"][2]["status"], 503);
+    assert!(!result.to_string().contains("private-qa-value"));
+    assert!(!result.to_string().contains("127.0.0.1"));
+    server.join().unwrap()?;
+    Ok(())
+}
+
+#[test]
 fn ssh_exact_command_and_server_limits() -> Result<()> {
     let mut s = Setup::new()?;
     s.enable(json!({}))?;
@@ -256,6 +838,14 @@ fn ssh_exact_command_and_server_limits() -> Result<()> {
     let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
     let tool = "forward_ssh";
     let mut args = json!({"item_ref":id,"command":"whoami"});
+    for timeout in [json!(null), json!("15"), json!(4), json!(121)] {
+        let mut invalid = args.clone();
+        invalid["timeout_secs"] = timeout;
+        assert_eq!(
+            s.call(CODEX, "", tool, invalid).unwrap_err().to_string(),
+            "INVALID_REQUEST"
+        );
+    }
     let first = s.call(CODEX, "", tool, args.clone())?;
     s.decide(&first["approval_id"], 5, "exact")?;
     assert_eq!(s.call(CODEX, "", tool, args.clone())?["plan"], tool);
@@ -821,6 +1411,12 @@ fn automatic_search_never_indexes_private_url_parameters() -> Result<()> {
     let list = "list_authorized_items";
     let result = s.call(CODEX, "", list, json!({"query":"qa.invalid"}))?;
     assert_eq!(result["items"][0]["summary"]["url"], "https://qa.invalid");
+    let task = json!({"goal":"查找服务器","target":"https://server.invalid/private-path?token=fixture-only",
+        "steps":[{"tool":"read_fields","field_ids":["name"]}]});
+    assert_eq!(
+        s.call(CODEX, "", "run_task", task).unwrap_err().to_string(),
+        "INACCESSIBLE"
+    );
     for word in ["private-path", "fixture-only"] {
         assert_eq!(
             s.call(CODEX, "", list, json!({"query":word}))?["items"],
@@ -901,6 +1497,9 @@ fn http_approval_discloses_effective_fields_and_rejects_routing_overrides() -> R
     for extra in [
         json!({"auth_injection":{"mode":null}}),
         json!({"auth_injection":{"mode":"bearer","field":42}}),
+        json!({"timeout_secs":null}),
+        json!({"timeout_secs":121}),
+        json!({"auth_injection":{"mode":"header","header_name":"X-Key","prefix":"bad\n"}}),
         json!({"url":false}),
         json!({"headers":{"Host":"other.invalid"}}),
         json!({"auth_injection":{"mode":"header","header_name":"Host"}}),

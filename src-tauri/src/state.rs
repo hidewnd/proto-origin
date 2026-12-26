@@ -377,10 +377,7 @@ impl Engine {
                 job,
             } => {
                 let res = crate::forward::execute(job);
-                let outcome = match &res {
-                    Ok(_) => "ok",
-                    Err(e) => grants::audit_outcome(&e.to_string()),
-                };
+                let outcome = grants::forward_outcome(&res);
                 if let Some(v) = &self.vault {
                     self.record_forward_audit(
                         &v.instance,

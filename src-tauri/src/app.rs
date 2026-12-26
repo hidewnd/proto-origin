@@ -864,10 +864,7 @@ pub fn run() {
                             job,
                         } => {
                             let res = crate::forward::execute(job);
-                            let outcome = match &res {
-                                Ok(_) => "ok",
-                                Err(e) => crate::grants::audit_outcome(&e.to_string()),
-                            };
+                            let outcome = crate::grants::forward_outcome(&res);
                             if let Ok(state) = guard(&core) {
                                 state.record_forward_audit(
                                     &instance,

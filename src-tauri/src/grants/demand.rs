@@ -3,6 +3,8 @@ use super::*;
 use anyhow::{ensure, Context};
 use std::sync::Arc;
 
+mod task;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
@@ -91,17 +93,16 @@ impl Policy {
         Ok(())
     }
 
-    fn available(&self, item: &Item, now: i64) -> bool {
-        item.available(now)
-            && !self.exclude_types.contains(item.template_id())
-            && !self.exclude_items.contains(&item.id)
-            && !self
+    fn excludes(&self, item: &Item) -> bool {
+        self.exclude_types.contains(item.template_id())
+            || self.exclude_items.contains(&item.id)
+            || self
                 .exclude_categories
                 .contains(item.category.as_deref().unwrap_or("uncategorized"))
     }
 
     pub(super) fn fields(&self, item: &Item) -> Option<Vec<(String, bool)>> {
-        if !self.available(item, crate::vault::now()) {
+        if self.excludes(item) {
             return None;
         }
         let mut keys = COMMON_FIELD_KEYS
@@ -155,6 +156,17 @@ struct Operation {
     fields: BTreeSet<String>,
     method: String,
     key_item: Option<String>,
+    // 合并申请仍受所含各单项的拒绝冷却约束。
+    components: BTreeSet<(&'static str, bool)>,
+}
+
+impl Operation {
+    fn blocked_by(&self, denied: &Target) -> bool {
+        self.target == *denied
+            || (self.target.source == denied.source
+                && self.target.item == denied.item
+                && self.components.contains(&(denied.tool, denied.elevation)))
+    }
 }
 
 #[derive(Clone)]
@@ -182,11 +194,18 @@ impl Permit {
     }
 }
 
+// 后续确认和执行都依赖前面已批准的手机或限时授权。
+#[derive(Default)]
+struct Approval {
+    permit: Option<String>,
+    phone: Option<String>,
+}
+
 struct Request {
     operation: Operation,
-    // 由限时授权发起的二次确认不得在原授权撤销或到期后继续生效。
-    parent_permit: Option<String>,
-    phone: Option<String>,
+    approved: Approval,
+    review_step: Option<usize>,
+    pending_phone: Option<String>,
     view: Value,
     // 桌面端结构化预览独立存放，避免增大手机中继载荷并保持旧版消息协议兼容。
     details: Value,
@@ -208,11 +227,10 @@ struct Cooldown {
     expires: i64,
 }
 
-// SSH 进程在 Engine 锁外运行。会话持有唯一的强引用，撤销时登录助手和执行线程同时失效。
-struct RunningSsh {
+// SSH 和整份任务均在 Engine 锁外运行。撤销时登录助手、当前 SSH 及后续步骤同时失效。
+struct RunningAccess {
     operation: Operation,
-    permit: Option<String>,
-    phone: Option<String>,
+    approved: Approval,
     access: Arc<()>,
 }
 
@@ -223,7 +241,7 @@ pub(crate) struct Session {
     requests: BTreeMap<String, Request>,
     permits: Vec<Permit>,
     cooldowns: Vec<Cooldown>,
-    running_ssh: Vec<RunningSsh>,
+    running: Vec<RunningAccess>,
 }
 
 fn audit(v: &Vault, id: &str, op: &Operation, state: &str, scope: &str) {
@@ -244,7 +262,7 @@ fn audit(v: &Vault, id: &str, op: &Operation, state: &str, scope: &str) {
 
 impl Session {
     pub fn clear_access(&mut self) {
-        self.running_ssh.clear();
+        self.running.clear();
         self.requests.clear();
         self.permits.clear();
         self.cooldowns.clear();
@@ -260,38 +278,39 @@ impl Session {
             .retain(|_, r| keep(&r.operation.target.source));
         self.permits.retain(|p| keep(&p.operation.target.source));
         self.cooldowns.retain(|c| keep(&c.target.source));
-        self.running_ssh
-            .retain(|r| keep(&r.operation.target.source));
+        self.running.retain(|r| keep(&r.operation.target.source));
     }
 
     pub fn invalidate_item(&mut self, id: &str) {
         let changed = |op: &Operation| op.target.item == id || op.key_item.as_deref() == Some(id);
         self.requests.retain(|_, r| !changed(&r.operation));
         self.permits.retain(|p| !changed(&p.operation));
-        self.running_ssh.retain(|r| !changed(&r.operation));
+        self.running.retain(|r| !changed(&r.operation));
     }
 
     pub fn invalidate_grant(&mut self, id: &str) {
         self.requests.retain(|_, r| r.operation.manual_id != id);
         self.permits.retain(|p| p.operation.manual_id != id);
-        self.running_ssh.retain(|r| r.operation.manual_id != id);
+        self.running.retain(|r| r.operation.manual_id != id);
     }
 
     // 解绑时只清除该手机尚可决定或已经批准的请求。桌面独立作出的决定仍有效。
     pub fn disconnect_mobile(&mut self, device: Option<&str>) {
         let removed = |id: &str| device.is_none_or(|peer| peer == id);
         self.mobile_peers.retain(|id| !removed(id));
-        self.requests
-            .retain(|_, r| !r.phone.as_deref().is_some_and(removed));
+        self.requests.retain(|_, r| {
+            !r.pending_phone.as_deref().is_some_and(removed)
+                && !r.approved.phone.as_deref().is_some_and(removed)
+        });
         self.permits
             .retain(|p| p.device == "desktop" || !removed(&p.device));
-        self.running_ssh
-            .retain(|r| !r.phone.as_deref().is_some_and(removed));
+        self.running
+            .retain(|r| !r.approved.phone.as_deref().is_some_and(removed));
         self.prune(crate::vault::now());
     }
 
     pub fn lock(&mut self, restore: bool) {
-        self.running_ssh.clear();
+        self.running.clear();
         self.requests.clear();
         self.cooldowns.clear();
         self.mobile_peers.clear();
@@ -305,9 +324,10 @@ impl Session {
         self.permits.retain(|p| p.expires > now);
         let active = |id: &String| self.permits.iter().any(|permit| &permit.id == id);
         self.requests
-            .retain(|_, r| r.expires > now && r.parent_permit.as_ref().is_none_or(active));
-        self.running_ssh
-            .retain(|r| Arc::weak_count(&r.access) > 0 && r.permit.as_ref().is_none_or(active));
+            .retain(|_, r| r.expires > now && r.approved.permit.as_ref().is_none_or(active));
+        self.running.retain(|r| {
+            Arc::weak_count(&r.access) > 0 && r.approved.permit.as_ref().is_none_or(active)
+        });
         self.cooldowns.retain(|c| c.expires > now);
     }
 
@@ -384,7 +404,7 @@ impl Session {
         );
         if device != "desktop" {
             ensure!(
-                r.phone.as_deref() == Some(device) && self.mobile_peers.contains(device),
+                r.pending_phone.as_deref() == Some(device) && self.mobile_peers.contains(device),
                 "INACCESSIBLE"
             );
         }
@@ -400,16 +420,20 @@ impl Session {
             r.view = Value::Null;
             r.state = State::Denied;
             r.expires = now + seconds as i64;
+            let mut target = op.target.clone();
+            // 任务和单次 SSH 共用提权冷却，普通命令不受影响。
+            if target.elevation {
+                target.tool = "forward_ssh";
+            }
             self.cooldowns.push(Cooldown {
-                target: op.target.clone(),
+                target: target.clone(),
                 expires: r.expires,
             });
             audit(v, id, op, "denied", device);
-            let target = op.target.clone();
             for other in self
                 .requests
                 .values_mut()
-                .filter(|x| x.state == State::Waiting && x.operation.target == target)
+                .filter(|x| x.state == State::Waiting && x.operation.blocked_by(&target))
             {
                 other.view = Value::Null;
                 other.state = State::Denied;
@@ -442,9 +466,10 @@ impl Session {
             });
         }
         r.view = Value::Null;
-        if device == "desktop" {
-            r.phone = None;
+        if device != "desktop" {
+            r.approved.phone = Some(device.into());
         }
+        r.pending_phone = None;
         r.state = State::Approved;
         // 接近申请期限才批准时，为异步重提预留一次领取时间。
         r.expires = now + 60;
@@ -465,7 +490,8 @@ impl Session {
             req.view = Value::Null;
             req.state = State::Cancelled;
             self.permits.retain(|p| p.id != id);
-            self.running_ssh.retain(|r| r.permit.as_deref() != Some(id));
+            self.running
+                .retain(|r| r.approved.permit.as_deref() != Some(id));
         }
         let status = match req.state {
             State::Waiting => "pending",
@@ -515,31 +541,61 @@ fn preview_value(key: &str, value: &Value) -> Value {
     }
 }
 
-// 操作级别的匹配先于凭据注入。较宽的授权仍绑定同一条目版本、认证配置和实际目标。
+// 只有审批会话推进复核位置，客户端不能指定哪些步骤已确认。
 struct Preview {
     op: Operation,
+    task_review: Option<(usize, forward::SshReview)>,
     summary: String,
     details: Value,
     max: u32,
     scopes: Vec<&'static str>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn preview(
+impl forward::SshReview {
+    fn labels(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::SudoPassword(_) => (
+                "sudo · 按需代填服务器密码一次 / sudo · Allow password once",
+                "sudo_password",
+            ),
+            Self::Elevated => (
+                "SSH 提权 · 仅本次，不代填密码 / Elevation · No autofill",
+                "elevated",
+            ),
+            Self::Unverified => (
+                "权限未知 · 仅本次，不代填密码 / Unverified · No autofill",
+                "unverified",
+            ),
+        }
+    }
+}
+
+impl PreparedSsh {
+    fn target_details(&self) -> Value {
+        json!({
+            "item_name": self.item_name,
+            "username": self.login.username.as_deref().unwrap_or("(local user)"),
+            "host": self.login.host,
+            "port": self.login.port,
+            "key_name": self.key_name,
+            "login": if self.login.private_key.is_some() { "key" } else { "password" },
+        })
+    }
+}
+
+fn prepare_operation(
     v: &Vault,
     policy: &McpPolicy,
-    source: Source,
+    grant: &Grant,
     manual: &str,
-    tool: &'static str,
-    args: &Value,
-    now: i64,
-    ssh: Option<&PreparedSsh>,
-) -> Result<Preview> {
+    call: &AccessCall<'_>,
+) -> Result<(Preview, Option<ForwardJob>)> {
+    let (tool, args, now) = (call.tool, call.args, call.now);
     let p = &policy.on_demand;
     let mut op = Operation {
         include_categories: false,
         target: Target {
-            source,
+            source: call.source.clone(),
             tool,
             item: String::new(),
             elevation: false,
@@ -550,7 +606,12 @@ fn preview(
         fields: BTreeSet::new(),
         method: String::new(),
         key_item: None,
+        components: BTreeSet::new(),
     };
+    if tool == "run_task" {
+        return task::prepare(v, policy, grant, op, call);
+    }
+    let manual = !op.manual_id.is_empty();
     if tool == "list_authorized_items" {
         let mut filtered = false;
         for key in ["query", "category", "item_type"] {
@@ -560,11 +621,11 @@ fn preview(
         }
         // 审批摘要、限时复用和实际返回必须使用同一个目录范围。
         op.include_categories = !filtered
-            && manual.is_empty()
+            && !manual
             && !matches!(op.target.source, Source::Unknown(_))
             && p.allow_organize
             && !p.hidden.contains("category");
-        let (mode, label) = if !manual.is_empty() {
+        let (mode, label) = if manual {
             (
                 "expand",
                 "扩大授权码查询范围 · 仅本次 / Expand search once",
@@ -584,70 +645,71 @@ fn preview(
             "category": args.get("category").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
             "item_type": args.get("item_type").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
         });
-        return Ok(Preview {
-            op,
-            summary: format!(
-                "{label}\n{}",
-                json!({"query":args["query"],"category":args["category"],"type":args["item_type"]})
-            ),
-            details,
-            max: if manual.is_empty() {
-                p.metadata_minutes
-            } else {
-                0
+        return Ok((
+            Preview {
+                op,
+                task_review: None,
+                summary: format!(
+                    "{label}\n{}",
+                    json!({"query":args["query"],"category":args["category"],"type":args["item_type"]})
+                ),
+                details,
+                max: if manual { 0 } else { p.metadata_minutes },
+                scopes: vec!["metadata"],
             },
-            scopes: vec!["metadata"],
-        });
+            None,
+        ));
     }
     let id = args["item_ref"].as_str().context("INVALID_REQUEST")?;
     op.target.item = id.into();
-    if let Some(ssh) = ssh {
-        op.binding = ssh.binding.clone();
-        op.key_item = ssh.key_item.clone();
+    let (item, record) = v.item_record(id).map_err(|_| anyhow!("INACCESSIBLE"))?;
+    ensure!(item.available(now), "INACCESSIBLE");
+    let allowed = authorized_fields_for_item(grant, &item).context("INACCESSIBLE")?;
+    if tool == "forward_ssh" {
+        let ssh = prepare_ssh_login(v, grant, &item, &allowed, &record, &policy.forward, call)?;
+        let job = SshJob::new(
+            ssh.login.clone(),
+            ssh.expires,
+            args,
+            policy.forward.ssh_timeout_secs,
+        )?;
+        if job.review.is_some() {
+            op.components.insert(("forward_ssh", true));
+        }
+        let mut details = ssh.target_details();
+        details["kind"] = json!("ssh");
+        details["review"] = json!("none");
+        details["command"] = json!(job.command);
+        op.binding = ssh.binding;
+        op.key_item = ssh.key_item;
         let mut scopes = vec!["exact"];
         if p.ssh_all {
             scopes.push("server");
         }
-        let details = json!({
-            "kind": "ssh",
-            "review": "none",
-            "item_name": ssh.item_name,
-            "username": ssh.job.username.as_deref().unwrap_or("(local user)"),
-            "host": ssh.job.host,
-            "port": ssh.job.port,
-            "key_name": ssh.key_name,
-            "command": ssh.job.command,
-        });
-        return Ok(Preview {
+        let preview = Preview {
             op,
-            summary: ssh.summary.clone(),
+            task_review: None,
+            summary: format!("{}\n{}", ssh.summary, job.command),
             details,
             max: p.ssh_minutes,
             scopes,
-        });
+        };
+        return Ok((preview, Some(ForwardJob::Ssh(job))));
     }
-    let (item, record) = v.item_record(id).map_err(|_| anyhow!("INACCESSIBLE"))?;
-    ensure!(p.available(&item, now), "INACCESSIBLE");
     let mut binding = Sha256::new();
     binding.update(record.as_bytes());
-    let (summary, details, max, scopes) = match tool {
+    let mut prepared = None;
+    let (summary, details, max, scopes) = match op.target.tool {
         "read_fields" => {
-            let ids: Vec<String> = serde_json::from_value(args["field_ids"].clone())
-                .map_err(|_| anyhow!("INVALID_REQUEST"))?;
-            ensure!(!ids.is_empty(), "INVALID_REQUEST");
-            let available = p.fields(&item).context("INACCESSIBLE")?;
-            for field in ids {
-                let key = item
-                    .find_field_by_key(&field)
-                    .and_then(|f| item.canonical_field_key(f))
-                    .unwrap_or(&field);
-                let (_, secret) = available
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .context("INACCESSIBLE")?;
-                ensure!(!(*secret && policy.forward.enabled), "SECRET_ISOLATED");
-                op.fields.insert(key.to_owned());
-            }
+            let fields = resolve_fields(
+                &item,
+                &allowed,
+                &args["field_ids"],
+                policy.forward.enabled,
+                "INVALID_REQUEST",
+            )?;
+            op.fields
+                .extend(fields.into_iter().map(|(_, key)| key.to_owned()));
             let fields: Vec<String> = op.fields.iter().cloned().collect();
             (
                 format!("{}\n{}", item.name, fields.join(", ")),
@@ -661,59 +723,13 @@ fn preview(
             )
         }
         "forward_http" => {
-            ensure!(policy.forward.allow_http, "PROTOCOL_DISABLED");
-            ensure!(
-                forward_capabilities_for_item(&item, &policy.forward).contains(&"http"),
-                "UNSUPPORTED_PROTOCOL"
-            );
-            let method = args["method"]
-                .as_str()
-                .context("INVALID_REQUEST")?
-                .trim()
-                .to_ascii_uppercase();
-            ensure!(
-                matches!(
-                    &*method,
-                    "GET" | "POST" | "PATCH" | "PUT" | "HEAD" | "OPTIONS" | "DELETE"
-                ),
-                "INVALID_REQUEST"
-            );
-            let base = ["url", "website", "host"].iter().find_map(|key| {
-                item.find_field_by_key(key)
-                    .and_then(|f| item.projected_value(f))
-                    .filter(|s| !s.trim().is_empty())
-            });
-            let (url, _) = forward::resolve_http_target(
-                args["url"].as_str(),
-                base,
-                policy.forward.allow_unpinned_hosts,
-            )?;
-            let origin = url.origin().ascii_serialization();
-            // 摘要、限时范围、执行使用同一套模板解析和默认认证字段，绑定注入位置。
-            let mut refs = BTreeSet::new();
-            let input = render_http_inputs(
-                args,
-                item.template_id(),
-                &mut url.clone(),
-                |location, key| {
-                    let field = item.find_field_by_key(key);
-                    ensure!(
-                        field.is_some() || COMMON_FIELD_KEYS.contains(&key),
-                        "INACCESSIBLE"
-                    );
-                    let canonical = field
-                        .and_then(|f| item.canonical_field_key(f))
-                        .unwrap_or(key);
-                    refs.insert((location.to_owned(), canonical.to_owned()));
-                    Ok((Zeroizing::new(String::new()), false))
-                },
-            )?;
+            let http = prepare_http(v, grant, &item, &allowed, args, &policy.forward)?;
             binding.update(serde_json::to_vec(&(
-                &origin,
+                http.original_url.origin().ascii_serialization(),
                 &args["auth_injection"],
-                &refs,
+                &http.refs,
             ))?);
-            op.method = method.clone();
+            op.method = http.job.method.to_string();
             let mut scopes = vec!["exact"];
             if p.http_scope != "exact" {
                 scopes.push("method");
@@ -721,69 +737,86 @@ fn preview(
             if p.http_scope == "site" {
                 scopes.push("site");
             }
-            let mut summary = format!(
-                "{}\n{method} {origin}{}\nAuth: {} · Fields: {}",
-                item.name,
-                url.path(),
-                input.auth_mode,
-                refs.iter()
-                    .map(|(location, field)| format!("{location} → {field}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            let field_refs: Vec<Value> = refs
-                .iter()
-                .map(|(location, field)| json!({"location": location, "field": field}))
-                .collect();
-            let mut query_items: Vec<Value> = Vec::new();
-            // 只投影注入前的业务参数。认证头及自由文本不进入跨端审批消息。
-            for (key, value) in url.query_pairs() {
-                let display = preview_value(&key, &json!(value));
-                summary.push_str(&format!("\n?{key} = {display}"));
-                query_items.push(json!({"key": key, "value": display}));
-            }
-            let header_names: Vec<String> = args["headers"]
-                .as_object()
-                .map(|headers| headers.keys().cloned().collect())
-                .unwrap_or_default();
-            if args["headers"].as_object().is_some() {
-                summary.push_str(&format!("\nHeaders: {}", header_names.join(", ")));
-            }
-            let body_preview = args.get("body").map(|body| {
-                let details = if let Some(raw) = body.as_str() {
-                    serde_json::from_str::<Value>(raw)
-                        .map(|v| preview_value("", &v))
-                        .unwrap_or_else(|_| json!("•••"))
-                } else {
-                    preview_value("", body)
-                };
-                summary.push_str(&format!("\nBody: {details}"));
-                details
-            });
-            let details = json!({
-                "kind": "http",
-                "item_name": item.name,
-                "method": method,
-                "origin": origin,
-                "path": url.path(),
-                "auth_mode": input.auth_mode,
-                "fields": field_refs,
-                "query": query_items,
-                "headers": header_names,
-                "body": body_preview,
-            });
-            (summary, details, p.http_minutes, scopes)
+            let (summary, mut details) = http.preview();
+            details["item_name"] = json!(item.name);
+            prepared = Some(ForwardJob::Http(http.job));
+            (
+                format!("{}\n{summary}", item.name),
+                details,
+                p.http_minutes,
+                scopes,
+            )
         }
         _ => bail!("UNKNOWN_TOOL"),
     };
     op.binding = hex::encode(binding.finalize());
-    Ok(Preview {
-        op,
-        summary,
-        details,
-        max,
-        scopes,
-    })
+    Ok((
+        Preview {
+            op,
+            task_review: None,
+            summary,
+            details,
+            max,
+            scopes,
+        },
+        prepared,
+    ))
+}
+
+impl PreparedHttp<'_> {
+    fn preview(&self) -> (String, Value) {
+        let method = self.job.method.as_str();
+        let url = &self.original_url;
+        let origin = url.origin().ascii_serialization();
+        let mut summary = format!(
+            "{method} {origin}{}\nAuth: {} · Fields: {}",
+            url.path(),
+            self.auth_mode,
+            self.refs
+                .iter()
+                .map(|(location, field)| format!("{location} → {field}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let field_refs: Vec<Value> = self
+            .refs
+            .iter()
+            .map(|(location, field)| json!({"location": location, "field": field}))
+            .collect();
+        let mut query_items: Vec<Value> = Vec::new();
+        // 只投影注入前的业务参数。认证头及自由文本不进入跨端审批消息。
+        for (key, value) in url.query_pairs() {
+            let display = preview_value(&key, &json!(value));
+            summary.push_str(&format!("\n?{key} = {display}"));
+            query_items.push(json!({"key": key, "value": display}));
+        }
+        if !self.header_names.is_empty() {
+            summary.push_str(&format!("\nHeaders: {}", self.header_names.join(", ")));
+        }
+        let body_preview = self.original_body.map(|body| {
+            let details = if let Some(raw) = body.as_str() {
+                serde_json::from_str::<Value>(raw)
+                    .map(|v| preview_value("", &v))
+                    .unwrap_or_else(|_| json!("•••"))
+            } else {
+                preview_value("", body)
+            };
+            summary.push_str(&format!("\nBody: {details}"));
+            details
+        });
+        let details = json!({
+            "kind": "http",
+            "method": method,
+            "origin": origin,
+            "path": url.path(),
+            "auth_mode": self.auth_mode,
+            "fields": field_refs,
+            "query": query_items,
+            "headers": self.header_names,
+            "body": body_preview,
+        });
+        (summary, details)
+    }
 }
 
 impl Session {
@@ -833,26 +866,30 @@ impl Session {
             );
             bail!("INACCESSIBLE");
         }
+        let previous = approval.as_ref().and_then(|id| self.requests.get_mut(id));
+        let call = AccessCall {
+            task_start: previous
+                .as_ref()
+                .map(|r| r.review_step.map_or(0, |index| index + 1)),
+            source: &source,
+            tool,
+            args: &args,
+            now,
+            root,
+            askpass,
+        };
         let mut manual = String::new();
         let mut manual_expires = None;
-        let mut manual_ssh = None;
+        let mut manual_forward = None;
         if !token.trim().is_empty() {
             let grant = active_grant(v, token, tool, now)?;
             manual = grant.0.clone();
             manual_expires = grant.1.expires_at;
             let isolated = grant.1.mode == GrantMode::Forward;
-            if tool == "forward_ssh" {
+            if matches!(tool, "forward_ssh" | "run_task") {
                 // 手动码先核实实际可用的字段。只有原授权不足时才考虑按策略补充。
-                match build_ssh_job(
-                    v,
-                    &grant.1,
-                    &args,
-                    now,
-                    &policy.forward,
-                    root,
-                    askpass.clone(),
-                ) {
-                    Ok(ssh) => manual_ssh = Some((grant.1, ssh)),
+                match prepare_operation(v, &policy, &grant.1, &manual, &call) {
+                    Ok((preview, job)) => manual_forward = Some((grant.1, preview, job)),
                     Err(e) => {
                         let code = e.to_string();
                         record_audit(
@@ -883,13 +920,13 @@ impl Session {
                     result => return result,
                 }
             }
-            if manual_ssh.is_none() {
+            if manual_forward.is_none() {
                 ensure!(p.enabled && p.supplement, "INACCESSIBLE");
                 // 转发码的隔离只针对秘密值。补充申请可以读取获批的非敏感字段。
                 policy.forward.enabled |= isolated;
             }
         }
-        if !p.enabled && manual_ssh.is_none() {
+        if !p.enabled && manual_forward.is_none() {
             record_audit(&v.conn, now, None, tool, "invalid", None);
             bail!("AUTH_INVALID");
         }
@@ -919,73 +956,48 @@ impl Session {
             record_audit(&v.conn, now, None, tool, outcome, Some(source.label()));
             return result;
         }
-        let manual_only = manual_ssh.is_some();
-        let (grant, ssh) = if let Some((grant, ssh)) = manual_ssh {
-            (grant, Some(ssh))
+        let manual_only = manual_forward.is_some();
+        let (grant, mut preview, prepared) = if let Some(manual_plan) = manual_forward {
+            manual_plan
         } else {
             let mut rules = p.clone();
-            if matches!(tool, "forward_ssh" | "forward_http") {
-                // 隐藏定位字段只限制对外展示；已批准转发仍可在本地使用主机和认证字段。
+            let mode = if matches!(tool, "forward_ssh" | "forward_http" | "run_task") {
+                // 隐藏字段只限制对外展示，已批准的转发仍可在本地使用登录信息。
                 rules.hidden.clear();
-            }
+                GrantMode::Forward
+            } else {
+                GrantMode::Direct
+            };
             let grant = Grant {
                 demand: Some(rules),
-                approved_by: None,
-                paused: false,
-                scope: BTreeMap::new(),
-                type_scope: BTreeMap::new(),
-                categories: Vec::new(),
-                label: None,
-                mode: if tool.starts_with("forward_") {
-                    GrantMode::Forward
-                } else {
-                    GrantMode::Direct
-                },
-                token: None,
+                mode,
                 created_at: now,
-                expires_at: None,
-                last_used: None,
-                revoked: false,
+                ..Grant::default()
             };
-            let ssh = if tool == "forward_ssh" {
-                Some(
-                    build_ssh_job(v, &grant, &args, now, &policy.forward, root, askpass)
-                        .inspect_err(|e| {
-                            record_audit(
-                                &v.conn,
-                                now,
-                                None,
-                                tool,
-                                audit_outcome(&e.to_string()),
-                                None,
-                            )
-                        })?,
-                )
-            } else {
-                None
-            };
-            (grant, ssh)
+            let (preview, job) = prepare_operation(v, &policy, &grant, &manual, &call)
+                .inspect_err(|e| {
+                    record_audit(
+                        &v.conn,
+                        now,
+                        None,
+                        tool,
+                        audit_outcome(&e.to_string()),
+                        None,
+                    )
+                })?;
+            (grant, preview, job)
         };
-        let mut preview = preview(v, &policy, source, &manual, tool, &args, now, ssh.as_ref())
-            .inspect_err(|e| {
-                record_audit(
-                    &v.conn,
-                    now,
-                    None,
-                    tool,
-                    audit_outcome(&e.to_string()),
-                    None,
-                )
-            })?;
         let op = &mut preview.op;
-        let review = ssh.as_ref().and_then(|s| s.job.review.as_ref());
+        let review = match &prepared {
+            Some(ForwardJob::Ssh(job)) => job.review.as_ref(),
+            _ => None,
+        };
         let lookup = tool == "list_authorized_items";
         let expanded = lookup && !manual.is_empty();
         let mut grant_id = String::new();
-        let mut parent_permit = None;
-        let mut phone = None;
+        let mut approved = Approval::default();
         if let Some(id) = approval {
-            let request = self.requests.get_mut(&id).context("APPROVAL_EXPIRED")?;
+            let request = previous.context("APPROVAL_EXPIRED")?;
             op.target.elevation = request.operation.target.elevation;
             ensure!(request.operation == *op, "INACCESSIBLE");
             match request.state {
@@ -995,8 +1007,7 @@ impl Session {
                 State::Waiting => bail!("INVALID_REQUEST"),
                 State::Cancelled => bail!("APPROVAL_CANCELLED"),
             }
-            parent_permit = request.parent_permit.clone();
-            phone = request.phone.clone();
+            approved = std::mem::take(&mut request.approved);
             grant_id = id;
         } else if !manual_only && (expanded || !known || !lookup || p.ask_metadata) {
             if let Some(permit) = self
@@ -1007,30 +1018,23 @@ impl Session {
                 audit(v, &permit.id, op, "reused", &permit.scope);
                 grant_id = permit.id.clone();
             } else {
-                return self.request(v, p, preview, review, None, now);
+                return self.request(v, p, preview, review, approved, now);
             }
         }
-        let permit = ssh.as_ref().and_then(|_| {
-            let id = parent_permit.as_deref().unwrap_or(&grant_id);
+        let permit = prepared.as_ref().and_then(|_| {
+            let id = approved.permit.as_deref().unwrap_or(&grant_id);
             self.permits.iter().find(|permit| permit.id == id)
         });
-        if review.is_some() && !op.target.elevation {
-            // 服务器授权只通过第一关。第二份申请必须有独立编号，且永远只允许本次原命令。
+        approved.permit = permit.map(|p| p.id.clone());
+        // 单次 SSH 和任务中的每一次提权都必须产生独立的一次性申请。
+        if preview.task_review.is_some() || (review.is_some() && !op.target.elevation) {
             op.target.elevation = true;
-            return self.request(v, p, preview, review, permit.map(|p| p.id.clone()), now);
+            return self.request(v, p, preview, review, approved, now);
         }
         if manual_only {
             grant_id = manual;
         }
-        let mut plan = execute_granted(
-            v,
-            (grant_id, grant),
-            tool,
-            &args,
-            now,
-            &policy,
-            ssh.map(|ssh| ssh.job),
-        )?;
+        let mut plan = execute_granted(v, (grant_id, grant), tool, &args, now, &policy, prepared)?;
         if let AccessPlan::Ready(payload) = &mut plan {
             if op.include_categories {
                 payload["categories"] = json!(v
@@ -1049,20 +1053,23 @@ impl Session {
         {
             // 不把完整 URL 路径、命令或参数写入持久化审计。
             *target_summary = op.target.source.label().to_owned();
-            if let ForwardJob::Ssh(ssh) = job {
+            let tracked = match job {
+                ForwardJob::Ssh(ssh) => Some(&mut ssh.access),
+                ForwardJob::Task(task) => Some(&mut task.access),
+                ForwardJob::Http(_) => None,
+            };
+            if let Some(tracked) = tracked {
                 let access = Arc::new(());
-                ssh.access.session = Arc::downgrade(&access);
-                ssh.access.expires = ssh
-                    .access
+                tracked.session = Arc::downgrade(&access);
+                tracked.expires = tracked
                     .expires
                     .into_iter()
                     .chain(manual_expires)
                     .chain(permit.map(|p| p.expires))
                     .min();
-                self.running_ssh.push(RunningSsh {
+                self.running.push(RunningAccess {
                     operation: preview.op,
-                    permit: permit.map(|p| p.id.clone()),
-                    phone,
+                    approved,
                     access,
                 });
             }
@@ -1076,50 +1083,30 @@ impl Session {
         p: &Policy,
         preview: Preview,
         review: Option<&forward::SshReview>,
-        parent_permit: Option<String>,
+        approved: Approval,
         now: i64,
     ) -> Result<AccessPlan> {
         let Preview {
             op,
+            task_review,
             mut summary,
             mut details,
             mut max,
             mut scopes,
         } = preview;
         let target = &op.target;
-        // 拒绝提权不影响普通 SSH。无可复用授权时，也应在第一层弹窗前检查提权冷却。
-        let elevation_target = review.map(|_| Target {
-            elevation: true,
-            ..target.clone()
-        });
-        if let Some(c) = self
-            .cooldowns
-            .iter()
-            .find(|c| c.target == *target || elevation_target.as_ref() == Some(&c.target))
-        {
+        if let Some(c) = self.cooldowns.iter().find(|c| op.blocked_by(&c.target)) {
             audit(v, "", &op, "cooldown", "");
             return Ok(AccessPlan::Ready(
                 json!({"error":"APPROVAL_COOLDOWN","retry_after":c.expires-now,"message":"User declined. Do not retry automatically."}),
             ));
         }
+        let review = task_review.as_ref().map(|(_, review)| review).or(review);
         if let Some(review) = review {
             if target.elevation {
                 max = 0;
                 scopes = vec!["once"];
-                let (title, review_key) = match review {
-                    forward::SshReview::SudoPassword(_) => (
-                        "sudo · 按需代填服务器密码一次 / sudo · Allow password once",
-                        "sudo_password",
-                    ),
-                    forward::SshReview::Elevated => (
-                        "SSH 提权 · 仅本次，不代填密码 / Elevation · No autofill",
-                        "elevated",
-                    ),
-                    forward::SshReview::Unverified => (
-                        "权限未知 · 仅本次，不代填密码 / Unverified · No autofill",
-                        "unverified",
-                    ),
-                };
+                let (title, review_key) = review.labels();
                 details["review"] = json!(review_key);
                 summary = format!("{title}\n{summary}");
             } else {
@@ -1143,8 +1130,9 @@ impl Session {
             id.clone(),
             Request {
                 operation: op,
-                parent_permit,
-                phone: p
+                approved,
+                review_step: task_review.map(|(index, _)| index),
+                pending_phone: p
                     .approval_phone()
                     .and_then(|peer| peer["id"].as_str())
                     .map(str::to_owned),
@@ -1225,7 +1213,10 @@ impl Session {
                     );
                 }
                 let previous = v.item(item_ref).map_err(|_| anyhow!("INACCESSIBLE"))?;
-                ensure!(p.available(&previous, now), "INACCESSIBLE");
+                ensure!(
+                    previous.available(now) && !p.excludes(&previous),
+                    "INACCESSIBLE"
+                );
                 let mut item = previous.clone();
                 if has_name {
                     let name = map

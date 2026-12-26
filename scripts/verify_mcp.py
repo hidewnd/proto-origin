@@ -44,6 +44,9 @@ def main():
                     if state.get("synchronous"):
                         if request["tool"] == "get_approval_status":
                             response = {"ok": {"status": "approved", "approval_id": request["args"]["approval_id"]}}
+                        elif request["tool"] == "run_task" and request["args"].get("approval_id") in ("fast", "sudo-1"):
+                            review = "sudo-1" if request["args"]["approval_id"] == "fast" else "sudo-2"
+                            response = {"ok": {"status": "pending", "approval_id": review, "sync_seconds": 2}}
                         elif request["args"].get("command") == "sudo id" and request["args"].get("approval_id") == "fast":
                             response = {"ok": {"status": "pending", "approval_id": "elevate", "sync_seconds": 2}}
                         elif "approval_id" in request["args"]:
@@ -93,6 +96,7 @@ def main():
             assert {tool["name"] for tool in tools} == {
                 "list_authorized_items",
                 "read_fields",
+                "run_task",
                 "forward_ssh",
                 "forward_http",
                 "get_approval_status",
@@ -103,9 +107,16 @@ def main():
             approval_schema = tool_schemas["get_approval_status"]
             assert approval_schema["properties"]["approval_id"]["type"] == "string"
             assert "approval_id" in approval_schema["required"]
-            for name in ("list_authorized_items", "read_fields", "forward_ssh", "forward_http"):
+            for name in ("list_authorized_items", "read_fields", "forward_ssh", "forward_http", "run_task"):
                 assert tool_schemas[name]["properties"]["approval_id"]["type"] == "string"
                 assert "approval_id" not in tool_schemas[name].get("required", [])
+            task_schema = tool_schemas["run_task"]
+            assert task_schema["required"] == ["goal", "steps"]
+            steps = task_schema["properties"]["steps"]["items"]["oneOf"]
+            assert {step["properties"]["tool"]["enum"][0] for step in steps} == {"forward_ssh", "read_fields", "forward_http"}
+            for step in steps:
+                assert "tool" in step["required"] and "item_ref" not in step["required"]
+                assert not {"auth_code", "approval_id", "item_ref", "key_item_ref"}.intersection(step["properties"])
             for name, required in (("save_category", "name"), ("update_item_metadata", "item_ref")):
                 schema = tool_schemas[name]
                 assert schema["required"] == [required]
@@ -201,6 +212,23 @@ def main():
                 ("get_approval_status", {"approval_id": "elevate", "cancel": False}),
                 ("forward_ssh", {**elevated, "approval_id": "elevate"}),
             ]
+            # 两次同名提权也要分别领取，重提时保留整份原始任务。
+            task = {"goal": "检查测试机", "target": "qa", "steps": [
+                {"tool": "read_fields", "field_ids": ["host"]},
+                {"tool": "forward_ssh", "command": "pwd"},
+                {"tool": "forward_ssh", "command": "sudo id"},
+                {"tool": "forward_ssh", "command": "sudo id"},
+            ]}
+            start = len(state["calls"])
+            result = rpc("tools/call", {"name": "run_task", "arguments": task})["result"]
+            assert not result["isError"] and json.loads(result["content"][0]["text"]) == {"fixture": "executed"}
+            expected = [("run_task", task)]
+            for approval_id in ("fast", "sudo-1", "sudo-2"):
+                expected.extend([
+                    ("get_approval_status", {"approval_id": approval_id, "cancel": False}),
+                    ("run_task", {**task, "approval_id": approval_id}),
+                ])
+            assert [(q["tool"], q["args"]) for q in state["calls"][start:]] == expected
             before_missing_token = len(state["calls"])
             state["synchronous"] = False
             bridge.stdin.close()
@@ -247,7 +275,7 @@ def main():
                 result = subprocess.run([binary], input=b"", capture_output=True, env=askpass, timeout=5)
                 assert result.returncode != 0 and not result.stdout and not result.stderr
                 assert len(state["calls"]) == before_prompt
-            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, seven MCP tools and tokenless metadata receipts, pending approval + status query + approved resubmission, two-stage SSH approvals, askpass prompt isolation, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
+            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, eight MCP tools and tokenless metadata receipts, pending approval + status query + approved resubmission, SSH and multi-step task approvals, askpass prompt isolation, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
         finally:
             if bridge.poll() is None:
                 bridge.kill()

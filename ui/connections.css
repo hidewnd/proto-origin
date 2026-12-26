@@ -2873,6 +2873,8 @@ body.dark .demand-overview {
   color: var(--muted);
   font-size: 11.5px;
   font-weight: 600;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .demand-key-chip .glyph {
   width: 13px;
@@ -2883,6 +2885,66 @@ body.dark .demand-overview {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+.demand-task-goal {
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.demand-task-caption {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-top: 4px;
+  line-height: 1.5;
+}
+.demand-task-caption strong {
+  flex: none;
+}
+.demand-task-caption span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.demand-task-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-sm);
+}
+.demand-task-steps li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 12px;
+}
+.demand-task-steps li + li {
+  border-top: 1px solid var(--line);
+}
+.demand-task-index {
+  border-radius: 6px;
+  background: var(--soft);
+  color: var(--muted);
+  text-align: center;
+  font: 600 12px/22px ui-monospace, monospace;
+}
+.demand-task-command {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.demand-task-command code {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12.5px/1.6 "SFMono-Regular", Consolas, ui-monospace, monospace;
+  user-select: text;
+}
+.demand-task-command .demand-badge {
+  white-space: normal;
 }
 .demand-badge {
   display: inline-flex;

@@ -46,6 +46,7 @@
 - **Trusted clients**: In MCP access, select a signed application or executable, or choose the program detected after an MCP call. Verify the path and signer before adding it. Custom trust is tied to the executable path and signature on this device and vault. Removing a client or disabling a built-in rule ends its pending requests and timed access. Manual codes remain valid.
 - **Manual auth codes**: Issue temporary auth codes scoped by item type, field, and category, with one-click pause, resume, and revoke.
 - **On-demand approval**: Disabled by default. When enabled, approve AI access requests in real time on the desktop or a linked phone, with type/category/item exclusions, hidden metadata fields, duration and scope limits, and live management of active approvals and cooldowns.
+- **Task approvals** let you review and approve data access and routine actions for one item in a single dialog. Commands with elevated or uncertain privileges still require individual approval.
 - **Secure forwarding mode**: Execute authorized SSH commands and HTTP(S) requests inside the desktop app with redacted results so passwords, private keys, and tokens stay isolated from AI clients.
 - **Visibility & instant stop**: Inspect local access logs and immediately pause all AI access whenever the vault locks.
 
