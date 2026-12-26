@@ -530,6 +530,37 @@ fn creation_finishes_after_save_confirmation_without_retyping_key() -> Result<()
 }
 
 #[test]
+fn shortcut_hints_default_on_and_persist_without_changing_existing_preferences() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("device.json");
+    fs::write(
+        &path,
+        br#"{"preferences":{"theme":"dark","language":"en"}}"#,
+    )?;
+    let mut engine = Engine::new(root.path().to_owned())?;
+    assert_eq!(engine.status()?["preferences"]["show_shortcut_hints"], true);
+    let previous = serde_json::to_value(&engine.settings.preferences)?;
+    engine.command("preferences", &json!({"show_shortcut_hints":false}))?;
+    let saved: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(saved["preferences"], previous);
+
+    let mut restarted = Engine::new(root.path().to_owned())?;
+    let prefs = &restarted.status()?["preferences"];
+    assert_eq!(prefs["theme"], "dark");
+    assert_eq!(prefs["language"], "en");
+    assert_eq!(prefs["show_shortcut_hints"], false);
+    assert!(restarted
+        .command("preferences", &json!({"show_shortcut_hints":"false"}))
+        .is_err());
+    restarted.command("preferences", &json!({"show_shortcut_hints":true}))?;
+    assert_eq!(
+        Engine::new(root.path().to_owned())?.status()?["preferences"]["show_shortcut_hints"],
+        true
+    );
+    Ok(())
+}
+
+#[test]
 fn trash_preferences_persist_and_validate_retention_days() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut engine = Engine::new(root.path().to_owned())?;

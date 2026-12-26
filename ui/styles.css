@@ -1750,6 +1750,22 @@ body.dark .cat-pill.active {
   pointer-events: none;
 }
 
+body:not(.hide-key-hints) .searchbox input[aria-keyshortcuts]:placeholder-shown {
+  padding-right: 42px;
+}
+
+.searchbox .key-hint {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.searchbox input:not(:placeholder-shown) + .key-hint {
+  display: none;
+}
+
 .new-entry {
   display: inline-flex;
   align-items: center;
@@ -2456,6 +2472,12 @@ body.dark .item.active {
   border-radius: var(--radius-sm);
 }
 
+.breadcrumbs button[aria-keyshortcuts] {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .breadcrumbs button:hover {
   color: var(--ink);
   background: var(--soft);
@@ -2709,6 +2731,34 @@ body.dark .item.active {
 
 .extra-fields .wide {
   grid-column: 1 / -1;
+}
+
+.category-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.hide-key-hints .key-hint {
+  display: none;
+}
+
+.key-hint {
+  font: 500 12px/1.2 -apple-system, system-ui, sans-serif;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+button .key-hint {
+  margin-left: 4px;
+  color: inherit;
+  opacity: 0.7;
+}
+
+.context-menu .key-hint {
+  margin-left: auto;
+  padding-left: 16px;
 }
 
 .read-extra {
@@ -3680,6 +3730,22 @@ body.dark .ef-originium-code {
     box-shadow 0.16s var(--ease);
 }
 
+.ef-select select[data-native] {
+  appearance: none;
+  padding-right: 34px;
+  font-weight: 520;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+select[data-native] + .ef-select-chevron {
+  position: absolute;
+  inset: 0 12px 0 auto;
+  margin-block: auto;
+  pointer-events: none;
+}
+
+select[data-native]:hover:not(:disabled),
 .ef-select-trigger:hover:not(:disabled) {
   background: var(--soft);
   border-color: var(--ink);
@@ -3707,6 +3773,7 @@ body.dark .ef-originium-code {
     color 0.16s var(--ease);
 }
 
+select[data-native]:is(:open) + .ef-select-chevron,
 .ef-select-trigger[aria-expanded="true"] .ef-select-chevron {
   transform: rotate(180deg);
   color: var(--marker);

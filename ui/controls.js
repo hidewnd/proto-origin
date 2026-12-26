@@ -110,7 +110,8 @@ function openSelectMenu(select, trigger) {
 }
 
 function enhanceSelect(select) {
-  if (select.dataset.efEnhanced === "1" || select.multiple) return;
+  // 标记为原生的选择器由系统处理键盘焦点和辅助功能，不能隐藏或替换。
+  if (select.dataset.efEnhanced === "1" || select.multiple || select.hasAttribute("data-native")) return;
   select.dataset.efEnhanced = "1";
 
   const wrapper = document.createElement("div");

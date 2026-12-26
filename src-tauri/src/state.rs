@@ -44,6 +44,8 @@ impl Default for Preferences {
 #[serde(default)]
 struct DeviceSettings {
     preferences: Preferences,
+    // 旧版严格校验 preferences 的字段，放在外层可让回退后的客户端继续读取原设置。
+    hide_shortcut_hints: bool,
     current: Option<String>,
     auto_instances: BTreeSet<String>,
     touch_id_instances: BTreeSet<String>,
@@ -412,6 +414,7 @@ impl Engine {
     }
     pub(crate) fn status(&self) -> Result<Value> {
         let mut p = serde_json::to_value(&self.settings.preferences)?;
+        p["show_shortcut_hints"] = json!(!self.settings.hide_shortcut_hints);
         p["verify_start"] = json!(!self
             .settings
             .current
@@ -887,9 +890,15 @@ impl Engine {
                 Ok(Value::Null)
             }
             "preferences" => {
+                let mut next = self.settings.clone();
                 let mut value = serde_json::to_value(&self.settings.preferences)?;
-                for (name, next) in args.as_object().context("设置格式无效")? {
-                    value[name] = next.clone();
+                for (name, setting) in args.as_object().context("设置格式无效")? {
+                    if name == "show_shortcut_hints" {
+                        next.hide_shortcut_hints =
+                            !setting.as_bool().context("快捷键提示设置无效")?;
+                    } else {
+                        value[name] = setting.clone();
+                    }
                 }
                 let p: Preferences = serde_json::from_value(value).context("设置包含未知选项")?;
                 if !["system", "zh", "en"].contains(&p.language.as_str())
@@ -902,7 +911,6 @@ impl Engine {
                     bail!("显示或安全设置无效");
                 }
                 let trash_changed = p.trash_days != self.settings.preferences.trash_days;
-                let mut next = self.settings.clone();
                 next.preferences = p;
                 next.save(&self.root)?;
                 self.settings = next;

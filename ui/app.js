@@ -354,6 +354,7 @@ async function saveTheme(mode) {
 function prefs() {
   document.documentElement.lang = en() ? "en" : "zh-CN";
   document.body.classList.toggle("compact", status.preferences.density === "compact");
+  document.body.classList.toggle("hide-key-hints", status.preferences.show_shortcut_hints === false);
   applyTheme();
 }
 
@@ -363,8 +364,17 @@ function date(value) {
     : new Date(value * 1000).toLocaleString(en() ? "en-US" : "zh-CN");
 }
 
-function button(label, action, cls = "") {
-  return `<button type="button" class="${cls}" data-action="${action}">${label}</button>`;
+function vaultShortcut(key) {
+  if (!onMac()) return { attr: "", hint: "" };
+  const symbols = key === "Escape" ? "⎋" : key.replace("Meta+", "⌘");
+  return {
+    attr: ` aria-keyshortcuts="${key}"`,
+    hint: `<kbd class="key-hint" aria-hidden="true">${symbols}</kbd>`,
+  };
+}
+
+function button(label, action, cls = "", shortcut) {
+  return `<button type="button" class="${cls}" data-action="${action}"${shortcut?.attr ?? ""}>${label}${shortcut?.hint ?? ""}</button>`;
 }
 
 function input(label, name, type = "text", value = "", extra = "") {
@@ -738,7 +748,7 @@ async function refreshVaultList() {
       for (const title of app.querySelectorAll("#category-title, .list-head h2"))
         title.textContent = categoryTitle();
     }
-    const back = app.querySelector('[data-action="return-to-list"]');
+    const back = app.querySelector('[data-action="return-to-list"] > span');
     if (back) back.textContent = "← " + categoryTitle();
     for (const select of document.querySelectorAll('#edit-form select[name="category"], #import-category')) {
       if (select.parentElement.querySelector('[aria-expanded="true"]')) closeSelectMenu();
@@ -1110,11 +1120,13 @@ function setVaultChoicesOpen(open, restoreFocus = true) {
   if (!trigger || !choices) return;
   choices.hidden = !open;
   trigger.setAttribute("aria-expanded", String(open));
-  if (open)
+  if (open) {
+    // macOS 鼠标点击按钮后焦点可能还在编辑器，确保 Esc 和方向键由切换菜单接收。
+    trigger.focus({ preventScroll: true });
     choices
       .querySelector('[aria-current="true"]')
       ?.scrollIntoView({ block: "nearest" });
-  else if (restoreFocus) trigger.focus();
+  } else if (restoreFocus) trigger.focus();
 }
 
 function categoryStripMarkup() {
@@ -1141,6 +1153,7 @@ function categoryStripMarkup() {
 
 function vaultTopbar() {
   const countText = String(items.length).padStart(2, "0");
+  const find = vaultShortcut("Meta+F");
   return `<header class="vault-topbar">
     <div class="topbar-main">
       <div class="topbar-title-group">
@@ -1151,10 +1164,10 @@ function vaultTopbar() {
         <span id="item-count" class="item-count" title="${t("条目计数", "Item count")}">${countText}</span>
       </div>
       <div class="topbar-right">
-        <div class="searchbox">${icon("search")}<input type="search" id="search" value="${esc(query)}" placeholder="${t("检索凭证...", "Filter items...")}" aria-label="${t("搜索当前分类", "Search this category")}"></div>
+        <div class="searchbox">${icon("search")}<input type="search" id="search" value="${esc(query)}" placeholder="${t("检索凭证...", "Filter items...")}" aria-label="${t("搜索当前分类", "Search this category")}"${find.attr}>${find.hint}</div>
         ${category === "trash"
           ? `<button type="button" class="trash-empty danger" data-action="trash-empty" ${!query && !items.length ? "disabled" : ""}>${icon("trash")}${t("清空回收站", "Empty trash")}</button>`
-          : '<div class="browser-import"></div>' + button(icon("plus") + t("新建条目", "New item"), "new", "primary new-entry")}
+          : '<div class="browser-import"></div>' + button(icon("plus") + t("新建条目", "New item"), "new", "primary new-entry", vaultShortcut("Meta+N"))}
       </div>
     </div>
     <div class="topbar-cats">
@@ -1176,7 +1189,7 @@ function gridPaneMarkup() {
         <span class="ef-tag"><span class="ef-tag-arrow">↘</span>${query ? "NO MATCH" : "NO RECORDS"}</span>
         <h3>${query ? t("没有匹配的凭据记录", "No matching records") : category === "trash" ? t("回收站为空", "Trash is empty") : t("当前分类暂无凭据", "No items in this view")}</h3>
         <p class="muted">${query ? t("请尝试调整检索关键词或切换其他分类。", "Try another keyword or switch category.") : category === "trash" ? t("移入回收站的条目会显示在这里。", "Items moved to trash will appear here.") : t("所有敏感字段均以零知识加密保存于本机。点击下方按钮建立第一条档案。", "All credentials stay encrypted locally. Create your first entry to begin.")}</p>
-        ${category !== "trash" && !query ? button(icon("plus") + t("新建条目", "New item"), "new", "primary") : ""}
+        ${category !== "trash" && !query ? button(icon("plus") + t("新建条目", "New item"), "new", "primary", vaultShortcut("Meta+N")) : ""}
       </div>
     </div>`;
   }
@@ -1274,10 +1287,11 @@ function templateRows() {
 }
 
 function templatePane() {
+  const find = vaultShortcut("Meta+F");
   return `<section class="list-pane template-pane" aria-labelledby="template-title">
     <div class="list-head">
       <div class="row between"><h2 id="template-title">${t("条目蓝图", "Blueprints")}</h2><span class="ef-tag">AIC // TPL</span></div>
-      <div class="searchbox">${icon("search")}<input type="search" id="template-search" value="${esc(templateQuery)}" autocomplete="off" placeholder="${t("检索蓝图", "Search blueprints")}" aria-label="${t("检索蓝图", "Search blueprints")}"></div>
+      <div class="searchbox">${icon("search")}<input type="search" id="template-search" value="${esc(templateQuery)}" autocomplete="off" placeholder="${t("检索蓝图", "Search blueprints")}" aria-label="${t("检索蓝图", "Search blueprints")}"${find.attr}>${find.hint}</div>
     </div><div id="template-list" class="template-list">${templateRows()}</div></section>`;
 }
 
@@ -1420,6 +1434,11 @@ function listMarkup() {
     .join("");
 }
 
+function vaultBreadcrumbs(title) {
+  const back = button(`<span>← ${esc(categoryTitle())}</span>`, "return-to-list", "", vaultShortcut("Meta+["));
+  return `<div class="breadcrumbs">${back}<i>//</i><strong>${esc(title)}</strong></div>`;
+}
+
 function renderDetail() {
   scheduleExpiry();
   const el = document.querySelector("#detail");
@@ -1447,7 +1466,7 @@ function renderDetail() {
   ];
   if (template.id === "rsa") meta.unshift(["item_ref", t("密钥条目 ID", "Key item ID"), item.id]);
   el.innerHTML = `<div class="inspect-layout"><div class="inspect-body">
-    <div class="breadcrumbs"><button type="button" data-action="return-to-list">← ${esc(categoryTitle())}</button><i>//</i><strong>${esc(t(...template.label))}</strong></div>
+    ${vaultBreadcrumbs(t(...template.label))}
     <div class="entry-hero">
       <div class="hero-icon">${icon(template.icon)}</div>
       <div style="flex:1;min-width:0"><h1 class="detail-title">${esc(item.name)}</h1><p>${item.alias ? esc(item.alias) + " · " : ""}<span id="detail-expiration">${expirationText(item)}</span></p></div>
@@ -1466,7 +1485,7 @@ function renderDetail() {
             "trash",
             "danger ghost",
           ) +
-          button(icon("edit") + t("编辑条目", "Edit item"), "edit", "primary")
+          button(icon("edit") + t("编辑条目", "Edit item"), "edit", "primary", vaultShortcut("Meta+E"))
     }</div></div>`;
 }
 
@@ -1496,6 +1515,11 @@ function categoryOptions(value, allowNew = false) {
 function editor(el) {
   const item = editing,
     template = editTemplate;
+  const saveKey = vaultShortcut("Meta+S");
+  const categoryKeys = t(
+    "空格展开，↑ ↓ 移动，回车确认，Esc 关闭",
+    "Space to open, ↑ ↓ to navigate, Return to select, Esc to close",
+  );
   const usedByRule = new Set(template.required.flat());
   const always = new Set(
     template.required.filter((g) => g.length === 1).flat(),
@@ -1548,7 +1572,7 @@ function editor(el) {
     .join("");
   el.innerHTML = `<div class="editor-layout">
     <div class="editor-scroll"><div class="editor-inner">
-    <div class="breadcrumbs"><button type="button" data-action="return-to-list">← ${esc(categoryTitle())}</button><i>//</i><strong>${item.id ? t("编辑条目", "Edit item") : t("新建条目", "New item")}</strong></div>
+    ${vaultBreadcrumbs(item.id ? t("编辑条目", "Edit item") : t("新建条目", "New item"))}
     <div class="entry-hero">
       <div class="hero-icon">${icon(template.icon)}</div>
       <div style="flex:1;min-width:0"><h1>${esc(t(...template.label))}</h1><p>${esc(t(...template.description))}</p></div>
@@ -1560,13 +1584,20 @@ function editor(el) {
       ${template.id === "custom" ? button(icon("plus") + t("添加字段", "Add field"), "add-field", "add-field") : ""}
       <details class="extra-info" ${item.alias || item.category || item.notes || item.expires != null ? "open" : ""}><summary>${icon("right")}${t("附加信息", "Additional information")}</summary>
         <div class="extra-fields">${input(t("别名", "Alias"), "alias", "text", item.alias || "")}
-          <label>${t("分类", "Category")}<select name="category">${categoryOptions(item.category)}</select></label>
+          <label>
+            <span class="category-label">${t("分类", "Category")}${onMac() ? `<kbd class="key-hint" aria-hidden="true" title="${categoryKeys}">␣ ↑↓ ↩ ⎋</kbd>` : ""}</span>
+            <span class="ef-select">
+              <select name="category" data-native${onMac() ? ` aria-description="${categoryKeys}"` : ""}>${categoryOptions(item.category)}</select>
+              ${icon("down", "ef-select-chevron")}
+            </span>
+          </label>
           ${input(t("到期时间（本机时区）", "Expiration (local time)"), "expires", "datetime-local", localDate(item.expires))}
           <label class="wide">${t("备注", "Notes")}<textarea name="notes" rows="3">\n${esc(item.notes || "")}</textarea></label></div>
       </details><p id="edit-error" class="error" role="alert"></p>
     </form></div></div>
     <div class="editor-actions"><span id="draft-state" role="status">${dirty ? t("更改尚未保存", "Unsaved changes") : ""}</span>
-      ${button(t("取消", "Cancel"), "cancel-edit", "secondary")}<button type="submit" class="primary" form="edit-form">${t("保存到本机", "Save locally")}</button>
+      ${button(t("取消", "Cancel"), "cancel-edit", "secondary", vaultShortcut("Escape"))}
+      <button type="submit" class="primary" form="edit-form"${saveKey.attr}>${t("保存到本机", "Save locally")}${saveKey.hint}</button>
     </div></div>`;
   bindForms();
 }
@@ -1758,6 +1789,12 @@ function settings() {
         ["standard", t("标准", "Standard")],
         ["compact", t("紧凑", "Compact")],
       ])}
+      ${onMac() ? `<div class="setting-row">
+        <label for="shortcut-hints">${t("显示快捷键提示", "Show keyboard shortcuts")}
+          <span class="muted">${t("关闭后隐藏按键符号，快捷键仍可使用。", "Shortcuts still work when their labels are hidden.")}</span>
+        </label>
+        <input id="shortcut-hints" class="ef-switch" type="checkbox" role="switch" data-pref="show_shortcut_hints" ${status.preferences.show_shortcut_hints ? "checked" : ""}>
+      </div>` : ""}
       ${preferenceSelect("grant_minutes", t("新授权默认期限", "Default new grant duration"), [
         [5, t("5 分钟", "5 minutes")],
         [10, t("10 分钟", "10 minutes")],
@@ -2741,13 +2778,17 @@ app.addEventListener("change", (e) =>
     const node = e.target;
     if (node.dataset.pref) {
       const k = node.dataset.pref;
-      await invoke("preferences", {
-        [k]: ["idle_minutes", "grant_minutes"].includes(k)
-          ? Number(node.value)
-          : node.value,
-      });
+      let value = node.value;
+      if (node.type === "checkbox") {
+        value = node.checked;
+        node.checked = status.preferences[k];
+      } else if (["idle_minutes", "grant_minutes"].includes(k)) {
+        value = Number(value);
+      }
+      await invoke("preferences", { [k]: value });
       await refresh();
-      render();
+      if (node.type === "checkbox") node.checked = status.preferences[k];
+      else render();
     } else if (node.name?.startsWith("mode-") && editing) {
       capture();
       dirty = true;
@@ -3197,14 +3238,16 @@ function openContextMenu(item, x, y) {
   menu.className = "context-menu";
   menu.setAttribute("role", "menu");
   const isTrashed = item.trashed || category === "trash";
+  const openKey = vaultShortcut("Meta+O");
+  const editKey = vaultShortcut("Meta+E");
   menu.innerHTML = `<div class="context-menu-head"><span>${esc(item.name)}</span></div>
-    <button type="button" role="menuitem" data-ctx="open" data-id="${esc(item.id)}">${icon("right")}<span>${t("查看详情", "Inspect details")}</span></button>
+    <button type="button" role="menuitem" data-ctx="open" data-id="${esc(item.id)}"${openKey.attr}>${icon("right")}<span>${t("查看详情", "Inspect details")}</span>${openKey.hint}</button>
     ${
       isTrashed
         ? `<button type="button" role="menuitem" data-ctx="restore" data-id="${esc(item.id)}">${icon("backup")}<span>${t("恢复条目", "Restore item")}</span></button>
            <div class="context-menu-sep" role="separator"></div>
            <button type="button" role="menuitem" class="danger" data-ctx="delete" data-id="${esc(item.id)}">${icon("trash")}<span>${t("彻底移除", "Delete permanently")}</span></button>`
-        : `<button type="button" role="menuitem" data-ctx="edit" data-id="${esc(item.id)}">${icon("edit")}<span>${t("编辑条目", "Edit item")}</span></button>
+        : `<button type="button" role="menuitem" data-ctx="edit" data-id="${esc(item.id)}"${editKey.attr}>${icon("edit")}<span>${t("编辑条目", "Edit item")}</span>${editKey.hint}</button>
            <div class="context-menu-sep" role="separator"></div>
            <button type="button" role="menuitem" class="danger" data-ctx="trash" data-id="${esc(item.id)}">${icon("trash")}<span>${t("移入回收站", "Move to trash")}</span></button>`
     }`;
@@ -3287,7 +3330,27 @@ document.addEventListener("pointerdown", (e) => {
 window.addEventListener("blur", closeContextMenu);
 app.addEventListener("scroll", closeContextMenu, true);
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeContextMenu();
+  if (!e.metaKey && e.key !== "Escape") return;
+  const menu = document.getElementById("context-menu");
+  if (e.key === "Escape" && menu) {
+    closeContextMenu();
+    return;
+  }
+  if (!onMac() || view !== "vault" || e.defaultPrevented || e.isComposing || e.repeat) return;
+  if (e.ctrlKey || e.altKey || e.shiftKey) return;
+  // 先让浮层、搜索框处理按键。右键菜单打开时只操作菜单指向的条目。
+  if (document.querySelector(
+    "dialog[open], .ef-select-menu, .ef-dt-popover, #vault-choices:not([hidden]), #import-sources:not([hidden])",
+  )) return;
+  if (e.key === "Escape" && e.target.type === "search" && e.target.value) return;
+  const shortcut = e.metaKey ? "Meta+" + e.key.toUpperCase() : "Escape";
+  const target = (menu || app).querySelector(`[aria-keyshortcuts="${CSS.escape(shortcut)}"]`);
+  if (!target) return;
+  e.preventDefault();
+  if (target.type === "search") {
+    target.focus();
+    target.select();
+  } else target.click();
 });
 
 start().catch((e) => {
