@@ -137,12 +137,20 @@ impl Source {
     }
 }
 
+// 普通命令与安全复核分别冷却。拒绝提权不能拦截后续常规部署，也不能改用任务清单跳过冷却。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ApprovalStage {
+    Access,
+    Command,
+    Security,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Target {
     source: Source,
     tool: &'static str,
     item: String,
-    elevation: bool,
+    stage: ApprovalStage,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -157,7 +165,7 @@ struct Operation {
     method: String,
     key_item: Option<String>,
     // 合并申请仍受所含各单项的拒绝冷却约束。
-    components: BTreeSet<(&'static str, bool)>,
+    components: BTreeSet<(&'static str, ApprovalStage)>,
 }
 
 impl Operation {
@@ -165,7 +173,7 @@ impl Operation {
         self.target == *denied
             || (self.target.source == denied.source
                 && self.target.item == denied.item
-                && self.components.contains(&(denied.tool, denied.elevation)))
+                && self.components.contains(&(denied.tool, denied.stage)))
     }
 }
 
@@ -245,10 +253,10 @@ pub(crate) struct Session {
 }
 
 fn audit(v: &Vault, id: &str, op: &Operation, state: &str, scope: &str) {
-    let action = if op.target.elevation {
-        "SSH 二次确认 · "
-    } else {
-        ""
+    let action = match op.target.stage {
+        ApprovalStage::Access => "",
+        ApprovalStage::Command => "SSH 命令确认 · ",
+        ApprovalStage::Security => "SSH 安全复核 · ",
     };
     record_audit(
         &v.conn,
@@ -371,7 +379,7 @@ impl Session {
             .iter()
             .map(|c| {
                 json!({"client":c.target.source.label(),"item":c.target.item,
-            "tool":c.target.tool,"elevation":c.target.elevation,"expires":c.expires})
+            "tool":c.target.tool,"command_review":c.target.stage != ApprovalStage::Access,"expires":c.expires})
             })
             .collect();
         json!({"pending":pending,"active":active,"cooldowns":cooldowns})
@@ -397,9 +405,12 @@ impl Session {
         let r = self.requests.get_mut(id).context("APPROVAL_EXPIRED")?;
         ensure!(r.state == State::Waiting, "APPROVAL_EXPIRED");
         let policy = load_policy(v)?.on_demand;
-        // 手动码也必须二次确认，无需为此开启按需访问或放宽授权码范围。
+        // 手动码的单次命令与任务清单审批不依赖按需访问开关。
         ensure!(
-            policy.enabled || (r.operation.target.elevation && !r.operation.manual_id.is_empty()),
+            policy.enabled
+                || (!r.operation.manual_id.is_empty()
+                    && (r.operation.target.stage != ApprovalStage::Access
+                        || r.operation.target.tool == "run_task")),
             "APPROVAL_CANCELLED"
         );
         if device != "desktop" {
@@ -421,8 +432,7 @@ impl Session {
             r.state = State::Denied;
             r.expires = now + seconds as i64;
             let mut target = op.target.clone();
-            // 任务和单次 SSH 共用提权冷却，普通命令不受影响。
-            if target.elevation {
+            if target.stage != ApprovalStage::Access {
                 target.tool = "forward_ssh";
             }
             self.cooldowns.push(Cooldown {
@@ -552,20 +562,57 @@ struct Preview {
 }
 
 impl forward::SshReview {
+    fn stage(&self) -> ApprovalStage {
+        if self.separate() {
+            ApprovalStage::Security
+        } else {
+            ApprovalStage::Command
+        }
+    }
+
+    // 分类用于展示。是否单独确认只由安全原因决定，不依赖任何文案或展示顺序。
     fn labels(&self) -> (&'static str, &'static str) {
-        match self {
-            Self::SudoPassword(_) => (
+        use forward::{CommandScope::*, SecurityReason::*};
+        if self.sudo_args.is_some() {
+            return (
                 "sudo · 按需代填服务器密码一次 / sudo · Allow password once",
                 "sudo_password",
-            ),
-            Self::Elevated => (
-                "SSH 提权 · 仅本次，不代填密码 / Elevation · No autofill",
-                "elevated",
-            ),
-            Self::Unverified => (
-                "权限未知 · 仅本次，不代填密码 / Unverified · No autofill",
-                "unverified",
-            ),
+            );
+        }
+        if let Some(reason) = self.reasons.first() {
+            return match reason {
+                Administrator => ("管理员账号登录 / Administrator login", "elevated"),
+                SwitchUser => ("提权或切换身份 / Privilege or identity change", "elevated"),
+                MissingAccount => ("未指定 SSH 账号 / No explicit SSH user", "missing_account"),
+                Accounts => ("系统账号管理 / Account management", "security"),
+                Permissions => ("修改访问权限 / Permission change", "security"),
+                SystemControl => (
+                    "系统服务、网络或设备管理 / System administration",
+                    "security",
+                ),
+                SystemPath => ("受保护的系统路径 / Protected system path", "security"),
+                Credentials => (
+                    "凭据或认证配置 / Credentials or authentication settings",
+                    "security",
+                ),
+                HostAccess => ("容器访问宿主机 / Container access to host", "security"),
+                MiddlewareAccess => (
+                    "中间件授权或管理操作 / Middleware administration",
+                    "security",
+                ),
+                Remote => ("连接其他主机 / Connection to another host", "security"),
+                InlineScript => ("内联脚本 / Inline script", "script"),
+                DynamicCommand => ("动态执行 / Dynamic execution", "dynamic"),
+                DynamicPath => ("动态目标路径 / Dynamic target path", "dynamic"),
+                ShellSyntax => ("命令语法未完整解析 / Incomplete shell parse", "unverified"),
+            };
+        }
+        match self.scopes.first() {
+            Some(Container) => ("容器操作 / Container operation", "container"),
+            Some(Middleware) => ("中间件操作 / Middleware operation", "middleware"),
+            Some(Deployment) => ("部署目录 / Deployment directory", "deployment"),
+            Some(Home) => ("用户目录 / User directory", "home"),
+            None => ("常规命令 / Standard command", "standard"),
         }
     }
 }
@@ -598,7 +645,7 @@ fn prepare_operation(
             source: call.source.clone(),
             tool,
             item: String::new(),
-            elevation: false,
+            stage: ApprovalStage::Access,
         },
         manual_id: manual.to_owned(),
         binding: String::new(),
@@ -673,8 +720,8 @@ fn prepare_operation(
             args,
             policy.forward.ssh_timeout_secs,
         )?;
-        if job.review.is_some() {
-            op.components.insert(("forward_ssh", true));
+        if let Some(review) = &job.review {
+            op.components.insert(("forward_ssh", review.stage()));
         }
         let mut details = ssh.target_details();
         details["kind"] = json!("ssh");
@@ -998,7 +1045,7 @@ impl Session {
         let mut approved = Approval::default();
         if let Some(id) = approval {
             let request = previous.context("APPROVAL_EXPIRED")?;
-            op.target.elevation = request.operation.target.elevation;
+            op.target.stage = request.operation.target.stage;
             ensure!(request.operation == *op, "INACCESSIBLE");
             match request.state {
                 State::Approved => request.state = State::Used,
@@ -1009,6 +1056,13 @@ impl Session {
             }
             approved = std::mem::take(&mut request.approved);
             grant_id = id;
+        } else if manual_only
+            && tool == "run_task"
+            && prepared.is_none()
+            && preview.task_review.is_none()
+        {
+            // 手动码不含对普通操作原文的确认，整份任务只展示一次清单。
+            return self.request(v, p, preview, review, approved, now);
         } else if !manual_only && (expanded || !known || !lookup || p.ask_metadata) {
             if let Some(permit) = self
                 .permits
@@ -1017,7 +1071,8 @@ impl Session {
             {
                 audit(v, &permit.id, op, "reused", &permit.scope);
                 grant_id = permit.id.clone();
-            } else {
+            } else if review.is_none_or(forward::SshReview::separate) {
+                // 普通命令直接确认原文一次。安全操作先申请访问，再逐条复核。
                 return self.request(v, p, preview, review, approved, now);
             }
         }
@@ -1026,9 +1081,11 @@ impl Session {
             self.permits.iter().find(|permit| permit.id == id)
         });
         approved.permit = permit.map(|p| p.id.clone());
-        // 单次 SSH 和任务中的每一次提权都必须产生独立的一次性申请。
-        if preview.task_review.is_some() || (review.is_some() && !op.target.elevation) {
-            op.target.elevation = true;
+        // 命令复核只允许执行本次原文，手动码和短时授权不能替代这一步。
+        if preview.task_review.is_some()
+            || (review.is_some() && op.target.stage == ApprovalStage::Access)
+        {
+            op.target.stage = review.map_or(ApprovalStage::Security, forward::SshReview::stage);
             return self.request(v, p, preview, review, approved, now);
         }
         if manual_only {
@@ -1103,12 +1160,20 @@ impl Session {
         }
         let review = task_review.as_ref().map(|(_, review)| review).or(review);
         if let Some(review) = review {
-            if target.elevation {
+            details["reasons"] = json!(review.reasons);
+            details["scopes"] = json!(review.scopes);
+            details["separate"] = json!(review.separate());
+            if target.stage != ApprovalStage::Access {
                 max = 0;
                 scopes = vec!["once"];
                 let (title, review_key) = review.labels();
                 details["review"] = json!(review_key);
-                summary = format!("{title}\n{summary}");
+                let limit = if review.sudo_args.is_some() {
+                    "仅本次 / Once only"
+                } else {
+                    "仅本次，不代填密码 / Once only, no autofill"
+                };
+                summary = format!("{title} · {limit}\n{summary}");
             } else {
                 details["review"] = json!("access_first");
                 summary = format!("SSH 访问 · 命令将另行确认 / SSH access · Command confirmed separately\n{summary}");
@@ -1116,11 +1181,14 @@ impl Session {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let expires = now + p.expires_seconds as i64;
+        let command_review = review.filter(|_| target.stage != ApprovalStage::Access);
         let view = json!({
             "id":id, "summary":summary, "tool":target.tool, "item":target.item,
-            "client":target.source.label(), "elevation":target.elevation,
-            "unverified_command":target.elevation && matches!(review, Some(forward::SshReview::Unverified)),
-            "sudo_password":target.elevation && matches!(review, Some(forward::SshReview::SudoPassword(_))),
+            "client":target.source.label(), "command_review":command_review.is_some(),
+            "elevation":command_review.is_some_and(forward::SshReview::elevated),
+            "unverified_command":command_review.is_some_and(|r| r.reasons.contains(&forward::SecurityReason::ShellSyntax)
+                || r.reasons.contains(&forward::SecurityReason::MissingAccount)),
+            "sudo_password":command_review.is_some_and(|r| r.sudo_args.is_some()),
             "max_minutes":if matches!(target.source, Source::Unknown(_)) {0} else {max},
             "scopes":scopes, "expires":expires, "cooldown":p.cooldown_seconds,
             "expanded":target.tool == "list_authorized_items" && !op.manual_id.is_empty()

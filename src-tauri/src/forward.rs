@@ -14,6 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+mod command;
+pub(crate) use command::{ssh_review, CommandScope, SecurityReason, SshReview};
+
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MIN_TIMEOUT_SECS: u64 = 5;
 pub const MAX_TIMEOUT_SECS: u64 = 120;
@@ -56,13 +59,6 @@ impl ForwardSettings {
         }
         Ok(())
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SshReview {
-    Elevated,
-    Unverified,
-    SudoPassword(Vec<String>),
 }
 
 #[derive(Clone, Default)]
@@ -122,9 +118,11 @@ impl SshJob {
             .as_str()
             .ok_or_else(|| anyhow!("INVALID_REQUEST"))?;
         validate_ssh_command(command)?;
-        let review = ssh_review(command, login.username.as_deref(), login.password.is_some());
+        let review = ssh_review(command, login.username.as_deref(), login.password.is_some())?;
         // 密码登录和 sudo 都只接受单行输入。提权的长度限制在整份清单获批前检查。
-        let sudo = matches!(review, Some(SshReview::SudoPassword(_)));
+        let sudo = review
+            .as_ref()
+            .is_some_and(|review| review.sudo_args.is_some());
         if (sudo || login.private_key.is_none())
             && login.password.as_ref().is_some_and(|password| {
                 (sudo && password.len() > 1023) || password.contains(['\n', '\r', '\0'])
@@ -132,7 +130,7 @@ impl SshJob {
         {
             bail!("INVALID_REQUEST");
         }
-        // 基础查询走标准路径，其他命令保留原文供逐条确认。
+        // 基础查询走标准路径，其他命令保留原文供审批和执行。
         Ok(Self {
             command: if review.is_none() {
                 format!("command -p {command}")
@@ -314,92 +312,6 @@ pub fn validate_ssh_command(command: &str) -> Result<()> {
     Ok(())
 }
 
-/// 只处理能无歧义地拆成 argv 的直接 sudo 调用。由客户端控制认证选项和参数分隔符，
-/// 不允许用户改写密码来源、提示、环境或 sudo 的运行模式。
-fn sudo_arguments(command: &str) -> Option<Vec<String>> {
-    if !command
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b" ._-/+:,@%=".contains(&b))
-    {
-        return None;
-    }
-    let mut words = command.split_ascii_whitespace().skip(1).peekable();
-    let mut args = Vec::new();
-    while let Some(&word) = words.peek() {
-        match word {
-            "-u" | "-g" => {
-                words.next();
-                let name = words.next()?;
-                if name.starts_with('-')
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                {
-                    return None;
-                }
-                args.extend([word.to_owned(), name.to_owned()]);
-            }
-            "-H" => args.push(words.next()?.to_owned()),
-            "--" => {
-                words.next();
-                break;
-            }
-            _ => break,
-        }
-    }
-    let program = words.next()?;
-    if program.starts_with('-') || program.contains('=') {
-        return None;
-    }
-    args.extend(["--".to_owned(), program.to_owned()]);
-    args.extend(words.map(str::to_owned));
-    Some(args)
-}
-
-/// 只有参数受限的查询可以复用普通授权。未知程序、脚本、组合命令和特权账号都逐次确认。
-pub(crate) fn ssh_review(
-    command: &str,
-    username: Option<&str>,
-    has_password: bool,
-) -> Option<SshReview> {
-    let mut words = command.split_ascii_whitespace();
-    let program = words.next().unwrap_or_default();
-    if has_password
-        && username.is_some_and(|user| !user.eq_ignore_ascii_case("root"))
-        && matches!(program, "sudo" | "/usr/bin/sudo")
-    {
-        if let Some(args) = sudo_arguments(command) {
-            return Some(SshReview::SudoPassword(args));
-        }
-    }
-    if username
-        .is_some_and(|u| u.eq_ignore_ascii_case("root") || u.eq_ignore_ascii_case("administrator"))
-        || matches!(
-            program.rsplit('/').next(),
-            Some("sudo" | "sudoedit" | "doas" | "su" | "runuser" | "pkexec")
-        )
-    {
-        return Some(SshReview::Elevated);
-    }
-    if username.is_none()
-        || !command
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" ._-/+:,@".contains(&b))
-    {
-        return Some(SshReview::Unverified);
-    }
-    let query = match program {
-        "pwd" | "whoami" | "date" | "hostname" | "uptime" => words.next().is_none(),
-        "id" | "uname" | "df" | "free" | "ls" | "cat" | "wc" | "head" | "tail" | "du" => true,
-        _ => false,
-    };
-    if query {
-        None
-    } else {
-        Some(SshReview::Unverified)
-    }
-}
-
 /// 校验并解析 HTTP 目标地址；若条目配置了基准地址且未放开域名限制，则强制同域绑定。
 pub fn resolve_http_target(
     requested: Option<&str>,
@@ -578,7 +490,7 @@ fn execute_ssh(job: SshJob, mut cmd: Command, deadline: Instant) -> Result<(Valu
     }
     // 只有已经过本次提权审批的直接 sudo 请求才有认证通道。私钥口令不参与 sudo。
     let login_info = &job.login;
-    let sudo = if let Some(SshReview::SudoPassword(argv)) = job.review {
+    let sudo = if let Some(argv) = job.review.and_then(|review| review.sudo_args) {
         let password = login_info
             .password
             .as_ref()
@@ -899,7 +811,7 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn ssh_review_reuses_only_simple_queries_for_explicit_non_admin_accounts() {
+    fn ssh_review_reuses_only_basic_queries_after_checking_their_targets() -> Result<()> {
         for command in [
             "id",
             "whoami",
@@ -909,44 +821,8 @@ mod tests {
             "ls -l /var",
             "cat /etc/os-release",
         ] {
-            assert_eq!(ssh_review(command, Some("ops"), true), None, "{command}");
+            assert_eq!(ssh_review(command, Some("ops"), true)?, None, "{command}");
         }
-        for command in [
-            "sudo id",
-            " /usr/bin/sudo -u backup id",
-            "doas id",
-            "su -c id",
-            "runuser -u qa id",
-            "pkexec id",
-            "sudoedit file",
-        ] {
-            assert_eq!(
-                ssh_review(command, Some("ops"), false),
-                Some(SshReview::Elevated),
-                "{command}"
-            );
-        }
-        for command in [
-            "./report",
-            "custom-tool status",
-            "sh -c 'date'",
-            "id && pwd",
-            "pwd\nwhoami",
-            "ls | head",
-            "cat <file",
-            "hostname new-name",
-        ] {
-            assert_eq!(
-                ssh_review(command, Some("ops"), true),
-                Some(SshReview::Unverified),
-                "{command}"
-            );
-        }
-        assert_eq!(
-            ssh_review("id", Some("root"), true),
-            Some(SshReview::Elevated)
-        );
-        assert_eq!(ssh_review("pwd", None, true), Some(SshReview::Unverified));
         for command in [
             "",
             "  ",
@@ -957,10 +833,219 @@ mod tests {
         ] {
             assert!(validate_ssh_command(command).is_err());
         }
+        for command in [
+            "cat /etc/shadow",
+            "head /etc/sudoers",
+            "ls /root",
+            "cat /home/ops/.ssh/id_rsa",
+            "cat /opt/../etc/passwd",
+        ] {
+            let review = ssh_review(command, Some("ops"), true)?.unwrap();
+            assert!(review.separate(), "{command}");
+            assert!(review.sudo_args.is_none());
+        }
+        Ok(())
     }
 
     #[test]
-    fn ssh_sudo_password_only_for_direct_commands_with_an_account_and_password() {
+    fn ssh_review_analyzes_ordinary_calls_independently_of_program_names() -> Result<()> {
+        use CommandScope::*;
+        for (command, scope) in [
+            ("unlisted-tool status --yaml", None),
+            ("./report --version", None),
+            ("custom-tool print 'sudo cat /etc/shadow' | head", None),
+            ("command -v sudo docker; /bin/ls /srv || true", None),
+            (
+                "grep -E 'sudo|doas|a;b|foo && bar' /var/log/app | tail -n 30",
+                None,
+            ),
+            ("echo 'sudo id; rm file' # sudo is data", None),
+            ("ls -l '/srv/有 空格的目录'", None),
+            ("cat <file", None),
+            (
+                "cd /opt/app && APP_ENV=prod ./release --stage update",
+                Some(Deployment),
+            ),
+            (
+                "bash -lc 'cd /opt/app && ./deploy.sh restart'",
+                Some(Deployment),
+            ),
+            (
+                "mkdir -p /opt/project && chmod +x /opt/project/start",
+                Some(Deployment),
+            ),
+            ("rm -f /opt/service/old.tar.gz", Some(Deployment)),
+            ("git -C /opt/app pull --ff-only", Some(Deployment)),
+            ("python3 /opt/app/maintenance.py", Some(Deployment)),
+            ("stat /optical/tmp", None),
+            ("mkdir -p ~/releases && cp ./app ~/releases/app", Some(Home)),
+            ("echo ok > \"$HOME/build.log\"", Some(Home)),
+            ("cd ${HOME}/src && pnpm build", Some(Home)),
+            ("cd /Users/qa/app && ./restart", Some(Home)),
+            ("mv /home/ops/current /home/ops/previous", Some(Home)),
+            ("docker exec app sha256sum /app/main", Some(Container)),
+            ("docker exec app echo --privileged", Some(Container)),
+            (
+                "docker compose -f /opt/demo/compose.yml up -d",
+                Some(Container),
+            ),
+            (
+                "docker compose exec web sh -lc 'id && whoami'",
+                Some(Container),
+            ),
+            ("podman run --rm -v /opt/demo:/app example", Some(Container)),
+            ("docker run --rm -v \"$PWD\":/app example", Some(Container)),
+            ("mkdir -p /opt", Some(Deployment)),
+            ("kubectl -n prod logs app", Some(Container)),
+            ("systemctl restart nginx", Some(Middleware)),
+            ("service redis-server restart", Some(Middleware)),
+            ("redis-cli -n 3 SET example 1", Some(Middleware)),
+            ("mysql -u app -e 'SELECT 1'", Some(Middleware)),
+            ("psql -d qa -c 'select version()'", Some(Middleware)),
+            ("mongosh --eval 'db.stats()'", Some(Middleware)),
+            ("rabbitmqctl list_queues", Some(Middleware)),
+            ("nginx -t && nginx -s reload", Some(Middleware)),
+            (
+                "find /opt -name '*.log' -mtime +1 -delete",
+                Some(Deployment),
+            ),
+            (
+                "find /opt/app -name '*.toml' -exec grep -n 'enabled' {} \\;",
+                Some(Deployment),
+            ),
+            ("docker ps -q | xargs -n 1 docker inspect", Some(Container)),
+            ("redis-cli SET key 'GRANT'", Some(Middleware)),
+            ("redis-cli CONFIG GET maxmemory", Some(Middleware)),
+            ("systemctl restart nginx redis-server", Some(Middleware)),
+            ("docker exec app echo secret", Some(Container)),
+            ("cat <<'TEXT'\nsudo id\nTEXT", None),
+            (
+                "cd /opt/app && sh <<'EOF'\n./deploy.sh\nEOF",
+                Some(Deployment),
+            ),
+            (
+                "docker exec -i db mysql <<'SQL'\nSELECT 1;\nSQL",
+                Some(Container),
+            ),
+        ] {
+            let result = ssh_review(command, Some("ops"), true)?
+                .unwrap_or_else(|| panic!("unexpected reusable command: {command}"));
+            assert!(!result.separate(), "{command}: {:?}", result.reasons);
+            assert!(result.sudo_args.is_none());
+            assert_eq!(result.scopes.first().copied(), scope, "{command}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ssh_review_checks_every_branch_and_security_boundary() -> Result<()> {
+        use SecurityReason::*;
+        for (command, reason) in [
+            ("id && sudo id", SwitchUser),
+            ("echo ok;doas id", SwitchUser),
+            ("pwd\n/usr/bin/pkexec id", SwitchUser),
+            ("unknown || su -c id", SwitchUser),
+            ("env -i LANG=C /usr/bin/sudo id", SwitchUser),
+            ("command -p /usr/bin/sudo id", SwitchUser),
+            ("'sudo' id", SwitchUser),
+            ("s'u'do id", SwitchUser),
+            ("\\sudo id", SwitchUser),
+            ("nohup timeout 10 sudo id", SwitchUser),
+            ("echo \"$(sudo id)\"", SwitchUser),
+            ("cat <(sudo id)", SwitchUser),
+            ("echo `sudo id`", SwitchUser),
+            ("if test -f /opt/app; then sudo id; fi", SwitchUser),
+            ("cd /opt/app && bash -lc 'pwd; sudo id'", SwitchUser),
+            ("docker exec app sh -c 'sudo id'", SwitchUser),
+            ("docker exec -u root app id", SwitchUser),
+            ("docker run --privileged image", HostAccess),
+            ("docker run -v /:/host image", SystemPath),
+            (
+                "podman run --mount type=bind,src=/etc,dst=/host image",
+                SystemPath,
+            ),
+            (
+                "docker run -v /var/run/docker.sock:/var/run/docker.sock app",
+                Credentials,
+            ),
+            ("redis-cli ACL SETUSER qa on", MiddlewareAccess),
+            (
+                "psql -c 'GRANT USAGE ON SCHEMA app TO other'",
+                MiddlewareAccess,
+            ),
+            ("mysql -e 'SELECT 1; CREATE USER qa'", MiddlewareAccess),
+            ("cd /opt/app && ./normal && useradd qa", Accounts),
+            ("cd /opt/app; chmod 4777 ./tool", Permissions),
+            ("cd /opt && echo data > ../etc/cron.d/app", SystemPath),
+            ("printf test >> /etc/hosts", SystemPath),
+            ("tee /etc/systemd/system/unit.service", SystemPath),
+            ("cat /opt/../etc/shadow", SystemPath),
+            ("cat ~/.ssh/authorized_keys", Credentials),
+            ("cat \"$HOME/.ssh/id_ed25519\"", Credentials),
+            ("echo bad > /home/ops/.ssh/config", Credentials),
+            ("systemctl stop sshd", SystemControl),
+            ("ufw disable", SystemControl),
+            ("mount /dev/test /opt/app", SystemControl),
+            ("cat /dev/sda", SystemPath),
+            ("rm -rf /*", SystemPath),
+            ("rm -rf /srv/../opt/.", SystemPath),
+            ("cd /usr/bin && rm -f test", SystemPath),
+            ("echo on > \"$OUTPUT\"", DynamicPath),
+            ("docker run --cap-add SYS_ADMIN app", HostAccess),
+            ("kubectl exec -n stage app -- sudo id", SwitchUser),
+            ("find /opt/app -exec sudo id \\;", SwitchUser),
+            ("ls /opt/app | xargs -n 1 sudo id", SwitchUser),
+            ("systemctl restart nginx sshd", SystemControl),
+            ("bash <<'EOF'\nsudo id\nEOF", SwitchUser),
+            ("sh <<< 'sudo id'", SwitchUser),
+            (
+                "docker exec -i db mysql <<'SQL'\nGRANT USAGE ON qa.* TO user;\nSQL",
+                MiddlewareAccess,
+            ),
+            ("$TOOL status", DynamicCommand),
+            ("sh -c \"$task\"", DynamicCommand),
+            ("cat file | sh", InlineScript),
+            ("python3 - <<'PY'\nprint('test')\nPY", InlineScript),
+            ("ssh other-host id", Remote),
+            ("echo 'unterminated", ShellSyntax),
+            ("pwd &&", ShellSyntax),
+        ] {
+            let result = ssh_review(command, Some("ops"), true)?.unwrap();
+            assert!(
+                result.reasons.contains(&reason),
+                "{command}: {:?}",
+                result.reasons
+            );
+            assert!(result.separate() && result.sudo_args.is_none(), "{command}");
+        }
+        for (user, reason) in [
+            (Some("root"), Administrator),
+            (Some("Administrator"), Administrator),
+            (None, MissingAccount),
+        ] {
+            for command in [
+                "pwd",
+                "cd /opt/app && ./deploy",
+                "docker ps",
+                "redis-cli ping",
+            ] {
+                let review = ssh_review(command, user, true)?.unwrap();
+                assert!(review.reasons.contains(&reason), "{command}");
+            }
+        }
+        let mixed = ssh_review(
+            "docker exec app id; echo x > /etc/hosts; sudo id",
+            Some("ops"),
+            true,
+        )?
+        .unwrap();
+        assert!(mixed.reasons.contains(&SystemPath) && mixed.reasons.contains(&SwitchUser));
+        assert!(mixed.scopes.contains(&CommandScope::Container));
+        Ok(())
+    }
+
+    #[test]
+    fn ssh_sudo_password_only_for_direct_commands_with_an_account_and_password() -> Result<()> {
         for (command, args) in [
             ("sudo id", vec!["--", "id"]),
             (
@@ -972,11 +1057,9 @@ mod tests {
                 vec!["--", "systemctl", "status", "example.service", "--lines=10"],
             ),
         ] {
-            let Some(SshReview::SudoPassword(actual)) = ssh_review(command, Some("ops"), true)
-            else {
-                panic!("missing sudo review for {command}")
-            };
-            assert_eq!(actual, args);
+            let review = ssh_review(command, Some("ops"), true)?.unwrap();
+            assert!(review.separate() && review.elevated());
+            assert_eq!(review.sudo_args.unwrap(), args);
         }
         for command in [
             "sudo",
@@ -1003,20 +1086,22 @@ mod tests {
             "su -c id",
             "./report",
         ] {
-            assert!(
-                matches!(
-                    ssh_review(command, Some("ops"), true),
-                    Some(SshReview::Elevated | SshReview::Unverified)
-                ),
-                "{command}"
-            );
+            let review = ssh_review(command, Some("ops"), true)?.unwrap();
+            assert!(review.sudo_args.is_none(), "{command}");
+            if command != "./report" {
+                assert!(review.elevated() && review.separate(), "{command}");
+            }
         }
-        for (account, available) in [(Some("ops"), false), (None, true), (Some("root"), true)] {
-            assert_eq!(
-                ssh_review("sudo id", account, available),
-                Some(SshReview::Elevated)
-            );
+        for (account, available) in [
+            (Some("ops"), false),
+            (None, true),
+            (Some("root"), true),
+            (Some("Administrator"), true),
+        ] {
+            let review = ssh_review("sudo id", account, available)?.unwrap();
+            assert!(review.elevated() && review.sudo_args.is_none());
         }
+        Ok(())
     }
 
     #[test]
@@ -1131,7 +1216,7 @@ mod tests {
         ] {
             let secret = Zeroizing::new("qa-only-login".to_owned());
             let job = SshJob {
-                review: ssh_review(command, Some("ops"), true),
+                review: ssh_review(command, Some("ops"), true)?,
                 access: ForwardAccess {
                     session: Arc::downgrade(&session),
                     expires: None,

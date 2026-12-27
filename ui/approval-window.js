@@ -104,7 +104,8 @@ function modal(title, body, buttons) {
   const card = document.createElement("div");
   card.className = "approval-card";
   card.open = true;
-  card.innerHTML = `<div class="dialog-head"><h2>${title}</h2><button type="button" class="dialog-close" aria-label="${esc(t("关闭窗口", "Close dialog"))}" title="${esc(t("关闭", "Close"))}">×</button></div><div class="dialog-body">${body}</div><div class="dialog-foot"><p class="error" role="alert"></p><div class="actions"></div></div>`;
+  // 让正文先接收窗口焦点，避免 WebKit 聚焦清单末尾的冷却选项并自动滚到底部。
+  card.innerHTML = `<div class="dialog-head"><h2 id="approval-title">${title}</h2><button type="button" class="dialog-close" aria-label="${esc(t("关闭窗口", "Close dialog"))}" title="${esc(t("关闭", "Close"))}">×</button></div><div class="dialog-body" tabindex="0" role="region" aria-labelledby="approval-title">${body}</div><div class="dialog-foot"><p class="error" role="alert"></p><div class="actions"></div></div>`;
   root.replaceChildren(card);
   activeCard = card;
 

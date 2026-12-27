@@ -106,10 +106,10 @@ function showPreview({ id, rows, skipped }, title, warning, context) {
       <div class="searchbox">${icon("search")}<input type="search" autocomplete="off" placeholder="${filterLabel}" aria-label="${filterLabel}"></div>
     </div>
     <input class="import-new-category" maxlength="100" required hidden autocomplete="off" aria-label="${t("分类名称", "Category name")}" placeholder="${t("输入新分类名称", "New category name")}">
-    <div class="import-list">
+    <div class="import-list${duplicates ? " has-duplicates" : ""}">
       <div class="import-row import-heading">
         <input type="checkbox" aria-label="${t("全选筛选结果", "Select all matching logins")}">
-        <span>${t("网站", "Website")}</span><span>${t("登录名", "Username")}</span>
+        <span>${t("网站", "Website")}</span><span>${t("登录名", "Username")}</span>${duplicates ? `<span aria-hidden="true"></span>` : ""}
       </div>
       ${rows.map((row, i) => `<label class="import-row">
         <input type="checkbox" value="${i}" ${row.duplicate ? "" : "checked"}>
@@ -123,7 +123,7 @@ function showPreview({ id, rows, skipped }, title, warning, context) {
       ${duplicates ? `<p>${t(`有 ${duplicates} 条记录的网址和登录名重复。勾选后将另存为新条目。`, `Matching website and username (${duplicates}). Select to save a separate copy.`)}</p>` : ""}
       ${skipped ? `<p>${t(`已跳过 ${skipped} 条缺少网址、登录名或密码的记录。`, `Skipped ${skipped} ${skipped === 1 ? "row" : "rows"} missing a website, username or password.`)}</p>` : ""}
       <p>${t("导入的条目沿用当前协议库的同步和 MCP 授权设置。", "Imported logins follow this vault’s sync and MCP permissions.")}</p>
-      <p>${icon("lock")}${warning}</p>
+      <p class="import-security-note">${icon("lock")}<span>${warning}</span></p>
     </div>`;
 
   let committed = false;

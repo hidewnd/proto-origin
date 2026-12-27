@@ -1584,8 +1584,7 @@ function editor(el) {
       ${template.id === "custom" ? button(icon("plus") + t("添加字段", "Add field"), "add-field", "add-field") : ""}
       <details class="extra-info" ${item.alias || item.category || item.notes || item.expires != null ? "open" : ""}><summary>${icon("right")}${t("附加信息", "Additional information")}</summary>
         <div class="extra-fields">${input(t("别名", "Alias"), "alias", "text", item.alias || "")}
-          <label>
-            <span class="category-label">${t("分类", "Category")}${onMac() ? `<kbd class="key-hint" aria-hidden="true" title="${categoryKeys}">␣ ↑↓ ↩ ⎋</kbd>` : ""}</span>
+          <label>${t("分类", "Category")}
             <span class="ef-select">
               <select name="category" data-native${onMac() ? ` aria-description="${categoryKeys}"` : ""}>${categoryOptions(item.category)}</select>
               ${icon("down", "ef-select-chevron")}

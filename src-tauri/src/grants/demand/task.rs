@@ -110,8 +110,26 @@ pub(super) fn prepare(
     let target = ssh
         .as_ref()
         .map_or(item.name.as_str(), |ssh| ssh.summary.as_str());
-    // 手动码覆盖普通访问，直接进入命令复核。按需访问先展示一次完整清单。
-    let overview = grant.demand.is_some() && call.task_start.is_none();
+    // 先统一分析 SSH 步骤，清单、单独复核和实际任务都沿用本次分析，不重复解析。
+    let mut commands = Vec::new();
+    if let Some(ssh) = &ssh {
+        for step in steps.iter().filter(|step| step["tool"] == "forward_ssh") {
+            check_keys(step, &["tool", "command", "timeout_secs"])?;
+            commands.push(SshJob::new(
+                ssh.login.clone(),
+                ssh.expires,
+                step,
+                policy.forward.ssh_timeout_secs,
+            )?);
+        }
+    }
+    // 手动码已覆盖基础查询。其余常规操作只确认整份清单，不逐条弹窗。
+    let overview = call.task_start.is_none()
+        && (grant.demand.is_some()
+            || commands
+                .iter()
+                .any(|job| job.review.as_ref().is_some_and(|r| !r.separate())));
+    let mut commands = commands.into_iter();
     let mut summary = String::new();
     if overview {
         summary = format!("任务 / Task · {goal}\n{target}\n仅本次，按顺序执行 / Once, in order");
@@ -126,7 +144,7 @@ pub(super) fn prepare(
     let mut jobs = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
         let tool = normalize_tool_name(step["tool"].as_str().context("INVALID_REQUEST")?);
-        op.components.insert((tool, false));
+        op.components.insert((tool, ApprovalStage::Access));
         if overview {
             summary.push_str(&format!("\n{}. ", index + 1));
         }
@@ -149,29 +167,34 @@ pub(super) fn prepare(
                 }
             }
             "forward_ssh" => {
-                check_keys(step, &["tool", "command", "timeout_secs"])?;
                 let ssh = ssh.as_ref().context("INVALID_REQUEST")?;
-                let job = SshJob::new(
-                    ssh.login.clone(),
-                    ssh.expires,
-                    step,
-                    policy.forward.ssh_timeout_secs,
-                )?;
-                if job.review.is_some() {
-                    op.components.insert(("forward_ssh", true));
+                let job = commands.next().context("INVALID_REQUEST")?;
+                let separate = job
+                    .review
+                    .as_ref()
+                    .is_some_and(forward::SshReview::separate);
+                // 改用清单提交同一条命令，仍受之前的单条命令拒绝冷却约束。
+                if let Some(review) = &job.review {
+                    op.components.insert(("forward_ssh", review.stage()));
                 }
                 match job.review {
                     review if overview => {
-                        if review.is_some() {
-                            summary.push_str("[另行确认 / Separate approval] ");
+                        let labels = review.as_ref().map(forward::SshReview::labels);
+                        if let Some((label, _)) = labels {
+                            summary.push_str(&format!("[{label}] "));
+                            if separate {
+                                summary.push_str("[另行确认 / Separate approval] ");
+                            }
                         }
                         summary.push_str(&job.command);
                         details.push(json!({
                             "kind":"ssh", "command":job.command,
-                            "review":review.map(|review| review.labels().1)
+                            "review":labels.map(|(_, key)| key), "separate":separate,
+                            "reasons":review.as_ref().map(|r| &r.reasons),
+                            "scopes":review.as_ref().map(|r| &r.scopes)
                         }));
                     }
-                    Some(review) if task_review.is_none() && index >= review_from => {
+                    Some(review) if separate && task_review.is_none() && index >= review_from => {
                         let step = index + 1;
                         let total = steps.len();
                         summary = format!("{goal} · {step}/{total}\n{target}\n{}", job.command);

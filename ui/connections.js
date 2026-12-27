@@ -3011,8 +3011,8 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
     const sshToggle = mkSwitchRow(
       t("允许 SSH 服务器命令转发 (forward_ssh)", "Allow SSH command forwarding (forward_ssh)"),
       t(
-        "仅连接已核对主机密钥的服务器。提权、脚本和非基础查询逐次确认。支持的 Linux 服务器上，直接 sudo 命令经单次确认后可按需代填服务器密码。",
-        "Only verified hosts are allowed. Elevation, scripts and non-basic queries require separate approval. On supported Linux hosts, you can approve password use for one direct sudo command.",
+        "仅连接已核对主机密钥的服务器。仅基础查询可复用授权。常规操作随清单确认，系统安全操作逐条复核。支持的 Linux 服务器上，直接 sudo 命令经单次确认后可按需代填服务器密码。",
+        "Only verified hosts are allowed. Only basic queries can reuse access. Approve routine operations with the task. Security-sensitive commands require separate review. On supported Linux hosts, you can approve password use for one direct sudo command.",
       ),
       fwd.allow_ssh,
       (v) => (fwd.allow_ssh = v),
@@ -3281,7 +3281,7 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
       <p class="mcp-setup-intro muted">${h(t("选择你的 AI 客户端，可按图形界面逐项复制填写，或直接复制配置文件片段。连接时请保持 ProtoOrigin 运行并解锁当前协议库。", "Choose your AI client to copy fields one by one for GUI setup or paste a config snippet. Keep ProtoOrigin running with this vault unlocked."))}</p>
       <div class="mcp-prompt-tip">
         <strong>${h(t("推荐用法：一次接入，提示词按需附带临时授权码", "Recommended: configure once, pass a temporary auth_code in your prompt"))}</strong>
-        <p class="muted">${h(t("可以说「用 run_task 检查测试服务器的运行时间和磁盘空间」。AI 可一次提交目标、要读取的非敏感字段和多条 SSH 命令或 HTTP 请求。本机负责定位和登录，提权及权限不明的命令仍须逐条确认。", "Try “Use run_task to check uptime and disk space on Staging Server.” The AI can submit one target, non-secret fields and multiple SSH commands or HTTP requests together. This device handles lookup and login. Elevation and unverified commands require individual approval."))}</p>
+        <p class="muted">${h(t("可以说「用 run_task 检查测试服务器的运行时间和磁盘空间」。AI 可一次提交目标、要读取的非敏感字段和多条 SSH 命令或 HTTP 请求。本机负责定位和登录。常规容器、中间件、用户目录和 /opt 部署操作随清单确认，涉及系统安全或无法判断执行内容时另行复核。", "Try “Use run_task to check uptime and disk space on Staging Server.” The AI can submit one target, non-secret fields and multiple SSH commands or HTTP requests together. This device handles lookup and login. Routine container, middleware, home directory and /opt operations are approved with the task. Security-sensitive commands and unresolved execution need separate review."))}</p>
         <p class="muted">${h(t("也可以开启「按需审批」，不填授权码，由桌面端确认申请。开启元数据整理后，受信任客户端可以查询可见分类、整理分类和条目。", "Alternatively, enable on-demand approvals and leave the token blank to approve requests in the desktop app. Enable metadata organization to let trusted clients discover visible categories and organize categories and items."))}</p>
       </div>
       <div class="mcp-client-tabs" role="tablist" aria-label="${h(t("选择 MCP 客户端", "Choose MCP client"))}">

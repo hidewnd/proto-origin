@@ -375,7 +375,7 @@ fn task_groups_target_lookup_fields_and_ssh_but_reviews_each_elevation() -> Resu
         };
         assert_eq!(job.command, expected);
         assert_eq!(
-            matches!(job.review, Some(forward::SshReview::SudoPassword(_))),
+            job.review.as_ref().is_some_and(|r| r.sudo_args.is_some()),
             expected == "sudo id"
         );
     }
@@ -403,6 +403,126 @@ fn task_groups_target_lookup_fields_and_ssh_but_reviews_each_elevation() -> Resu
     ] {
         assert!(!audit.contains(text));
     }
+    Ok(())
+}
+
+#[test]
+fn task_groups_container_commands_and_regular_operations_in_one_approval() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({}))?;
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "TEST-PASSWORD");
+    s.vault.command("save", &json!({"item":item}))?;
+    let commands = [
+        "docker exec app sha256sum /app/main.py /app/lib.py",
+        r#"docker inspect app --format '{{index .Config.Labels "com.example.config"}} {{.Config.WorkingDir}}'"#,
+        "cd /srv/app && grep -iHE '^(PREFIX|ENABLED)=' app/.env app/.env.prod",
+        "cd /srv/app && git rev-parse HEAD && git status --short && ls scripts/deploy",
+        "command -v go python3 docker git gzip base64; df -h /srv; ls -d /srv/app /opt/app || true",
+    ];
+    let steps: Vec<_> = commands
+        .iter()
+        .map(|command| json!({"tool":"forward_ssh", "command":command}))
+        .collect();
+    let mut args = json!({"goal":"核对版本及工具", "target":"qa", "steps":steps});
+    let first = s.call(CODEX, "", "run_task", args.clone())?;
+    let view = &s.session.snapshot()["pending"][0];
+    let steps = view["details"]["steps"].as_array().unwrap();
+    assert_eq!(
+        steps.iter().map(|step| &step["review"]).collect::<Vec<_>>(),
+        [
+            "container",
+            "container",
+            "standard",
+            "standard",
+            "deployment"
+        ]
+    );
+    assert!(steps.iter().all(|step| step["separate"] == false));
+    assert!(!view["summary"].as_str().unwrap().contains("另行确认"));
+    assert!(!view.to_string().contains("TEST-PASSWORD"));
+    s.decide(&first["approval_id"], 0, "once")?;
+    args["approval_id"] = first["approval_id"].clone();
+    let mut changed = args.clone();
+    changed["steps"][2]["command"] = json!("rm /srv/app/main.py");
+    assert_eq!(
+        s.call(CODEX, "", "run_task", changed)
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    let task = s.approved_task(&args)?;
+    assert_eq!(task.steps.len(), commands.len());
+    for (step, expected) in task.steps.iter().zip(commands) {
+        let forward::TaskStep::Ssh(job) = step else {
+            panic!("expected an SSH step")
+        };
+        assert_eq!(job.command, expected);
+    }
+    assert!(s.session.permits.is_empty());
+    Ok(())
+}
+
+#[test]
+fn task_only_reviews_security_boundaries_even_in_routine_contexts() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({}))?;
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "TEST-PASSWORD");
+    s.vault.command("save", &json!({"item":item}))?;
+    let commands = [
+        "docker compose up -d",
+        "redis-cli ping",
+        "cd /opt/app && ./deploy.sh",
+        "cp ~/app.conf ~/.ssh/config",
+        "cd /home/ops/app && ./custom-tool check",
+        "docker exec app sh -c 'sudo id'",
+        "mysql -e 'CREATE USER qa'",
+        "docker run --privileged example",
+        "cd /opt/app && echo on > /etc/app.conf",
+        "arbitrary-tool --flag",
+    ];
+    let steps: Vec<_> = commands
+        .iter()
+        .map(|command| json!({"tool":"forward_ssh","command":command}))
+        .collect();
+    let mut args = json!({"goal":"只读检查，无需复核", "target":"qa", "steps":steps});
+    let first = s.call(CODEX, "", "run_task", args.clone())?;
+    let view = &s.session.snapshot()["pending"][0];
+    let entries = view["details"]["steps"].as_array().unwrap();
+    let separate: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, step)| (step["separate"] == true).then_some(i + 1))
+        .collect();
+    assert_eq!(separate, [4, 6, 7, 8, 9]);
+    assert_eq!(entries[0]["review"], "container");
+    assert_eq!(entries[1]["review"], "middleware");
+    assert_eq!(entries[2]["review"], "deployment");
+    assert_eq!(entries[4]["review"], "home");
+    assert_eq!(entries[9]["review"], "standard");
+    assert!(!view.to_string().contains("TEST-PASSWORD"));
+    s.decide(&first["approval_id"], 0, "once")?;
+    args["approval_id"] = first["approval_id"].clone();
+    for (step, reason) in [
+        (4, "credentials"),
+        (6, "switch_user"),
+        (7, "middleware_access"),
+        (8, "host_access"),
+        (9, "system_path"),
+    ] {
+        let pending = s.call(CODEX, "", "run_task", args.clone())?;
+        assert_eq!(pending["status"], "pending");
+        let review = &s.session.snapshot()["pending"][0];
+        assert_eq!(review["details"]["step"], step);
+        assert_eq!(review["details"]["reasons"], json!([reason]));
+        assert_eq!(review["details"]["command"], commands[step - 1]);
+        assert_eq!(review["scopes"], json!(["once"]));
+        assert_eq!(review["sudo_password"], false);
+        assert_eq!(review["elevation"], step == 6);
+        s.decide(&pending["approval_id"], 0, "once")?;
+        args["approval_id"] = pending["approval_id"].clone();
+    }
+    assert_eq!(s.approved_task(&args)?.steps.len(), commands.len());
+    assert!(s.session.permits.is_empty());
     Ok(())
 }
 
@@ -513,6 +633,20 @@ fn task_denial_cools_down_the_same_elevation_without_blocking_normal_ssh() -> Re
     let plain =
         json!({"goal":"核对账号","item_ref":id,"steps":[{"tool":"forward_ssh","command":"id"}]});
     assert_eq!(s.call(CODEX, "", "run_task", plain)?["status"], "pending");
+    let regular = json!({"goal":"检查应用", "item_ref":id, "steps":[
+        {"tool":"forward_ssh", "command":"docker ps"},
+        {"tool":"forward_ssh", "command":"cd /opt/web && ./check"},
+    ]});
+    assert_eq!(s.call(CODEX, "", "run_task", regular)?["status"], "pending");
+    assert_eq!(
+        s.call(
+            CODEX,
+            "",
+            "forward_ssh",
+            json!({"item_ref":id,"command":"redis-cli ping"})
+        )?["status"],
+        "pending"
+    );
     s.now += 10;
     let single = s.call(CODEX, "", "forward_ssh", sudo.clone())?;
     s.decide(&single["approval_id"], 0, "once")?;
@@ -697,6 +831,25 @@ fn task_manual_code_never_expands_scope_or_skips_ssh_review() -> Result<()> {
         s.call(CODEX, token, "run_task", args.clone())?["plan"],
         "run_task"
     );
+    let mut routine = json!({"goal":"部署应用", "item_ref":id, "steps":[
+        {"tool":"forward_ssh","command":"cd /opt/app && ./deploy"},
+        {"tool":"forward_ssh","command":"docker compose restart"},
+        {"tool":"forward_ssh","command":"redis-cli ping"},
+    ]});
+    let approval = s.call(CODEX, token, "run_task", routine.clone())?;
+    let view = &s.session.snapshot()["pending"][0];
+    assert_eq!(view["details"]["kind"], "task");
+    assert!(view["details"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["separate"] == false));
+    s.decide(&approval["approval_id"], 0, "once")?;
+    routine["approval_id"] = approval["approval_id"].clone();
+    assert_eq!(
+        s.call(CODEX, token, "run_task", routine)?["plan"],
+        "run_task"
+    );
     args["steps"][0]["field_ids"] = json!(["port"]);
     assert_eq!(
         s.call(CODEX, token, "run_task", args.clone())
@@ -711,7 +864,8 @@ fn task_manual_code_never_expands_scope_or_skips_ssh_review() -> Result<()> {
         .session
         .view(request["approval_id"].as_str().unwrap())
         .unwrap();
-    assert_eq!(view["unverified_command"], true);
+    assert_eq!(view["unverified_command"], false);
+    assert_eq!(view["elevation"], true);
     assert_eq!(view["sudo_password"], false);
     s.decide(&request["approval_id"], 0, "once")?;
     args["approval_id"] = request["approval_id"].clone();
@@ -861,6 +1015,90 @@ fn ssh_exact_command_and_server_limits() -> Result<()> {
 }
 
 #[test]
+fn ssh_queries_need_one_exact_decision_without_extending_server_or_manual_grants() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({}))?;
+    let item = crate::grants::tests::make_server_item("qa", "qa.invalid", "ops", "TEST-PASSWORD");
+    let id = s.vault.command("save", &json!({"item":item}))?["id"].clone();
+    let query = "cd /srv/app && grep -n 'enabled' config | head";
+    let mut single = json!({"item_ref":id, "command":query});
+    let request = s.call(CODEX, "", "forward_ssh", single.clone())?;
+    let view = &s.session.snapshot()["pending"][0];
+    assert_eq!(view["details"]["review"], "standard");
+    assert_eq!(view["details"]["command"], query);
+    assert_eq!(view["elevation"], false);
+    assert_eq!(view["unverified_command"], false);
+    assert_eq!(view["sudo_password"], false);
+    assert!(s.decide(&request["approval_id"], 5, "server").is_err());
+    s.decide(&request["approval_id"], 0, "once")?;
+    single["approval_id"] = request["approval_id"].clone();
+    let mut changed = single.clone();
+    changed["command"] = json!("cd /srv/app && grep -n 'other' config | head");
+    assert_eq!(
+        s.call(CODEX, "", "forward_ssh", changed)
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    assert_eq!(
+        s.call(CODEX, "", "forward_ssh", single.clone())?["plan"],
+        "forward_ssh"
+    );
+    assert_eq!(
+        s.call(CODEX, "", "forward_ssh", single)
+            .unwrap_err()
+            .to_string(),
+        "APPROVAL_USED"
+    );
+    let task = json!({"goal":"检查配置", "item_ref":id, "steps":[
+        {"tool":"forward_ssh", "command":query},
+        {"tool":"forward_ssh", "command":"stat /srv/app"}
+    ]});
+    let first = s.call(CODEX, "", "run_task", task.clone())?;
+    s.decide(&first["approval_id"], 0, "once")?;
+    let mut retry = task.clone();
+    retry["approval_id"] = first["approval_id"].clone();
+    assert_eq!(s.approved_task(&retry)?.steps.len(), 2);
+    assert!(s.session.permits.is_empty());
+
+    // 手动码没有批准原文。多条普通操作合并为一份仅本次有效的清单。
+    let grant = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({"mode":"forward","minutes":10,"type_scope":{"server":["host","username","password"]}}),
+    )?;
+    let token = grant["token"].as_str().unwrap();
+    let mut retry = task.clone();
+    let request = s.call(CODEX, token, "run_task", retry.clone())?;
+    assert_eq!(request["status"], "pending");
+    let view = &s.session.snapshot()["pending"][0];
+    assert_eq!(view["details"]["kind"], "task");
+    assert_eq!(view["details"]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(view["max_minutes"], 0);
+    s.decide(&request["approval_id"], 0, "once")?;
+    retry["approval_id"] = request["approval_id"].clone();
+    assert_eq!(s.call(CODEX, token, "run_task", retry)?["plan"], "run_task");
+
+    let denied = s.call(
+        CODEX,
+        "",
+        "forward_ssh",
+        json!({"item_ref":id, "command":query}),
+    )?;
+    s.session.decide(
+        &s.vault,
+        &json!({"id":denied["approval_id"], "approved":false}),
+        "desktop",
+        s.now,
+    )?;
+    assert_eq!(
+        s.call(CODEX, "", "run_task", task)?["error"],
+        "APPROVAL_COOLDOWN"
+    );
+    Ok(())
+}
+
+#[test]
 fn ssh_elevation_needs_a_separate_once_only_decision_even_with_server_access() -> Result<()> {
     let mut s = Setup::new()?;
     s.enable(json!({}))?;
@@ -911,22 +1149,24 @@ fn ssh_elevation_needs_a_separate_once_only_decision_even_with_server_access() -
         s.call(CODEX, "", tool, retry).unwrap_err().to_string(),
         "APPROVAL_USED"
     );
-    for command in [
-        "sudo -u backup id",
-        "id;doas id",
-        "./report",
-        "ls | head",
-        "su -c id",
-        "/usr/bin/pkexec id",
+    for (command, elevated) in [
+        ("sudo -u backup id", true),
+        ("id;doas id", true),
+        ("./report", false),
+        ("ls | head", false),
+        ("su -c id", true),
+        ("/usr/bin/pkexec id", true),
     ] {
         let pending = s.call(CODEX, "", tool, json!({"item_ref":id,"command":command}))?;
         assert_eq!(pending["status"], "pending");
-        assert_eq!(
-            s.session
-                .view(pending["approval_id"].as_str().unwrap())
-                .unwrap()["elevation"],
-            true
-        );
+        let view = s
+            .session
+            .view(pending["approval_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(view["command_review"], true, "{command}");
+        assert_eq!(view["elevation"], elevated, "{command}");
+        assert_eq!(view["max_minutes"], 0);
+        assert_eq!(view["scopes"], json!(["once"]));
     }
     assert_eq!(
         s.call(CODEX, "", tool, json!({"item_ref":id,"command":"pwd"}))?["plan"],
@@ -1123,7 +1363,8 @@ fn ssh_pending_and_running_commands_stop_with_the_controlling_grant() -> Result<
     let pending = s.call(CODEX, token, tool, args.clone())?;
     let approval = &pending["approval_id"];
     let view = s.session.view(approval.as_str().unwrap()).unwrap();
-    assert_eq!(view["unverified_command"], true);
+    assert_eq!(view["unverified_command"], false);
+    assert!(view["summary"].as_str().unwrap().contains("常规命令"));
     assert_eq!(view["max_minutes"], 0);
     assert!(!view.to_string().contains("qa-only-fixture"));
     s.decide(approval, 0, "once")?;
@@ -1840,6 +2081,10 @@ fn ambiguous_ssh_labels_are_rejected_and_exact_key_ids_take_priority() -> Result
     let approval = &request["approval_id"];
     let view = s.session.view(approval.as_str().unwrap()).unwrap();
     assert_eq!(view["unverified_command"], true);
+    assert!(view["summary"]
+        .as_str()
+        .unwrap()
+        .contains("未指定 SSH 账号"));
     assert!(!view.to_string().contains("private_key"));
     s.decide(approval, 0, "once")?;
     let mut retry = args;
@@ -2615,7 +2860,7 @@ fn desktop_snapshot_includes_structured_details_without_changing_relay_view() ->
     assert_eq!(basic_details["key_name"], "ops-key");
     assert_eq!(basic_details["command"], "command -p pwd");
 
-    // 5. SSH 未确认命令（两段式：access_first -> unverified）
+    // 5. SSH 脚本（两段式：access_first -> script）
     let script = "python3 - <<'PY'\nprint('hello')\nPY";
     let ssh_first = s.call(CODEX, "", "forward_ssh", json!({"item_ref":server_id,"command":script}))?;
     let first_id = ssh_first["approval_id"].as_str().unwrap();
@@ -2632,7 +2877,7 @@ fn desktop_snapshot_includes_structured_details_without_changing_relay_view() ->
     let second_id = ssh_second["approval_id"].as_str().unwrap();
     assert!(s.session.view(second_id).unwrap().get("details").is_none());
     let second_details = find_pending(&mut s.session, second_id)["details"].clone();
-    assert_eq!(second_details["review"], "unverified");
+    assert_eq!(second_details["review"], "script");
     assert_eq!(second_details["command"], script);
 
     // 6. SSH sudo_password

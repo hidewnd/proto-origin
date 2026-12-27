@@ -45,8 +45,11 @@ function positionFloating(trigger, panel, minWidth = 136, maxH = 260) {
   const spaceBelow = window.innerHeight - rect.bottom - 10;
   const spaceAbove = rect.top - 10;
   const openUp = spaceBelow < actualH && spaceAbove > spaceBelow;
+  // 在紧凑独立窗口内限制浮层最大高度，避免下拉菜单超出窗口上下边界被裁剪。
+  const avail = Math.max(112, (openUp ? spaceAbove : spaceBelow) - 6);
 
   panel.style.width = w + "px";
+  panel.style.maxHeight = Math.min(maxH, avail) + "px";
   panel.style.left =
     Math.max(8, Math.min(rect.left, window.innerWidth - w - 8)) + "px";
   if (openUp) {

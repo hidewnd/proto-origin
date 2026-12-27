@@ -111,7 +111,7 @@ fn tools_schema() -> Vec<Value> {
         }),
         json!({
             "name":"run_task",
-            "description":"同一明确目标的连续操作优先用此工具。一次提交目标和完整有序步骤，由桌面定位条目和登录密钥，统一审批非敏感字段读取、SSH 基础查询和 HTTP 请求。每条 sudo、其他提权、脚本及权限不明命令另行单次确认，全部获准后才依次执行。检查测试机时可传 target=测试机，steps 依次为 {\"tool\":\"read_fields\",\"field_ids\":[\"host\"]}、{\"tool\":\"forward_ssh\",\"command\":\"uptime\"}、{\"tool\":\"forward_ssh\",\"command\":\"df -h\"}。返回 pending 时用最新 approval_id 查询 get_approval_status，获批后用该编号和原参数重提一次，可能再次 pending。results 与步骤同序，失败即停，failed_step 从 1 开始。拒绝、失效、失败或结果未知时切勿自动重试。",
+            "description":"同一明确目标的连续操作优先用此工具。一次提交目标和完整有序步骤，由桌面定位条目和登录密钥，一并确认非敏感字段读取、常规 SSH 操作和 HTTP 请求。常见容器、中间件、用户目录及 /opt 部署操作随清单确认。涉及提权、系统安全或无法判断执行内容的命令逐条复核，全部获准后才依次执行。检查测试机时可传 target=测试机，steps 依次为 {\"tool\":\"read_fields\",\"field_ids\":[\"host\"]}、{\"tool\":\"forward_ssh\",\"command\":\"uptime\"}、{\"tool\":\"forward_ssh\",\"command\":\"df -h\"}。返回 pending 时用最新 approval_id 查询 get_approval_status，获批后用该编号和原参数重提一次，可能再次 pending。results 与步骤同序，失败即停，failed_step 从 1 开始。拒绝、失效、失败或结果未知时切勿自动重试。",
             "inputSchema":{
                 "type":"object",
                 "properties":{
@@ -151,7 +151,7 @@ fn tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "forward_ssh",
-            "description": "单条 SSH 命令。多条命令请优先用 run_task 分步骤提交，勿拼接成脚本。用服务器密码或 SSH 私钥执行非交互命令，返回脱敏的 stdout、stderr 和 exit_code。仅允许已核对主机密钥的服务器。提权命令、脚本及非基础查询每次都需单独确认。返回 pending 时用最新的 approval_id 查询 get_approval_status，批准后携带该编号和原参数重提。SSH 获批后可能再次 pending 等待命令确认。拒绝或失效后不要自动重试。",
+            "description": "单条 SSH 命令。多条命令请优先用 run_task 分步骤提交，勿拼接成脚本。用服务器密码或 SSH 私钥执行非交互命令，返回脱敏的 stdout、stderr 和 exit_code。仅允许已核对主机密钥的服务器。只有基础查询可复用授权。常规操作确认一次，涉及提权、系统安全或无法判断执行内容的命令另行复核。返回 pending 时用最新的 approval_id 查询 get_approval_status，批准后携带该编号和原参数重提。SSH 获批后可能再次 pending 等待命令确认。拒绝或失效后不要自动重试。",
             "inputSchema": ssh
         }),
         json!({
@@ -257,7 +257,7 @@ fn run() -> anyhow::Result<()> {
                 };
                 Ok(json!({
                     "protocolVersion": version,
-                    "instructions":"同一目标的多步操作请优先调用 run_task。已知条目名、别名或服务器地址时可直接传 target，由本机查找并使用凭据。每条 SSH 命令单列一步，sudo 等提权操作另行确认。请勿把密码或私钥放进目标说明、命令或参数。",
+                    "instructions":"同一目标的多步操作请优先调用 run_task。已知条目名、别名或服务器地址时可直接传 target，由本机查找并使用凭据。每条 SSH 命令单列一步。常规操作随清单确认，sudo 等提权及系统安全操作另行复核。请勿把密码或私钥放进目标说明、命令或参数。",
                     "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {"name": "protoorigin", "version": env!("CARGO_PKG_VERSION")}
                 }))

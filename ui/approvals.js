@@ -46,7 +46,8 @@ function labels(t) {
     run_task: t("任务审批", "Task approval"),
     forward_ssh: t("SSH 转发", "SSH forwarding"),
     elevation: t("SSH 提权", "SSH elevation"),
-    unverified: t("SSH 命令复核", "SSH command review"),
+    review: t("SSH 命令复核", "SSH command review"),
+    command: t("SSH 命令", "SSH command"),
     forward_http: t("HTTP 转发", "HTTP forwarding"),
     list_authorized_items: t("查询元数据", "Metadata search"),
   };
@@ -100,10 +101,92 @@ function normalizeForCompare(v) {
   });
 }
 
-function toolTone({ tool, elevation }) {
-  if (elevation || tool === "read_fields") return "bad";
-  if (tool === "forward_ssh" || tool === "forward_http") return "ok";
-  return "neutral";
+function toolPill(row, names, esc) {
+  let label = names[row.tool] || row.tool;
+  let tone = row.tool === "read_fields" ? "bad" : ["forward_ssh", "forward_http"].includes(row.tool) ? "ok" : "neutral";
+  if (row.command_review) {
+    const routine = row.details?.separate === false;
+    label = row.elevation ? names.elevation : routine ? names.command : names.review;
+    tone = routine ? "ok" : "bad";
+  }
+  return `<span class="demand-tool-pill is-${tone}">${esc(label)}</span>`;
+}
+
+// 清单和单条命令共用后端给出的分类。是否另行确认、是否代填都由桌面核心决定。
+function sshReviews(t) {
+  const title = t("确认 SSH 命令", "Confirm SSH command");
+  return {
+    standard: { label: t("常规命令", "Standard command"), tone: "neutral", title },
+    container: { label: t("容器操作", "Container operation"), tone: "neutral", title },
+    middleware: { label: t("中间件操作", "Middleware operation"), tone: "neutral", title },
+    deployment: { label: t("部署目录", "Deployment directory"), tone: "neutral", title },
+    home: { label: t("用户目录", "User directory"), tone: "neutral", title },
+    security: {
+      label: t("系统安全操作", "Security-sensitive operation"),
+      tone: "danger",
+      title: t("复核系统安全操作", "Review security-sensitive operation"),
+      warning: t(
+        "此操作涉及受保护的资源或系统设置。请核对目标、账号和影响范围。",
+        "This operation involves protected resources or system settings. Check the target, account, and scope.",
+      ),
+    },
+    dynamic: {
+      label: t("动态执行", "Dynamic execution"),
+      tone: "danger",
+      title: t("复核动态命令", "Review dynamic command"),
+      warning: t(
+        "实际执行的程序或参数由运行时决定。请核对输入来源和命令内容。",
+        "The program or arguments are determined at runtime. Check the input source and command.",
+      ),
+    },
+    script: {
+      label: t("脚本执行", "Script execution"),
+      tone: "danger",
+      title: t("确认执行脚本", "Confirm script execution"),
+      warning: t(
+        "脚本可能执行其他命令。请核对脚本来源、内容和参数。",
+        "Scripts can run other commands. Check the source, contents, and arguments.",
+      ),
+    },
+    sudo_password: {
+      label: t("sudo 提权", "sudo elevation"),
+      tone: "danger",
+      title: t("确认 sudo 提权与密码代填", "Confirm sudo and password use"),
+      allow: t("仅本次允许提权和代填", "Allow sudo and password once"),
+      warning: t(
+        "请核对服务器、账号和命令。仅在受信服务器上允许 sudo 使用登录密码。",
+        "Check the account and command. Allow password use only on a trusted server.",
+      ),
+    },
+    elevated: {
+      label: t("SSH 提权", "SSH elevation"),
+      tone: "danger",
+      title: t("确认 SSH 提权", "Confirm SSH elevation"),
+      allow: t("仅本次允许提权", "Allow elevation once"),
+      warning: t(
+        "此命令可能以 root 或其他用户身份执行，请核对服务器、账号和完整命令。",
+        "This command may run as root or another user. Check the server, account, and full command.",
+      ),
+    },
+    missing_account: {
+      label: t("未指定账号", "No explicit user"),
+      tone: "danger",
+      title: t("确认 SSH 登录身份", "Confirm SSH login identity"),
+      warning: t(
+        "服务器条目未填写用户名，或本次授权未包含用户名。请核对实际登录账号和完整命令。",
+        "The server entry or this grant omits the username. Check the actual SSH login and full command.",
+      ),
+    },
+    unverified: {
+      label: t("语法未完整解析", "Incomplete shell parse"),
+      tone: "danger",
+      title: t("确认 SSH 命令", "Confirm SSH command"),
+      warning: t(
+        "无法完整解析 Shell 语法。请核对引号、重定向和完整命令。",
+        "The shell syntax could not be fully parsed. Check the quotes, redirections, and full command.",
+      ),
+    },
+  };
 }
 
 async function copyTextInDialog(dialog, text) {
@@ -145,10 +228,11 @@ function renderCodePanel({ index, label, text, tone = "neutral", prompt = "$", t
   const statDetail =
     raw.length > 200 ? ` · ${raw.length} ${t("字符", "chars")}` : "";
   const defaultExpandable = lines.length > 6 || raw.length > 260;
+  const showPrompt = !isMulti && prompt === "$";
   const lineRows = lines
     .map(
       (line, idx) =>
-        `<div class="demand-cmd-line"><span class="demand-cmd-ln${isMulti ? "" : " is-prompt"}" aria-hidden="true">${isMulti ? idx + 1 : esc(prompt)}</span><span class="demand-cmd-code">${esc(line)}</span></div>`,
+        `<div class="demand-cmd-line"><span class="demand-cmd-ln${showPrompt ? " is-prompt" : ""}" aria-hidden="true">${showPrompt ? esc(prompt) : idx + 1}</span><span class="demand-cmd-code">${esc(line)}</span></div>`,
     )
     .join("");
   const cueText = t(
@@ -201,7 +285,7 @@ function sshTarget(d, { t, esc }) {
     </div>`;
 }
 
-function renderRequestPreview(req, { t, esc }) {
+function renderRequestPreview(req, { t, esc, kinds }) {
   const codeBlocks = [];
   const d = req.details;
   const pushCode = (opts) => {
@@ -212,7 +296,7 @@ function renderRequestPreview(req, { t, esc }) {
   const badge = (text, tone = "neutral") =>
     `<span class="demand-badge is-${esc(tone)}">${esc(text)}</span>`;
 
-  const renderHttp = (d) => {
+  const renderHttp = (d, { inline = false } = {}) => {
     const methodTone = httpMethodTone(d.method);
     const fieldChips = d.fields
       .map(
@@ -240,14 +324,12 @@ function renderRequestPreview(req, { t, esc }) {
     if (headerChips) {
       rows.push(`<dt>${esc(t("请求头", "Headers"))}</dt><dd><div class="demand-chip-list">${headerChips}</div></dd>`);
     }
-    const overview = `
-      <div class="demand-overview">
-        <div class="demand-http-line" dir="ltr">
-          <span class="demand-method-badge is-${esc(methodTone)}">${esc(d.method)}</span>
-          <span class="demand-http-url"><span class="demand-http-origin">${esc(d.origin)}</span><strong class="demand-http-path">${esc(d.path)}</strong></span>
-        </div>
-        <dl class="demand-kv-grid">${rows.join("")}</dl>
+    const httpLine = `
+      <div class="demand-http-line" dir="ltr">
+        <span class="demand-method-badge is-${esc(methodTone)}">${esc(d.method)}</span>
+        <span class="demand-http-url"><span class="demand-http-origin">${esc(d.origin)}</span><strong class="demand-http-path">${esc(d.path)}</strong></span>
       </div>`;
+    const kvHtml = rows.length ? `<dl class="demand-kv-grid">${rows.join("")}</dl>` : "";
     let bodyHtml = "";
     if (d.body !== null) {
       const bodyText =
@@ -259,30 +341,64 @@ function renderRequestPreview(req, { t, esc }) {
         prompt: "1",
       });
     }
+    if (inline) {
+      return `<div class="demand-task-http">${httpLine}${kvHtml}${bodyHtml}</div>`;
+    }
+    const overview = `
+      <div class="demand-overview">
+        ${httpLine}
+        ${kvHtml}
+      </div>`;
     return `<div class="demand-preview">${overview}${bodyHtml}</div>`;
+  };
+
+  const reasons = {
+    administrator: t("管理员账号登录", "Administrator login"),
+    switch_user: t("提权或切换身份", "Privilege or identity change"),
+    missing_account: t("未指定账号", "No explicit user"),
+    accounts: t("系统账号管理", "System account management"),
+    permissions: t("修改访问权限", "Access permission change"),
+    system_control: t("系统服务、网络或设备管理", "System services, network, or devices"),
+    system_path: t("受保护的系统路径", "Protected system path"),
+    credentials: t("凭据或认证配置", "Credentials or authentication settings"),
+    host_access: t("容器访问宿主机", "Container access to host"),
+    middleware_access: t("中间件授权或管理操作", "Middleware access or administration"),
+    remote: t("连接其他主机", "Connection to another host"),
+    dynamic_command: t("动态执行", "Dynamic execution"),
+    dynamic_path: t("目标路径由运行时决定", "Target path determined at runtime"),
+    inline_script: t("内联或输入脚本", "Inline or input script"),
+    shell_syntax: t("语法未完整解析", "Incomplete shell parse"),
   };
 
   if (d?.kind === "task") {
     const { ssh, steps } = d;
-    const reviewLabels = {
-      unverified: t("权限未知 · 另行确认", "Unverified · Separate approval"),
-      sudo_password: t("sudo 密码代填 · 另行确认", "sudo password · Separate approval"),
-      elevated: t("提权 · 另行确认", "Elevation · Separate approval"),
-    };
-    const reviews = steps.filter((step) => step.review).length;
-    const target = ssh ? sshTarget(ssh, { t, esc }) : `<strong class="demand-target-name">${esc(d.item_name)}</strong>`;
+    const reviews = steps.filter((step) => step.separate).length;
+    const target = ssh
+      ? sshTarget(ssh, { t, esc })
+      : `<div class="demand-overview-target"><span class="glyph demand-target-icon" style="--glyph:url('icons/safe.png')" aria-hidden="true"></span><strong class="demand-target-name">${esc(d.item_name)}</strong></div>`;
     const rows = steps.map((step, index) => {
       let content;
       if (step.kind === "ssh") {
-        const review = step.review ? badge(reviewLabels[step.review], "danger") : "";
+        const info = kinds[step.review] || kinds.unverified;
+        const label = step.review === "sudo_password"
+          ? t("sudo 密码代填", "sudo password")
+          : reasons[step.reasons?.[0]] || info.label;
+        const review = step.review
+          ? badge(step.separate ? `${label} · ${t("另行确认", "Separate approval")}` : label, info.tone)
+          : "";
         content = `<div class="demand-task-command"><code dir="ltr">${esc(step.command)}</code>${review}</div>`;
       } else if (step.kind === "read_fields") {
-        content = `<div class="demand-overview-target">
-          <strong>${esc(t("向 AI 返回明文", "Return plaintext to AI"))}</strong>
-          ${step.fields.map((key) => `<span class="demand-kv-chip is-mono" dir="ltr">${esc(key)}</span>`).join("")}
+        content = `<div class="demand-task-read">
+          <div class="demand-task-read-head">
+            <strong>${esc(t("向 AI 返回明文", "Return plaintext to AI"))}</strong>
+            ${badge(t(`${step.fields.length} 个字段`, `${step.fields.length} field(s)`), "warn")}
+          </div>
+          <div class="demand-chip-list">
+            ${step.fields.map((key) => `<span class="demand-kv-chip is-mono" dir="ltr">${esc(key)}</span>`).join("")}
+          </div>
         </div>`;
       } else {
-        content = renderHttp(step);
+        content = renderHttp(step, { inline: true });
       }
       return `<li><span class="demand-task-index">${index + 1}</span>${content}</li>`;
     }).join("");
@@ -307,57 +423,40 @@ function renderRequestPreview(req, { t, esc }) {
   }
 
   if (d?.kind === "ssh") {
-    const reviewMap = {
-      unverified: {
-        tone: "danger",
-        badges: [
-          badge(t("权限未知", "Unverified"), "danger"),
-          badge(t("仅本次", "Once only"), "neutral"),
-          badge(t("不代填密码", "No autofill"), "neutral"),
-        ],
-      },
-      sudo_password: {
-        tone: "danger",
-        badges: [
-          badge(t("sudo 提权", "sudo elevation"), "danger"),
-          badge(t("按需代填密码一次", "Password autofill once"), "warn"),
-          badge(t("仅本次", "Once only"), "neutral"),
-        ],
-      },
-      elevated: {
-        tone: "danger",
-        badges: [
-          badge(t("SSH 提权", "SSH elevation"), "danger"),
-          badge(t("仅本次", "Once only"), "neutral"),
-          badge(t("不代填密码", "No autofill"), "neutral"),
-        ],
-      },
-      access_first: {
-        tone: "warn",
-        badges: [
-          badge(t("第一步：SSH 访问", "Step 1: SSH access"), "warn"),
-          badge(t("命令将另行确认", "Command confirmed separately"), "neutral"),
-        ],
-      },
-      none: {
-        tone: "ok",
-        badges: [
-          badge(t("基础查询", "Basic query"), "ok"),
-          badge(t("标准 PATH", "Standard PATH"), "neutral"),
-        ],
-      },
-    };
-    const meta = reviewMap[d.review] || reviewMap.none;
+    const info = kinds[d.review] || kinds.unverified;
+    let tone = info.tone;
+    let badges;
+    if (d.review === "none") {
+      tone = "ok";
+      badges = [badge(t("基础查询", "Basic query"), tone), badge(t("标准 PATH", "Standard PATH"))];
+    } else if (d.review === "access_first") {
+      tone = "warn";
+      badges = [
+        badge(t("第一步：SSH 访问", "Step 1: SSH access"), tone),
+        badge(t("命令将另行确认", "Command confirmed separately")),
+      ];
+    } else {
+      badges = [
+        badge(info.label, tone),
+        badge(t("仅本次", "Once only")),
+        req.sudo_password
+          ? badge(t("按需代填密码一次", "Password autofill once"), "warn")
+          : badge(t("不代填密码", "No autofill")),
+      ];
+    }
+    const signals = [...(d.scopes || []).map((key) => kinds[key]?.label), ...(d.reasons || []).map((key) => reasons[key])]
+      .filter((label) => label && label !== info.label);
     const overview = `
       <div class="demand-overview">
         ${d.goal ? `<strong class="demand-task-goal">${esc(t(`第 ${d.step}/${d.total} 步`, `Step ${d.step}/${d.total}`))} · ${esc(d.goal)}</strong>` : ""}
         ${sshTarget(d, { t, esc })}
-        <div class="demand-overview-badges">${meta.badges.join("")}</div>
+        <div class="demand-overview-badges">${badges.join("")}</div>
+        ${signals.length ? `<span class="muted">${esc(signals.join(" · "))}</span>` : ""}
       </div>`;
     const cmdHtml = pushCode({
       label: t("待执行命令", "COMMAND"),
       text: d.command,
-      tone: meta.tone,
+      tone,
       prompt: "$",
     });
     return {
@@ -801,7 +900,7 @@ export function renderDemandSettings({
         ${switchRow(
           "ssh_all",
           t("审批时可选当前服务器的基础查询", "Allow approving basic queries across a server"),
-          t("关闭时仅复用相同命令的授权。提权、脚本、组合命令和其他非基础查询始终逐次确认。", "When off, only identical commands qualify. Elevation, scripts, compound commands and other non-basic operations always require separate approval."),
+          t("关闭时仅复用相同基础查询的授权。常规操作随本次命令或任务清单确认，涉及系统安全或无法判断执行内容时另行复核。", "When off, only identical basic queries qualify. Approve routine operations with the command or task. Security-sensitive or unresolved execution needs separate approval."),
           p.ssh_all,
         )}
 
@@ -905,7 +1004,7 @@ export function renderDemandSettings({
     </div>
 
     <div class="demand-footer">
-      <p class="sync-banner warn demand-save-notice">
+      <p class="sync-banner demand-save-notice" data-save-notice>
         ${h(t("保存此策略会结束当前按需授权和待审批请求，不影响手动授权码。", "Saving ends current on-demand access and pending requests. Manual codes remain unchanged."))}
       </p>
       <p class="connection-error demand-footer-error" data-form-error role="alert" hidden></p>
@@ -1173,6 +1272,8 @@ export function renderDemandSettings({
     }
 
     // 底部脏状态与按钮
+    const saveNoticeEl = form.querySelector("[data-save-notice]");
+    if (saveNoticeEl) saveNoticeEl.classList.toggle("warn", isDirty);
     dirtyBadge.className = `mcp-status ${isDirty ? "warn" : "inactive"} demand-dirty-badge`;
     dirtyBadge.textContent = isDirty
       ? t("有未保存更改", "Unsaved changes")
@@ -1409,7 +1510,7 @@ export function renderDemandSettings({
         head.innerHTML = `
           <div class="demand-access-title">
             <strong>${h(row.client)}</strong>
-            <span class="demand-tool-pill is-${toolTone(row)}">${h(row.unverified_command ? names.unverified : row.elevation ? names.elevation : names[row.tool] || row.tool)}</span>
+            ${toolPill(row, names, h)}
           </div>
           <span class="mcp-status ${tone}">${h(key === "pending" ? t("待审批", "Pending") : key === "active" ? t("有效", "Active") : t("冷却中", "Cooldown"))}</span>`;
         card.append(head);
@@ -1523,27 +1624,12 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
       let title = t("MCP 授权请求", "MCP approval");
       let allow = t("允许", "Allow");
       let warning = "";
-      if (req.sudo_password) {
-        title = t("确认 sudo 提权与密码代填", "Confirm sudo and password use");
-        allow = t("仅本次允许提权和代填", "Allow sudo and password once");
-        warning = t(
-          "请核对服务器、账号和命令。仅在受信服务器上允许 sudo 使用登录密码。",
-          "Check the account and command. Allow password use only on a trusted server.",
-        );
-      } else if (req.unverified_command) {
-        title = t("确认 SSH 命令", "Confirm SSH command");
-        allow = t("仅本次执行", "Run once");
-        warning = t(
-          "无法确认此命令的实际权限。请核对服务器、账号、脚本内容和全部参数。",
-          "The command’s privileges cannot be determined. Check the server, account, script contents, and all arguments.",
-        );
-      } else if (req.elevation) {
-        title = t("确认 SSH 提权", "Confirm SSH elevation");
-        allow = t("仅本次允许提权", "Allow elevation once");
-        warning = t(
-          "此命令可能以 root 或其他用户身份执行，请核对服务器、账号和完整命令。",
-          "This command may run as root or another user. Check the server, account, and full command.",
-        );
+      const kinds = sshReviews(t);
+      if (req.command_review) {
+        const info = kinds[req.details.review] || kinds.unverified;
+        title = info.title;
+        allow = info.allow || t("仅本次执行", "Run once");
+        warning = info.warning || "";
       } else if (req.tool === "run_task") {
         title = t("确认任务清单", "Review task");
         allow = t("批准本次任务", "Approve task once");
@@ -1575,8 +1661,13 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
         });
       };
       const cooldownOptions = [req.cooldown, ...[300, 900, 3600].filter((v) => v > req.cooldown)];
-      const preview = renderRequestPreview(req, { t, esc });
-      const once = req.details?.kind === "task" ? "" : `<div class="demand-once-row"><span class="demand-field-title">${esc(t("授权时长", "Approval duration"))}</span><span class="mcp-gui-tag">${esc(req.elevation ? names.once : t("仅本次生效（受策略上限限制）", "Once only (policy limit)"))}</span></div>`;
+      const cooldownOptionsHtml = cooldownOptions
+        .map((v) => `<option value="${v}">${esc(formatCooldown(v, t))}</option>`)
+        .join("");
+      const preview = renderRequestPreview(req, { t, esc, kinds });
+      const oncePolicy = req.details?.kind === "task"
+        ? `<span class="demand-policy-note">${esc(t("本次任务仅单次执行", "Runs once for this task"))}</span>`
+        : `<div class="demand-policy-item"><span class="demand-field-title">${esc(t("授权时长", "Approval duration"))}</span><span class="mcp-gui-tag">${esc(req.command_review ? names.once : t("仅本次生效", "Once only"))}</span></div>`;
       const d = modal(
         title,
         `
@@ -1584,11 +1675,11 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
           <div class="demand-dialog-head">
             <div class="demand-access-title">
               <strong>${esc(req.client)}</strong>
-              <span class="demand-tool-pill is-${toolTone(req)}">${esc(req.unverified_command ? names.unverified : req.elevation ? names.elevation : names[req.tool] || req.tool)}</span>
+              ${toolPill(req, names, esc)}
             </div>
             <span class="demand-timer-pill" data-timer></span>
           </div>
-          ${warning ? `<p class="demand-warning">${warning}</p>` : ""}
+          ${warning ? `<p class="demand-warning">${esc(warning)}</p>` : ""}
           ${preview.html}
           ${
             req.max_minutes
@@ -1611,11 +1702,21 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
                 <div class="demand-scope-panel" data-range hidden>
                   <label class="connection-field">${esc(t("授权范围", "Scope"))}<select name="scope">${req.scopes.map((s) => `<option value="${esc(s)}">${esc(names[s])}</option>`).join("")}</select></label>
                   <p class="muted">${esc(t("限时授权由此客户端的所有任务共享，使用不会延长有效期。", "All tasks in this client share the grant. Use does not extend expiry."))}</p>
+                </div>
+                <div class="demand-policy-bar">
+                  <label class="demand-field-title" for="demand-cooldown">${esc(t("拒绝后冷却", "Cooldown if denied"))}</label>
+                  <div class="demand-cooldown-control">
+                    <select id="demand-cooldown" name="cooldown">${cooldownOptionsHtml}</select>
+                  </div>
                 </div>`
-              : once
+              : `<div class="demand-policy-bar">
+                  ${oncePolicy}
+                  <label class="demand-cooldown-inline">
+                    <span>${esc(t("拒绝冷却", "If denied"))}</span>
+                    <select name="cooldown">${cooldownOptionsHtml}</select>
+                  </label>
+                </div>`
           }
-          <label class="connection-field">${esc(t("拒绝后冷却", "Cooldown if denied"))}<select name="cooldown">
-            ${cooldownOptions.map((v) => `<option value="${v}">${esc(formatCooldown(v, t))}</option>`).join("")}</select></label>
         </div>`,
         [
           [t("拒绝", "Deny"), "danger", (dialog) => decide(dialog, false)],
