@@ -78,6 +78,26 @@ pub(super) fn role(id: &str) -> Option<(&'static Template, &'static TemplateFiel
         .find(|f| f.slot.as_deref() == Some(&slot))?;
     Some((template, field))
 }
+impl TemplateField {
+    // 预设模板使用带角色标记的随机 UUID，与桌面编辑器生成的字段一致。
+    pub(crate) fn new_field(&self, template: &Template) -> Result<Field> {
+        let id = match &template.tag {
+            None => self.key.clone(),
+            Some(tag) => {
+                let raw = uuid();
+                let slot = self.slot.as_deref().context("INVALID_REQUEST")?;
+                format!("{}-{tag}-8{slot}-{}", &raw[..8], &raw[19..])
+            }
+        };
+        Ok(Field {
+            id,
+            label: self.label[0].clone(),
+            mode: self.mode.clone(),
+            value: template.tag.as_ref().map(|_| String::new()),
+            present: None,
+        })
+    }
+}
 impl Field {
     pub(super) fn protect_template_secret(&mut self) {
         if self.mode != "secret" && role(&self.id).is_some_and(|(_, role)| role.mode == "secret") {

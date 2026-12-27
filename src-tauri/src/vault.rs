@@ -553,6 +553,24 @@ impl Vault {
         Ok(categories)
     }
 
+    // 导入只接收本机生成的新 ID，整批与同步队列一起提交。
+    pub(crate) fn insert_imported(&mut self, items: Vec<Item>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for item in items {
+            validate_item(&item)?;
+            let id = item.id.clone();
+            anyhow::ensure!(
+                !tx.prepare("SELECT 1 FROM records WHERE id=?1")?
+                    .exists([&id])?,
+                "INACCESSIBLE"
+            );
+            write_record(&tx, &self.key, &self.id, &id, &Record::Item(item))?;
+        }
+        anyhow::ensure!(!crate::native::screen_locked(), "VAULT_LOCKED");
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn save_item_record(&mut self, item: Item, previous: Option<&Item>) -> Result<bool> {
         // 相同内容不能生成新版本，否则会误撤销按旧版本批准的操作并重复同步。
         if previous == Some(&item) {

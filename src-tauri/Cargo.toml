@@ -50,4 +50,4 @@ strip = true
 tempfile = "3"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO", "Win32_System_WindowsProgramming"] }

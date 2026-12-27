@@ -482,6 +482,7 @@ pub fn normalize_tool_name(tool: &str) -> &'static str {
         "run_task" => "run_task",
         "forward_ssh" => "forward_ssh",
         "forward_http" => "forward_http",
+        "import_local_files" => "import_local_files",
         "save_category" => "save_category",
         "update_item_metadata" => "update_item_metadata",
         _ => "unknown",
@@ -595,6 +596,19 @@ pub(crate) fn category_move_expands_grants(
     if moved.trashed || moved.category.as_deref() == from {
         return Ok(false);
     }
+    matching_grant(conn, key, vault_id, moved, now, |grant| {
+        !grant.type_scope.is_empty() && !category_matches(&grant.categories, from)
+    })
+}
+
+fn matching_grant(
+    conn: &Connection,
+    key: &[u8; 32],
+    vault_id: &str,
+    item: &Item,
+    now: i64,
+    include: impl Fn(&Grant) -> bool,
+) -> Result<bool> {
     let mut statement = conn.prepare("SELECT id,body FROM grants")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
@@ -603,9 +617,8 @@ pub(crate) fn category_move_expands_grants(
         let grant: Grant =
             serde_json::from_slice(&unseal_with(key, vault_id, &format!("grant/{id}"), &body)?)?;
         if matches!(grant.status(now), "active" | "paused")
-            && !grant.type_scope.is_empty()
-            && !category_matches(&grant.categories, from)
-            && authorized_fields_for_item(&grant, moved).is_some()
+            && include(&grant)
+            && authorized_fields_for_item(&grant, item).is_some()
         {
             return Ok(true);
         }

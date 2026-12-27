@@ -3,6 +3,7 @@ use super::*;
 use anyhow::{ensure, Context};
 use std::sync::Arc;
 
+mod import;
 mod task;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub struct Policy {
     pub ask_metadata: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub allow_organize: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub allow_import: bool,
     pub supplement: bool,
     pub restore_after_unlock: bool,
     pub exclude_types: BTreeSet<String>,
@@ -40,6 +43,7 @@ impl Default for Policy {
             enabled: false,
             ask_metadata: false,
             allow_organize: false,
+            allow_import: false,
             supplement: false,
             restore_after_unlock: false,
             exclude_types: BTreeSet::new(),
@@ -197,6 +201,7 @@ impl Permit {
 // 后续确认和执行都依赖前面已批准的手机或限时授权。
 #[derive(Default)]
 struct Approval {
+    files: Vec<import::Stamp>,
     permit: Option<String>,
     phone: Option<String>,
 }
@@ -332,7 +337,10 @@ impl Session {
     }
 
     pub fn view(&self, id: &str) -> Option<Value> {
-        self.requests.get(id).map(|r| r.view.clone())
+        self.requests
+            .get(id)
+            .filter(|r| r.operation.target.tool != "import_local_files")
+            .map(|r| r.view.clone())
     }
 
     pub fn waiting(&self, id: &str) -> bool {
@@ -445,6 +453,14 @@ impl Session {
             minutes <= r.view["max_minutes"].as_u64().unwrap_or(0),
             "INVALID_DURATION"
         );
+        if op.target.tool == "import_local_files" {
+            ensure!(
+                device == "desktop" && policy.allow_import && minutes == 0,
+                "INACCESSIBLE"
+            );
+            r.approved.files = import::confirm(&r.details).map_err(|_| anyhow!("INACCESSIBLE"))?;
+            r.details = Value::Null;
+        }
         let scope = if minutes == 0 {
             "once"
         } else {
@@ -608,6 +624,9 @@ fn prepare_operation(
         key_item: None,
         components: BTreeSet::new(),
     };
+    if tool == "import_local_files" {
+        return Ok((import::preview(v, p, op, args)?, None));
+    }
     if tool == "run_task" {
         return task::prepare(v, policy, grant, op, call);
     }
@@ -855,7 +874,11 @@ impl Session {
             _ => bail!("INVALID_REQUEST"),
         };
         let args = Value::Object(args);
-        if matches!(tool, "save_category" | "update_item_metadata") && !token.trim().is_empty() {
+        if matches!(
+            tool,
+            "save_category" | "update_item_metadata" | "import_local_files"
+        ) && !token.trim().is_empty()
+        {
             record_audit(
                 &v.conn,
                 now,
@@ -1034,6 +1057,18 @@ impl Session {
         if manual_only {
             grant_id = manual;
         }
+        if tool == "import_local_files" {
+            let result = import::execute(v, &preview.details, &approved.files, now)
+                .map_err(|_| anyhow!("INACCESSIBLE"));
+            audit(
+                v,
+                &grant_id,
+                &preview.op,
+                if result.is_ok() { "ok" } else { "inaccessible" },
+                "desktop",
+            );
+            return result;
+        }
         let mut plan = execute_granted(v, (grant_id, grant), tool, &args, now, &policy, prepared)?;
         if let AccessPlan::Ready(payload) = &mut plan {
             if op.include_categories {
@@ -1126,6 +1161,7 @@ impl Session {
             "expanded":target.tool == "list_authorized_items" && !op.manual_id.is_empty()
         });
         audit(v, &id, &op, "pending", "");
+        let desktop_only = target.tool == "import_local_files";
         self.requests.insert(
             id.clone(),
             Request {
@@ -1134,6 +1170,7 @@ impl Session {
                 review_step: task_review.map(|(index, _)| index),
                 pending_phone: p
                     .approval_phone()
+                    .filter(|_| !desktop_only)
                     .and_then(|peer| peer["id"].as_str())
                     .map(str::to_owned),
                 view,

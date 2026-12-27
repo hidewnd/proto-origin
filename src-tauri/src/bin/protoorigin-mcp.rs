@@ -160,6 +160,26 @@ fn tools_schema() -> Vec<Value> {
             "inputSchema": http
         }),
         json!({
+            "name": "import_local_files",
+            "description": "仅限受信任客户端在已解锁且开启本地文件导入时申请。只提交用户授权的绝对路径和非敏感元数据，切勿读取文件或传入正文、密码或授权码。每批须在桌面确认。仅新增 UTF-8 文本，每文件最多 256 KiB，保留原件。按顺序返回 imported 和 item_ref 或 duplicate。pending 时查询 get_approval_status，获批后用原参数和 approval_id 重提一次。失败或结果未知时不要自动重试。",
+            "inputSchema": {
+                "type":"object", "required":["files"], "additionalProperties":false,
+                "properties":{
+                    "approval_id": approval,
+                    "files":{"type":"array","minItems":1,"maxItems":16,"items":{
+                        "type":"object","required":["path","kind","name"],"additionalProperties":false,
+                        "properties":{
+                            "path":{"type":"string","minLength":1,"maxLength":1024,"description":"桌面端本机绝对路径，不接受链接。"},
+                            "kind":{"type":"string","enum":["rsa","token","note","recovery"],"description":"私钥、令牌、安全笔记或恢复码。"},
+                            "name":{"type":"string","minLength":1,"maxLength":100},
+                            "category":{"type":["string","null"],"description":"已有分类 ID，省略或 null 为未分类。"},
+                            "purpose":{"type":"string","minLength":1,"maxLength":300,"description":"仅为新条目填写非敏感用途备注。"}
+                        }
+                    }}
+                }
+            }
+        }),
+        json!({
             "name": "save_category",
             "description": "新建或重命名分类。仅在桌面端启用按需授权及「允许受信任客户端整理元数据」后可用，且仅限受信任客户端调用；不支持手动授权码或修改未分类。已存在的分类 ID 可从 list_authorized_items 获取。成功后仅返回 ok 和分类 id。",
             "inputSchema": {

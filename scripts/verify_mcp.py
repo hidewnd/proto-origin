@@ -100,6 +100,7 @@ def main():
                 "forward_ssh",
                 "forward_http",
                 "get_approval_status",
+                "import_local_files",
                 "save_category",
                 "update_item_metadata",
             }
@@ -107,9 +108,14 @@ def main():
             approval_schema = tool_schemas["get_approval_status"]
             assert approval_schema["properties"]["approval_id"]["type"] == "string"
             assert "approval_id" in approval_schema["required"]
-            for name in ("list_authorized_items", "read_fields", "forward_ssh", "forward_http", "run_task"):
+            for name in ("list_authorized_items", "read_fields", "forward_ssh", "forward_http", "run_task", "import_local_files"):
                 assert tool_schemas[name]["properties"]["approval_id"]["type"] == "string"
                 assert "approval_id" not in tool_schemas[name].get("required", [])
+            batch = tool_schemas["import_local_files"]
+            assert set(batch["properties"]) == {"files", "approval_id"} and not batch["additionalProperties"]
+            entry = batch["properties"]["files"]["items"]
+            assert set(entry["properties"]) == {"path", "kind", "name", "category", "purpose"}
+            assert set(entry["required"]) == {"path", "kind", "name"} and not entry["additionalProperties"]
             task_schema = tool_schemas["run_task"]
             assert task_schema["required"] == ["goal", "steps"]
             steps = task_schema["properties"]["steps"]["items"]["oneOf"]
@@ -275,7 +281,7 @@ def main():
                 result = subprocess.run([binary], input=b"", capture_output=True, env=askpass, timeout=5)
                 assert result.returncode != 0 and not result.stdout and not result.stderr
                 assert len(state["calls"]) == before_prompt
-            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, eight MCP tools and tokenless metadata receipts, pending approval + status query + approved resubmission, SSH and multi-step task approvals, askpass prompt isolation, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
+            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, nine MCP tools and tokenless metadata receipts, pending approval + status query + approved resubmission, SSH and multi-step task approvals, askpass prompt isolation, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
         finally:
             if bridge.poll() is None:
                 bridge.kill()
