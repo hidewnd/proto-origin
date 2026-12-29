@@ -841,7 +841,7 @@ impl SyncService {
     }
     fn reconcile(&self, engine: &Arc<Mutex<Engine>>, client: &Client, b: &Bound) -> Result<()> {
         let mut remote = BTreeMap::<String, RemoteRecord>::new();
-        let mut trashed = std::collections::HashSet::new();
+        let mut grants = crate::grants::RecordChanges::default();
         let mut cursor = String::new();
         let mut high: Option<i64> = None;
         loop {
@@ -884,7 +884,7 @@ impl SyncService {
                     if decoded["type"] == "deleted"
                         || (decoded["type"] == "item" && decoded["data"]["trashed"] == true)
                     {
-                        trashed.insert(record.id.clone());
+                        grants.trashed.insert(record.id.clone());
                     }
                     remote.insert(record.id.clone(), record);
                 }
@@ -895,7 +895,16 @@ impl SyncService {
             }
         }
         let mut e = lock(engine)?;
-        let v = current(&mut e, b)?;
+        Self::apply_snapshot(current(&mut e, b)?, remote, grants, &cursor)
+    }
+
+    // 增量游标失效时使用固定快照。先区分远端独有记录，避免对账时重复限制已有条目。
+    fn apply_snapshot(
+        v: &mut Vault,
+        mut remote: BTreeMap<String, RemoteRecord>,
+        mut grants: crate::grants::RecordChanges,
+        cursor: &str,
+    ) -> Result<()> {
         let locals = {
             let mut stmt = v.conn.prepare("SELECT id,body FROM records")?;
             let rows = stmt
@@ -912,6 +921,9 @@ impl SyncService {
             match remote.remove(id) {
                 Some(r) => {
                     let other = v.decode_record(id, &r.body)?;
+                    if other["type"] == "deleted" || local["type"] == "deleted" {
+                        grants.deleted.insert(id.clone());
+                    }
                     if local == other {
                         apply.push((r, false));
                     } else if other["type"] == "deleted" {
@@ -926,6 +938,7 @@ impl SyncService {
                     }
                 }
                 None if local["type"] == "deleted" => {
+                    grants.deleted.insert(id.clone());
                     deletions.push(id.clone());
                     apply.push((
                         RemoteRecord {
@@ -946,29 +959,26 @@ impl SyncService {
             }
         }
         for (_, r) in remote {
-            v.decode_record(&r.id, &r.body)?;
+            let mut decoded = v.decode_record(&r.id, &r.body)?;
+            if decoded["type"] == "item" {
+                grants.added.insert(
+                    r.id.clone(),
+                    serde_json::from_value(decoded["data"].take())?,
+                );
+            } else if decoded["type"] == "deleted" {
+                grants.deleted.insert(r.id.clone());
+            }
             apply.push((r, true));
         }
         let tx = v.conn.transaction()?;
         tx.execute("DELETE FROM pending", [])?;
         tx.execute("DELETE FROM conflicts", [])?;
         tx.execute("DELETE FROM meta WHERE key='sync_inflight'", [])?;
-        for id in trashed {
-            crate::grants::remove_item(&tx, &v.key, &v.id, &id)?;
+        for id in &grants.deleted {
+            vault::clear_notes_permission(&tx, id)?;
         }
         for (r, download) in apply {
             if download {
-                let decoded = serde_json::from_slice::<Value>(&vault::unseal_with(
-                    &v.key,
-                    &v.id,
-                    &format!("record/{}", r.id),
-                    &r.body,
-                )?)?;
-                if decoded["type"] == "deleted"
-                    || (decoded["type"] == "item" && decoded["data"]["trashed"] == true)
-                {
-                    crate::grants::remove_item(&tx, &v.key, &v.id, &r.id)?;
-                }
                 tx.execute("INSERT INTO records(id,body,version) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version",params![r.id,r.body,r.version])?;
             } else {
                 tx.execute(
@@ -989,7 +999,8 @@ impl SyncService {
                 params![r.id, r.body, r.version, r.source],
             )?;
         }
-        vault::set_meta(&tx, "cursor", &cursor)?;
+        grants.apply(&tx, &v.key, &v.id)?;
+        vault::set_meta(&tx, "cursor", cursor)?;
         vault::set_meta(&tx, "reconcile", "0")?;
         tx.commit()?;
         Ok(())

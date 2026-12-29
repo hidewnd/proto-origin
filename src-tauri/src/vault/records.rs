@@ -19,13 +19,7 @@ impl Vault {
                 let selected = args["category"].as_str().unwrap_or("all");
                 let query = args["query"].as_str().unwrap_or("").to_lowercase();
                 let mut items = vec![];
-                let bound = self
-                    .conn
-                    .query_row("SELECT value FROM meta WHERE key='relay_url'", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .optional()?
-                    .is_some();
+                let bound = has_relay_url(&self.conn)?;
                 for (id, body, _) in self.all_records()? {
                     let Record::Item(item) = self.decode(&id, &body)? else {
                         continue;
@@ -37,10 +31,10 @@ impl Vault {
                     if (selected == "trash") != item.trashed {
                         continue;
                     }
-                    if selected == "uncategorized" && category.is_some() {
+                    if selected == UNCATEGORIZED_ID && category.is_some() {
                         continue;
                     }
-                    if !["all", "trash", "uncategorized"].contains(&selected)
+                    if !["all", "trash", UNCATEGORIZED_ID].contains(&selected)
                         && category.map(|c| c.id.as_str()) != Some(selected)
                     {
                         continue;
@@ -101,7 +95,10 @@ impl Vault {
                 }
                 if args["edit"] == true {
                     // 已有密文同时标识版本、绑定条目并提供合并基准，不额外缓存明文草稿。
-                    let mut draft = serde_json::to_value(item)?;
+                    let mut draft = serde_json::to_value(&item)?;
+                    if self.notes_editable(&item)? {
+                        draft["notes_editable"] = Value::Bool(true);
+                    }
                     draft["edit_base"] = Value::String(body);
                     return Ok(draft);
                 }
@@ -110,6 +107,8 @@ impl Vault {
             "reveal" => Ok(serde_json::to_value(
                 self.field(required(args, "id")?, required(args, "field")?)?,
             )?),
+            "file_import_review" => self.revise_file_import(args),
+            "file_import_cancel" => self.cancel_file_import(args),
             "browser_import" => self.import_browser_logins(args),
             "browser_import_cancel" => {
                 let id = required(args, "id")?;
@@ -120,7 +119,12 @@ impl Vault {
             }
             "save" => {
                 let mut data = args["item"].clone();
-                let base = data.as_object_mut().and_then(|obj| obj.remove("edit_base"));
+                let object = data.as_object_mut().context("条目格式无效")?;
+                let base = object.remove("edit_base");
+                let notes_editable = object
+                    .remove("notes_editable")
+                    .map(|value| value.as_bool().context("INVALID_REQUEST"))
+                    .transpose()?;
                 let mut item: Item = serde_json::from_value(data).context("条目格式无效")?;
                 let previous = if item.id.is_empty() {
                     if base.is_some() {
@@ -131,13 +135,19 @@ impl Vault {
                 } else {
                     valid_id(&item.id)?;
                     let (previous, body) = self.item_record(&item.id)?;
+                    if notes_editable == Some(true) && base.is_none() {
+                        bail!("EDIT_CONFLICT");
+                    }
                     if let Some(base) = base {
                         let base = base.as_str().context("EDIT_CONFLICT")?;
                         if base != body {
                             let Record::Item(old) = self.decode(&item.id, base)? else {
                                 bail!("EDIT_CONFLICT");
                             };
-                            if old.trashed != previous.trashed || old.kind != previous.kind {
+                            if old.trashed != previous.trashed
+                                || old.kind != previous.kind
+                                || (notes_editable == Some(true) && old.notes != previous.notes)
+                            {
                                 bail!("EDIT_CONFLICT");
                             }
                             merge_edit(&mut item.name, &old.name, &previous.name)?;
@@ -186,7 +196,8 @@ impl Vault {
                     None
                 };
                 let id = item.id.clone();
-                let changed = self.save_item_record(item, previous.as_ref())?;
+                let notes_access = notes_editable.map_or(NotesAccess::Preserve, NotesAccess::Set);
+                let changed = self.save_item_record(item, previous.as_ref(), notes_access)?;
                 Ok(json!({"id":id,"changed":changed}))
             }
             "trash" => {
@@ -206,7 +217,11 @@ impl Vault {
                 };
                 let tx = self.conn.transaction()?;
                 if item.trashed {
-                    crate::grants::remove_item(&tx, &self.key, &self.id, &item.id)?;
+                    crate::grants::RecordChanges::trashed(&item.id).apply(
+                        &tx,
+                        &self.key,
+                        &self.id,
+                    )?;
                 }
                 write_record(
                     &tx,
@@ -238,13 +253,13 @@ impl Vault {
                 Ok(json!({"removed": removed}))
             }
             "category_save" => {
-                if args["id"].as_str() == Some("uncategorized") {
+                if args["id"].as_str() == Some(UNCATEGORIZED_ID) {
                     let name = args["name"].as_str().unwrap_or("").trim();
-                    if name.chars().count() > 100 {
-                        bail!("分类名称不能超过 100 个字符");
+                    if name.chars().count() > import_spec::MAX_NAME_CHARS {
+                        bail!("分类名称不能超过 {} 个字符", import_spec::MAX_NAME_CHARS);
                     }
                     if self.uncategorized_name()?.as_deref().unwrap_or("") == name {
-                        return Ok(json!({"id":"uncategorized","changed":false}));
+                        return Ok(json!({"id":UNCATEGORIZED_ID,"changed":false}));
                     }
                     let sealed = if name.is_empty() {
                         None
@@ -261,7 +276,7 @@ impl Vault {
                         }
                     }
                     tx.commit()?;
-                    return Ok(json!({"id":"uncategorized","changed":true}));
+                    return Ok(json!({"id":UNCATEGORIZED_ID,"changed":true}));
                 }
                 let name = required(args, "name")?;
                 let id = match args["id"].as_str() {
@@ -372,8 +387,10 @@ impl Vault {
             return Ok(0);
         }
         let tx = self.conn.transaction()?;
+        let mut grants = crate::grants::RecordChanges::default();
         for id in ids {
-            crate::grants::remove_item(&tx, &self.key, &self.id, id)?;
+            grants.deleted.insert(id.clone());
+            clear_notes_permission(&tx, id)?;
             // 删除正文及旧编辑队列，只保留无业务数据的同步删除标记。
             tx.execute("DELETE FROM pending WHERE record_id=?1", [id])?;
             tx.execute("DELETE FROM conflicts WHERE id=?1", [id])?;
@@ -389,6 +406,7 @@ impl Vault {
                 &Record::Deleted { id: id.clone() },
             )?;
         }
+        grants.apply(&tx, &self.key, &self.id)?;
         tx.commit()?;
         Ok(ids.len())
     }
@@ -447,6 +465,7 @@ impl Vault {
             })
             .collect::<Result<Vec<_>>>()?;
         let tx = self.conn.transaction()?;
+        let mut grants = crate::grants::RecordChanges::default();
         for (record, decoded) in decoded {
             let current = tx
                 .query_row(
@@ -470,7 +489,8 @@ impl Vault {
                 continue;
             }
             if matches!(&decoded, Record::Deleted { .. }) {
-                crate::grants::remove_item(&tx, &self.key, &self.id, &record.id)?;
+                grants.deleted.insert(record.id.clone());
+                clear_notes_permission(&tx, &record.id)?;
                 tx.execute("DELETE FROM pending WHERE record_id=?1", [&record.id])?;
                 tx.execute("DELETE FROM conflicts WHERE id=?1", [&record.id])?;
                 tx.execute(
@@ -487,6 +507,7 @@ impl Vault {
                 continue;
             }
             let mut grant_conflict = false;
+            let mut notes_changed = false;
             if let Some((_, body)) = &current {
                 let local = serde_json::from_slice::<Record>(&unseal_with(
                     &self.key,
@@ -514,6 +535,7 @@ impl Vault {
                 }
                 // 只隔离会扩大本机授权的移类记录，其他记录和整页游标仍正常提交。
                 if let (Record::Item(previous), Record::Item(moved)) = (&local, &decoded) {
+                    notes_changed = previous.notes != moved.notes;
                     grant_conflict = crate::grants::category_move_expands_grants(
                         &tx,
                         &self.key,
@@ -526,7 +548,7 @@ impl Vault {
             }
             if let Record::Item(item) = &decoded {
                 if item.trashed {
-                    crate::grants::remove_item(&tx, &self.key, &self.id, &item.id)?;
+                    grants.trashed.insert(item.id.clone());
                 }
             }
             // 冲突快照可能先于拉取到达；不能因此跳过尚未应用的中间删除事件。
@@ -554,9 +576,18 @@ impl Vault {
                 }) {
                     bail!("远端同版本内容不一致，需要重新对账");
                 }
+                if notes_changed {
+                    clear_notes_permission(&tx, &record.id)?;
+                }
                 tx.execute("INSERT INTO records(id,body,version) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version",params![record.id,record.body,record.version])?;
+                if let Record::Item(item) = decoded {
+                    if current.is_none() || grants.added.contains_key(&item.id) {
+                        grants.added.insert(item.id.clone(), item);
+                    }
+                }
             }
         }
+        grants.apply(&tx, &self.key, &self.id)?;
         set_meta(&tx, "cursor", cursor)?;
         tx.commit()?;
         Ok(())

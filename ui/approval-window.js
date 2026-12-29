@@ -143,7 +143,7 @@ function modal(title, body, buttons) {
         }
       } finally {
         card.dataset.busy = "false";
-        b.disabled = false;
+        b.disabled = b.dataset.unavailable === "true";
       }
     };
     card.querySelector(".actions").append(b);

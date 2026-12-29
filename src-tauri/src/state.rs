@@ -369,9 +369,14 @@ impl Engine {
             }
         }
     }
+    pub(crate) fn is_active_session(&self, generation: u64) -> bool {
+        self.generation == generation && self.vault.is_some() && !self.needs_lock()
+    }
+
     pub fn access(&mut self, token: &str, tool: &str, args: &Value) -> Result<Value> {
         match self.prepare_access(token, tool, args)? {
             grants::AccessPlan::Ready(val) | grants::AccessPlan::Changed(val) => Ok(val),
+            grants::AccessPlan::Import(_) => bail!("INACCESSIBLE"),
             grants::AccessPlan::Forward {
                 grant_id,
                 tool,
@@ -938,6 +943,18 @@ impl Engine {
                     self.approvals.invalidate_client(id);
                 }
                 Ok(trust.list(&self.approvals.observed))
+            }
+            "mcp_sync_review_list" => {
+                let vault = self.vault.as_ref().context("VAULT_LOCKED")?;
+                grants::sync_review::list(vault, self.generation, args)
+            }
+            "mcp_sync_review_decide" => {
+                let vault = self.vault.as_ref().context("VAULT_LOCKED")?;
+                grants::sync_review::decide(vault, self.generation, args)
+            }
+            "mcp_import_review" => {
+                let vault = self.vault.as_ref().context("VAULT_LOCKED")?;
+                self.approvals.revise_import(vault, args)
             }
             "mcp_approvals" | "mcp_decide" | "mcp_withdraw" => {
                 let vault = self.vault.as_ref().context("VAULT_LOCKED")?;

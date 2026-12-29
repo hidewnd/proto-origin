@@ -2,12 +2,15 @@
 import { renderTrustedClients } from "./trusted-clients.js";
 import { renderDemandSettings } from "./approvals.js";
 import { renderQrSvg } from "./qr.js";
+import { mountSyncReviewNotice, mountSyncReviews } from "./sync-review.js";
 
+const MAX_TIMEOUT_MS = 0x7fffffff;
 let current = null;
 
 export function clearConnections() {
   if (!current) return;
   current.active = false;
+  clearTimeout(current.reviewTimer);
   for (const timer of current.timers) clearInterval(timer);
   current.timers.clear();
   for (const el of current.el.querySelectorAll("input,textarea")) el.value = "";
@@ -24,6 +27,7 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
   current = session;
   const { el, invoke: nativeInvoke, t, escape: esc } = ctx;
   const explanations = {
+    SYNC_REVIEW_CHANGED: t("条目或授权范围已经变化，请刷新后重新选择。", "Items or permissions changed. Refresh and select again."),
     CATEGORY_GRANT_CONFLICT: t(
       "采用远端分类会扩大本机 MCP 授权范围。请保留本机分类，或先撤销相关授权码再采用远端分类。暂停授权码仍会保留范围。",
       "The remote category would extend an MCP grant on this device. Keep the local category or revoke the affected grant first. Pausing it keeps its scope.",
@@ -193,6 +197,14 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
       clearInterval(id);
       session.timers.delete(id);
     };
+  };
+  const scheduleAt = (unixSeconds, fn) => {
+    clearTimeout(session.reviewTimer);
+    // 浏览器 setTimeout 使用 32 位有符号毫秒数，超长到期时间须截断避免溢出立即触发。
+    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(0, unixSeconds * 1000 - Date.now()));
+    session.reviewTimer = setTimeout(() => {
+      if (alive()) fn();
+    }, delay);
   };
   const copyPlain = async (text) => {
     if (!text) return false;
@@ -1521,6 +1533,12 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
   if (page === "sync") {
     let sync = await invoke("sync_status", {});
     if (!alive()) return;
+    const reviewNotice = document.createElement("div");
+    el.append(reviewNotice);
+    const refreshNotice = mountSyncReviewNotice(reviewNotice, {
+      t, esc: h, invoke, alive, run, scheduleAt,
+    });
+    void run(refreshNotice);
 
     if (!sync.bound) {
       const overview = section("ProtoOrigin Sync");
@@ -2904,6 +2922,13 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
       grantsSection.append(row);
     }
 
+    const reviewPanel = addPanel(t("同步待确认", "Sync review"), "sync-review");
+    const refreshReviews = mountSyncReviews(reviewPanel, {
+      t, esc: h, invoke, alive, run, scheduleAt, modal, button, setTabBadge, date, fieldDisplayLabel,
+      typeLabel: kind => tplLabel(templateMap.get(kind)) || kind, activateTab, toast: ctx.toast,
+    });
+    void run(refreshReviews);
+
     renderDemandSettings({
       addPanel, policy, items: vaultList.items, types: templates.map(tpl => [tpl.id, tplLabel(tpl)]),
       categories: [...categoryNameMap], t, h, invoke, button, rerender, toast: ctx.toast,
@@ -3649,6 +3674,8 @@ export async function renderConnections(ctx, page = "sync", opts = {}) {
           scopeCount.className = "muted mcp-scope-summary-text";
           scopeHead.append(scopeTitle, scopeCount);
           scopeBlock.append(scopeHead);
+          message(scopeBlock, t("包含当前库内已有的匹配条目；后续从其他设备同步的新条目需单独确认。",
+            "Covers matching items currently in this vault; future items synced from other devices require review.")).className = "muted";
 
           const updateScopeSummary = (st) => {
             const entries = Object.entries(st.typeScope);

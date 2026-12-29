@@ -426,7 +426,7 @@ function modal(title, body, buttons) {
         if (e instanceof LifecycleCanceled) return;
         if (d.isConnected) d.querySelector(".error").textContent = String(e);
       } finally {
-        b.disabled = d.dataset.busy === "true";
+        b.disabled = d.dataset.busy === "true" || b.dataset.unavailable === "true";
       }
     };
     d.querySelector(".actions").append(b);
@@ -914,7 +914,7 @@ function auth(content) {
   </main>`;
 }
 
-function render() {
+function render(connectionOptions) {
   stopEmbeddedTouchId();
   renderId++;
   prefs();
@@ -1023,7 +1023,7 @@ function render() {
     else if (view === "backup") backup();
     else if (view === "about") about();
     else if (view === "join") joinPage();
-    else advanced(view);
+    else advanced(view, connectionOptions);
   }
   bindForms();
   mountTerrains(app);
@@ -1355,18 +1355,18 @@ function shell() {
   if (importMenu) mountBrowserImport(importMenu, {
     t, esc, icon, invoke, modal, run,
     categoryOptions: () => categoryOptions(category, true),
-    async onImported(result) {
+    async onImported({ nextCategory, message }) {
       // 导入不离开正在编辑的条目，刷新分类选项前先收集未保存的表单输入。
       if (!editing) {
         clearTimeout(searchTimer);
         query = "";
-        category = result.category ?? (category === "all" ? "all" : "uncategorized");
+        category = nextCategory ?? (category === "all" ? "all" : "uncategorized");
         selected = null;
       }
       await load();
       if (editing) capture();
       render();
-      toast(t(`已导入 ${result.count} 条账号密码`, `Imported ${result.count} logins`));
+      toast(message);
     },
   });
 }
@@ -1582,7 +1582,7 @@ function editor(el) {
       <div class="form-row name-row"><label class="form-label" for="edit-name">${t("名称", "Name")}<b class="required" aria-hidden="true">*</b></label><input id="edit-name" name="name" type="text" value="${esc(item.name)}" placeholder="${esc(t("例如：", "e.g. ") + t(...template.nameExample))}" required></div>
       <div id="edit-fields">${fields}</div>
       ${template.id === "custom" ? button(icon("plus") + t("添加字段", "Add field"), "add-field", "add-field") : ""}
-      <details class="extra-info" ${item.alias || item.category || item.notes || item.expires != null ? "open" : ""}><summary>${icon("right")}${t("附加信息", "Additional information")}</summary>
+      <details class="extra-info" ${item.alias || item.category || item.notes || item.notes_editable || item.expires != null ? "open" : ""}><summary>${icon("right")}${t("附加信息", "Additional information")}</summary>
         <div class="extra-fields">${input(t("别名", "Alias"), "alias", "text", item.alias || "")}
           <label>${t("分类", "Category")}
             <span class="ef-select">
@@ -1591,7 +1591,11 @@ function editor(el) {
             </span>
           </label>
           ${input(t("到期时间（本机时区）", "Expiration (local time)"), "expires", "datetime-local", localDate(item.expires))}
-          <label class="wide">${t("备注", "Notes")}<textarea name="notes" rows="3">\n${esc(item.notes || "")}</textarea></label></div>
+          <label class="wide">${t("备注", "Notes")}<textarea name="notes" rows="3">\n${esc(item.notes || "")}</textarea></label>
+          <label class="wide note-permission"><input type="checkbox" name="notes_editable" ${item.notes_editable ? "checked" : ""}>
+            <span>${t("允许本机受信任客户端维护此备注（仅限非敏感用途）", "Allow trusted local clients to update this note (non-sensitive purpose only)")}
+              <small>${t("需开启 MCP「备注整理」策略；仅本机生效、不开放读取，备注变更后需重新勾选。", "Requires MCP note editing policy. Local only, grants no read access, and resets when notes change.")}</small>
+            </span></label></div>
       </details><p id="edit-error" class="error" role="alert"></p>
     </form></div></div>
     <div class="editor-actions"><span id="draft-state" role="status">${dirty ? t("更改尚未保存", "Unsaved changes") : ""}</span>
@@ -1617,6 +1621,7 @@ function capture() {
   editing.alias = data.get("alias") || null;
   editing.category = data.get("category") || null;
   const notes = data.get("notes");
+  editing.notes_editable = data.has("notes_editable");
   if (notes !== (editing.notes ?? "").replace(/\r\n?/g, "\n"))
     editing.notes = notes || null;
   const expires = data.get("expires");
@@ -1878,7 +1883,7 @@ async function about() {
   page.innerHTML = `<header class="ef-page-head"><div class="ef-page-head-main"><div class="ef-spine"></div><h1>${t("关于", "About")}</h1></div></header>
     <section class="panel about-project">
       <div class="about-brand"><span class="rail-emblem">${icon("crystal")}</span><div><h2>ProtoOrigin</h2><p>${t("协议源石 · 离线零知识协议凭证库", "Offline zero-knowledge protocol vault")}</p></div></div>
-      <p>${t("在本机加密保存凭据，通过个人协议中继同步多终端，并按字段向 AI 客户端授权。", "Store credentials encrypted on this terminal, sync across terminals through a personal protocol relay, and grant AI clients access to individual fields.")}</p>
+      <p>${t("本地加密保管密钥与凭据，支持自建中继端到端同步，以及面向 AI 的 MCP 细粒度授权与安全转发。", "Encrypted local storage for keys and credentials, with end-to-end sync via a self-hosted relay and fine-grained, secret-isolated MCP access for AI.")}</p>
       <dl class="about-meta">
         <div><dt>${t("程序版本", "Version")}</dt><dd>${esc(status.version)}</dd></div>
         <div><dt>${t("当前平台", "Platform")}</dt><dd>${onWindows() ? "Windows" : "macOS"}</dd></div>
@@ -1894,6 +1899,7 @@ async function about() {
     unlock: ["解锁协议库", "Unlocked vault"], lock: ["锁定协议库", "Locked vault"],
     save: ["保存条目", "Saved item"], trash: ["移入回收站", "Moved item to trash"],
     browser_import: ["导入浏览器密码", "Imported browser passwords"],
+    file_import: ["导入本地凭据文件", "Imported local credentials"],
     trash_restore: ["恢复回收站条目", "Restored item from trash"], trash_delete: ["彻底移除条目", "Permanently deleted item"],
     trash_empty: ["清空回收站", "Emptied trash"], trash_expire: ["清理超过保留期的条目", "Deleted items past retention"],
     category_save: ["保存分类", "Saved category"], category_delete: ["删除分类", "Deleted category"],
@@ -1905,6 +1911,8 @@ async function about() {
     mcp_client_remove: ["撤销客户端信任", "Revoked client trust"],
     mcp_client_restore: ["恢复内置客户端信任", "Restored built-in client trust"],
     mcp_policy_save: ["更新 MCP 字段与转发策略", "Updated MCP policy"],
+    mcp_sync_allow: ["允许授权码访问同步条目", "Allowed a grant to access synced items"],
+    mcp_sync_exclude: ["排除同步条目的授权", "Excluded synced items from grants"],
     mcp_pause: ["暂停 MCP 授权", "Paused MCP grant"], mcp_resume: ["恢复 MCP 授权", "Resumed MCP grant"],
     mcp_issue: ["签发 MCP 授权", "Issued MCP grant"], mcp_revoke: ["吊销 MCP 授权", "Revoked MCP grant"],
     mcp_delete: ["删除失效 MCP 授权记录", "Deleted inactive MCP grant"], mcp_prune: ["清理失效 MCP 授权记录", "Pruned inactive MCP grants"],
@@ -2114,7 +2122,7 @@ async function confirmDeleteVault(index) {
   }
 }
 
-async function advanced(page) {
+async function advanced(page, options) {
   const id = renderId;
   const epoch = sessionEpoch;
   const el = document.querySelector(
@@ -2140,6 +2148,7 @@ async function advanced(page) {
         },
       },
       page,
+      options,
     );
   } catch (e) {
     if (e instanceof LifecycleCanceled) return;
@@ -2477,7 +2486,7 @@ app.addEventListener("click", (e) => {
         view = b.dataset.page;
         editing = null;
         selected = null;
-        render();
+        render(b.dataset.tab ? { tab: b.dataset.tab } : undefined);
       });
     } else if (b.dataset.copyLogin != null) {
       await invoke("copy_login", { id: itemId });
@@ -2755,6 +2764,7 @@ document.addEventListener("pointercancel", finishCatDrag);
 let searchTimer;
 app.addEventListener("input", (e) => {
   if (e.target.closest("#edit-form")) {
+    if (e.target.name === "notes") e.target.form.elements.notes_editable.checked = false;
     dirty = true;
     document.querySelector("#draft-state").textContent = t(
       "更改尚未保存",
@@ -3101,6 +3111,9 @@ async function start() {
     if (!payload?.local) syncFailed = false;
     const node = document.querySelector("#vault-state");
     if (node) node.innerHTML = syncFooter();
+    if (status.unlocked && (view === "mcp" || view === "sync")) {
+      document.querySelector("[data-sync-reviews]")?.dispatchEvent(new Event("sync-refresh"));
+    }
     if (!status.unlocked || view !== "vault") return;
     run(async () => {
       await refreshVaultList();

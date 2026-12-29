@@ -4,6 +4,7 @@ use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -19,6 +20,8 @@ mod activity;
 mod backup;
 #[path = "vault/browser_import.rs"]
 mod browser_import;
+pub(crate) mod file_import;
+pub(crate) mod import_spec;
 pub(crate) use browser_import::BrowserImport;
 use protoorigin_core as crypto;
 #[path = "vault/records.rs"]
@@ -40,6 +43,7 @@ pub struct Vault {
     pub key: Zeroizing<[u8; 32]>,
     // 预览随已解锁的库一起释放，不跨锁屏或切库保留。
     browser_import: Option<BrowserImport>,
+    file_import: Option<file_import::Batch>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -90,6 +94,10 @@ impl Item {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.starts_with("-----BEGIN "))
     }
+    fn notes_digest(&self) -> Result<[u8; 32]> {
+        let bytes = Zeroizing::new(serde_json::to_vec(&self.notes)?);
+        Ok(Sha256::digest(bytes.as_slice()).into())
+    }
     pub fn field_ids(&self) -> Vec<String> {
         ["name", "alias", "category", "notes", "expires"]
             .into_iter()
@@ -125,13 +133,40 @@ pub(crate) struct Category {
     deleted: bool,
 }
 
+pub(crate) const UNCATEGORIZED_ID: &str = "uncategorized";
+pub(crate) const RELAY_URL_KEY: &str = "relay_url";
+const NOTES_PERMISSION_PREFIX: &str = "mcp_notes/";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotesAccess {
+    /// 未显式指定许可开关：备注未变更时保留原状态，变更后自动失效。
+    Preserve,
+    /// 显式开启或关闭对当前备注正文的整理许可。
+    Set(bool),
+}
+
+fn notes_permission_key(id: &str) -> String {
+    format!("{NOTES_PERMISSION_PREFIX}{id}")
+}
+
+fn has_relay_url(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            [RELAY_URL_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some())
+}
+
 impl Category {
     fn new(id: String, name: &str) -> Result<Self> {
         if name.trim().is_empty() {
             bail!("分类名称不能为空");
         }
-        if name.chars().count() > 100 {
-            bail!("分类名称不能超过 100 个字符");
+        if name.chars().count() > import_spec::MAX_NAME_CHARS {
+            bail!("分类名称不能超过 {} 个字符", import_spec::MAX_NAME_CHARS);
         }
         Ok(Self {
             id,
@@ -413,6 +448,7 @@ impl Vault {
             instance: instance.to_owned(),
             key,
             browser_import: None,
+            file_import: None,
         })
     }
     pub fn seal(&self, context: &str, bytes: &[u8]) -> Result<String> {
@@ -509,7 +545,7 @@ impl Vault {
         let active = items.iter().filter(|item| !item.trashed).count();
         let trashed = items.len() - active;
         let categories = self.categories()?.len();
-        let sync_bound = self.meta_opt("relay_url")?.is_some();
+        let sync_bound = self.is_sync_bound()?;
         let sync_pending: i64 = self
             .conn
             .query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
@@ -530,6 +566,9 @@ impl Vault {
     }
     pub fn category_exists(&self, id: &str) -> Result<bool> {
         Ok(self.categories()?.iter().any(|c| c.id == id))
+    }
+    pub(crate) fn is_sync_bound(&self) -> Result<bool> {
+        Ok(self.meta_opt(RELAY_URL_KEY)?.is_some())
     }
     pub fn meta_opt(&self, key: &str) -> Result<Option<String>> {
         Ok(self
@@ -561,27 +600,32 @@ impl Vault {
         Ok(categories)
     }
 
-    // 导入只接收本机生成的新 ID，整批与同步队列一起提交。
-    pub(crate) fn insert_imported(&mut self, items: Vec<Item>) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        for item in items {
-            validate_item(&item)?;
-            let id = item.id.clone();
-            anyhow::ensure!(
-                !tx.prepare_cached("SELECT 1 FROM records WHERE id=?1")?
-                    .exists([&id])?,
-                "INACCESSIBLE"
-            );
-            write_record(&tx, &self.key, &self.id, &id, &Record::Item(item))?;
-        }
-        anyhow::ensure!(!crate::native::screen_locked(), "VAULT_LOCKED");
-        tx.commit()?;
-        Ok(())
+    // 许可只绑定本机确认过的备注正文。旧客户端和其他设备写入的条目不能自带许可。
+    pub(crate) fn notes_editable(&self, item: &Item) -> Result<bool> {
+        let name = notes_permission_key(&item.id);
+        let Some(body) = self.meta_opt(&name)? else {
+            return Ok(false);
+        };
+        Ok(self.unseal(&name, &body)?.as_slice() == item.notes_digest()?)
     }
 
-    pub(crate) fn save_item_record(&mut self, item: Item, previous: Option<&Item>) -> Result<bool> {
+    pub(crate) fn save_item_record(
+        &mut self,
+        item: Item,
+        previous: Option<&Item>,
+        notes_access: NotesAccess,
+    ) -> Result<bool> {
+        let notes_changed = previous.is_some_and(|old| old.notes != item.notes);
+        let permission = match notes_access {
+            NotesAccess::Set(enabled) if notes_changed || self.notes_editable(&item)? != enabled => {
+                Some(enabled)
+            }
+            NotesAccess::Preserve if notes_changed => Some(false),
+            _ => None,
+        };
+        let changed = previous != Some(&item);
         // 相同内容不能生成新版本，否则会误撤销按旧版本批准的操作并重复同步。
-        if previous == Some(&item) {
+        if !changed && permission.is_none() {
             return Ok(false);
         }
         if let Some(old) = previous {
@@ -605,12 +649,26 @@ impl Vault {
         }
         let id = item.id.clone();
         let tx = self.conn.transaction()?;
-        if item.trashed {
-            crate::grants::remove_item(&tx, &self.key, &self.id, &id)?;
+        if let Some(enabled) = permission {
+            if enabled {
+                let name = notes_permission_key(&id);
+                set_meta(
+                    &tx,
+                    &name,
+                    &seal_with(&self.key, &self.id, &name, &item.notes_digest()?)?,
+                )?;
+            } else {
+                clear_notes_permission(&tx, &id)?;
+            }
         }
-        write_record(&tx, &self.key, &self.id, &id, &Record::Item(item))?;
+        if item.trashed {
+            crate::grants::RecordChanges::trashed(&id).apply(&tx, &self.key, &self.id)?;
+        }
+        if changed {
+            write_record(&tx, &self.key, &self.id, &id, &Record::Item(item))?;
+        }
         tx.commit()?;
-        Ok(true)
+        Ok(changed)
     }
 
     fn category_order(&self) -> Result<Vec<String>> {
@@ -708,6 +766,11 @@ impl Vault {
 fn fixed_fields(kind: &str) -> Result<Vec<(&'static str, &'static str, &'static str)>> {
     templates::fixed(kind)
 }
+pub(crate) fn clear_notes_permission(tx: &Transaction, id: &str) -> Result<()> {
+    tx.execute("DELETE FROM meta WHERE key=?1", [notes_permission_key(id)])?;
+    Ok(())
+}
+
 fn validate_item(item: &Item) -> Result<()> {
     valid_id(&item.id)?;
     if item.name.trim().is_empty() {
@@ -761,13 +824,7 @@ fn write_record(
     let bytes = Zeroizing::new(serde_json::to_vec(record)?);
     let body = seal_with(key, vault_id, &format!("record/{id}"), &bytes)?;
     tx.execute("INSERT INTO records(id,body,version) VALUES(?1,?2,0) ON CONFLICT(id) DO UPDATE SET body=excluded.body",params![id,body])?;
-    if tx
-        .query_row("SELECT value FROM meta WHERE key='relay_url'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()?
-        .is_some()
-    {
+    if has_relay_url(tx)? {
         tx.execute(
             "INSERT INTO pending(op,record_id,body) VALUES(?1,?2,?3)",
             params![uuid(), id, body],

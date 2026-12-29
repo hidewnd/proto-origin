@@ -389,10 +389,36 @@ fn two_clients_https_mcp_backup_journey() -> Result<()> {
         .unwrap()
         .item(&local_only)
         .is_err());
+    // B 先签发授权。A 随后接纳本地独有的条目并上传，不能让 B 的旧码自动获得访问权。
+    let receiver_grant = grant(
+        &b,
+        "mcp_issue",
+        json!({"type_scope":{"token":["name","token"]},"minutes":10}),
+    )?;
+    let receiver_code = receiver_grant["token"].as_str().unwrap();
     sa.command(&a, "resolve", &json!({"id":local_only,"choice":"local"}))?;
     sa.command(&a, "sync_now", &json!({}))?;
     sb.command(&b, "sync_now", &json!({}))?;
     assert_eq!(field(&b, &local_only)?, "QA requires consent");
+    let inventory = b
+        .lock()
+        .unwrap()
+        .access(receiver_code, "list_authorized_items", &json!({}))?;
+    let visible = inventory["items"].as_array().unwrap();
+    assert!(visible.iter().any(|item| item["item_ref"] == id));
+    assert!(!visible.iter().any(|item| item["item_ref"] == local_only));
+    assert_eq!(
+        b.lock()
+            .unwrap()
+            .access(
+                receiver_code,
+                "read_fields",
+                &json!({"item_ref":local_only,"field_ids":["token"]})
+            )
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
     // 旧备份副本加入已绑定中继，必须显式对账；错误指纹和错误库密钥均不能落绑定。
     let restored_root = root.path().join("password-restore");
     let restored_instance = restored.instance.clone();

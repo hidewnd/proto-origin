@@ -1,3 +1,5 @@
+import { importLocalFiles } from "./file-import.js";
+
 const browsers = ["Edge", "Chrome", "Firefox"];
 
 export function mountBrowserImport(root, context) {
@@ -14,6 +16,7 @@ export function mountBrowserImport(root, context) {
     <div id="import-sources" hidden>
       <div class="import-options">
         ${browsers.map((name, index) => `<button type="button" data-browser="${name}">${label(name)}${index === 0 ? `<small>${t("默认", "Default")}</small>` : ""}</button>`).join("")}
+        <button type="button" data-local-files>${t("从本地凭据文件导入", "Import local credentials")}</button>
         <button type="button" class="import-help">${help}</button>
       </div>
     </div>`;
@@ -66,7 +69,7 @@ export function mountBrowserImport(root, context) {
     showMenu(false);
     if (menu.contains(button)) toggle.focus();
     const browser = button.dataset.browser;
-    if (!browser) {
+    if (button.classList.contains("import-help")) {
       modal(help, `<dl class="import-guide">
         <dt>Edge</dt><dd>${t("打开菜单 → 密码 → 更多选项 → 导出密码。", "Menu → Passwords → More options → Export passwords.")}</dd>
         <dt>Chrome</dt><dd>${t("打开 Google 密码管理工具 → 设置 → 导出密码 → 下载文件。", "Google Password Manager → Settings → Export passwords → Download file.")}</dd>
@@ -78,6 +81,10 @@ export function mountBrowserImport(root, context) {
     run(async () => {
       root.setAttribute("aria-busy", "true");
       try {
+        if (button.hasAttribute("data-local-files")) {
+          await importLocalFiles(context);
+          return;
+        }
         const preview = await invoke("browser_import_preview", { browser });
         if (preview) showPreview(preview, label(browser), warning, context);
       } catch (cause) {
@@ -140,7 +147,12 @@ function showPreview({ id, rows, skipped }, title, warning, context) {
       try {
         const result = await invoke("browser_import", { id, category: target, selected });
         committed = true;
-        run(() => onImported(result));
+        run(() =>
+          onImported({
+            nextCategory: result.category,
+            message: t(`已导入 ${result.count} 条账号密码`, `Imported ${result.count} logins`),
+          }),
+        );
       } catch (cause) {
         delete dialog.dataset.busy;
         dialog.querySelector(".dialog-body").inert = false;

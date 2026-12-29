@@ -1,8 +1,11 @@
 // 本文件只负责展示和收集选择。时限、可选范围、最终决定由桌面核心校验。
+import { IMPORT_TOOL, fileKinds, mountFileReview, setActionDisabled, syncHint } from "./file-import.js";
+
 const DEFAULT_POLICY = {
   enabled: false,
   ask_metadata: false,
   allow_organize: false,
+  allow_notes: false,
   allow_import: false,
   supplement: false,
   restore_after_unlock: false,
@@ -350,21 +353,18 @@ function renderRequestPreview(req, { t, esc, kinds }) {
   };
 
   if (d?.kind === "import") {
-    const fileKinds = {
-      rsa: t("私钥", "Private key"),
-      token: t("令牌", "Token"),
-      note: t("安全笔记", "Secure note"),
-      recovery: t("恢复码", "Recovery codes"),
-    };
+    if (d.revision) return { html: "<div data-file-review></div>", codeBlocks };
+    const kinds = fileKinds(t);
     const rows = d.files.map((file, index) => `
-      <li><span class="demand-task-index">${index + 1}</span>
+      <li><input type="checkbox" data-read-file checked value="${index}" aria-label="${esc(t("读取", "Read") + " " + file.name)}">
         <div class="demand-task-goal">
           <div class="demand-task-command"><code dir="ltr">${esc(file.path)}</code></div>
-          <strong>${esc(file.name)}</strong> · ${esc(fileKinds[file.kind])} · ${esc(file.category_name ?? t("未分类", "Uncategorized"))}
+          <strong>${esc(file.name)}</strong> · ${esc(kinds[file.kind])} · ${esc(file.category_name ?? t("未分类", "Uncategorized"))}
+          ${file.kind === "ssh_public_key" ? `<div class="muted">${t("仅保存公钥主体（自动去除末尾注释，属非密文字段）", "Stores key data only (comment stripped; non-secret field)")}</div>` : ""}
           ${file.purpose ? `<div class="muted">${esc(t("用途", "Purpose"))} · ${esc(file.purpose)}</div>` : ""}
         </div>
       </li>`).join("");
-    return { html: `<div class="demand-preview"><ol class="demand-task-steps">${rows}</ol></div>`, codeBlocks };
+    return { html: `<div class="demand-preview"><p class="file-sync">${esc(syncHint(d.synced, t))}</p><ol class="demand-task-steps">${rows}</ol></div>`, codeBlocks };
   }
 
   const reasons = {
@@ -868,9 +868,16 @@ export function renderDemandSettings({
         )}
 
         ${switchRow(
+          "allow_notes",
+          t("允许整理已标记的非敏感备注", "Allow editing marked non-sensitive notes"),
+          t("需同时开启元数据整理并在条目编辑页逐条勾选。仅允许填写或替换用途说明，不可清空备注，也不开放读取。", "Requires metadata organization and per-item opt-in. Allows setting or replacing purpose notes only; cannot clear notes or grant read access."),
+          p.allow_notes,
+        )}
+
+        ${switchRow(
           "allow_import",
           t("允许受信任客户端申请导入本地文件", "Allow trusted clients to request local file imports"),
-          t("每批都须在桌面核对路径并确认。仅新增，不回传文件内容，不允许手动授权码或手机审批。", "Review each batch on this desktop. Only new items are created. File contents stay out of replies. Manual codes and phone approval are unavailable."),
+          t("每批须在桌面核对路径并确认。仅新增、不回传文件内容，不支持手动授权码或手机审批。", "Review paths on this desktop for each batch. New items only; contents stay local and phone/code approval is disabled."),
           p.allow_import,
         )}
 
@@ -1652,14 +1659,14 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
         title = info.title;
         allow = info.allow || t("仅本次执行", "Run once");
         warning = info.warning || "";
-      } else if (req.tool === "import_local_files") {
-        title = t("确认本地文件导入", "Review local files");
+      } else if (req.tool === IMPORT_TOOL) {
+        title = req.details.revision ? t("核对导入清单", "Review selected files") : t("确认本地文件导入", "Review local files");
         const count = req.details.files.length;
         allow = t(`仅本次导入（${count} 个文件）`, `Import once (${count})`);
-        warning = t(
-          "请逐项核对路径和用途。仅允许读取清单中的文件并加密入库，保留原件，跳过重复项。AI 只收到状态和新条目 ID。请核对其他同步设备上的授权范围。",
-          "Check each path and purpose. Only listed files will be read and encrypted. Originals stay in place. Duplicates are skipped. AI receives only status and new item IDs. Check grants on other synced devices.",
-        );
+        warning = req.details.revision
+          ? t("以下文件需要核对后才可导入；请改名、调整分类或取消勾选。", "These files need review before importing. Rename, recategorize, or uncheck them.")
+          : t("仅读取所选路径并加密新增，原文件保留；若存在重复或冲突将进入二次核对。",
+              "Reads only selected paths as new encrypted items. Originals stay in place; duplicates or conflicts require a second review.");
       } else if (req.tool === "run_task") {
         title = t("确认任务清单", "Review task");
         allow = t("批准本次任务", "Approve task once");
@@ -1675,6 +1682,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
           "This search extends beyond the manual code. It grants no access to use credentials.",
         );
       }
+      let fileReview;
       const decide = async (d, approved) => {
         const rawMin = d.querySelector("[name=minutes]")?.value;
         const mins = rawMin === undefined || rawMin === "" ? 0 : Number(rawMin);
@@ -1683,18 +1691,32 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
           throw new Error(t(`授权时长须为 0–${req.max_minutes} 的整数分钟`, `Duration must be an integer from 0 to ${req.max_minutes} minutes`));
         }
         try {
+          let selection;
+          if (approved && req.tool === IMPORT_TOOL) {
+            selection = fileReview ? await fileReview.decision() : {
+              selected: [...d.querySelectorAll("[data-read-file]:checked")].map(box => Number(box.value)),
+            };
+            if (!selection) return false;
+          }
           await invoke("mcp_decide", {
             id: req.id,
+            ...selection,
             approved,
             minutes: mins,
             scope,
             cooldown: Number(d.querySelector("[name=cooldown]").value),
           });
         } catch (e) {
-          if (req.tool === "import_local_files" && approved && String(e) === "INACCESSIBLE") {
+          if (req.tool === IMPORT_TOOL && String(e) === "IMPORT_WSL") {
             throw new Error(t(
-              "已取消本批导入。请检查文件是否可读、大小是否符合限制，并确认路径不含链接。",
-              "Import cancelled. Check file permissions, sizes and paths. Links are not allowed.",
+              "已取消本次导入：无法从 WSL 读取目标文件，请确认发行版已安装 Python 3 且文件位于原生文件系统内、无链接。",
+              "Import cancelled: cannot read from WSL. Ensure Python 3 is installed and the path is a regular file on the Linux filesystem without links.",
+            ));
+          }
+          if (req.tool === IMPORT_TOOL && approved && String(e) === "INACCESSIBLE") {
+            throw new Error(t(
+              "已取消本次导入：请检查文件权限、大小限制及路径是否包含链接。",
+              "Import cancelled: check file permissions, size limits, and ensure paths contain no links.",
             ));
           }
           throw e;
@@ -1766,6 +1788,19 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
       current = d;
       d.dataset.id = req.id;
       d.classList.add("connection-dialog", "demand-dialog");
+      if (req.tool === IMPORT_TOOL) {
+        if (req.details.revision) {
+          fileReview = mountFileReview(d, req.details, { t, esc, invoke, requestId: req.id, onResize });
+        } else {
+          d.addEventListener("change", event => {
+            if (!event.target.hasAttribute("data-read-file")) return;
+            const n = d.querySelectorAll("[data-read-file]:checked").length;
+            const primary = d.querySelector(".actions .primary");
+            setActionDisabled(primary, !n);
+            primary.textContent = t(`仅本次导入（${n} 个文件）`, `Import once (${n})`);
+          });
+        }
+      }
       wirePreviewControls(d, preview.codeBlocks, t, onResize);
       const input = d.querySelector("[name=minutes]");
       const durErr = d.querySelector("[data-dur-error]");
@@ -1824,7 +1859,12 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
         invoke("mcp_approvals")
           .then((s) => {
             // 仅关闭窗口时申请仍在“当前授权”中，不在多份待办之间循环弹窗。
-            if (s.pending.some((r) => r.id === req.id)) {
+            const same = s.pending.find(r => r.id === req.id);
+            if (same && req.tool === IMPORT_TOOL && !req.details.revision && same.details.revision) {
+              showApproval(req.id);
+              return;
+            }
+            if (same) {
               onIdle?.();
               return;
             }

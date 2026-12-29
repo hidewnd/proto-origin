@@ -1,4 +1,4 @@
-#[path = "../grants/import_spec.rs"]
+#[path = "../vault/import_spec.rs"]
 mod import_spec;
 #[allow(dead_code, unused_imports)]
 #[path = "../ipc.rs"]
@@ -163,7 +163,7 @@ fn tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": import_spec::TOOL,
-            "description": format!("仅限受信任客户端在已解锁且开启按需授权与本地文件导入时申请。只提交用户授权的绝对路径和非敏感元数据，切勿读取文件或传入正文、密码或授权码。每批须在桌面确认。仅新增 UTF-8 文本，每文件最多 {} KiB，保留原件。按顺序返回 imported 和 item_ref 或 duplicate。pending 时查询 get_approval_status，获批后用原参数和 approval_id 重提一次。失败或结果未知时不要自动重试。", import_spec::MAX_FILE_KIB),
+            "description": format!("仅限受信任客户端在开启按需授权与文件导入且协议库已解锁时调用。只传本机绝对路径与非敏感元数据，严禁读取或传入文件内容、密码或授权码。每批须经桌面确认（冲突由用户逐项处理），仅新增不超过 {} KiB 的 UTF-8 文本并保留原件。按顺序返回 imported/item_ref、duplicate 或 skipped；pending 时查询 get_approval_status，获批后携原参数与 approval_id 重提一次。", import_spec::MAX_FILE_KIB),
             "inputSchema": {
                 "type":"object", "required":["files"], "additionalProperties":false,
                 "properties":{
@@ -171,11 +171,11 @@ fn tools_schema() -> Vec<Value> {
                     "files":{"type":"array","minItems":1,"maxItems":import_spec::MAX_FILES,"items":{
                         "type":"object","required":["path","kind","name"],"additionalProperties":false,
                         "properties":{
-                            "path":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PATH_CHARS,"description":"桌面端本机绝对路径，不接受链接。"},
-                            "kind":{"type":"string","enum":import_spec::DESTINATIONS.map(|(kind, _)| kind),"description":"私钥、令牌、安全笔记或恢复码。"},
+                            "path":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PATH_CHARS,"description":"桌面端本机绝对路径（不支持符号链接）；Windows 支持本地盘符及 wsl$/wsl.localhost 发行版路径。"},
+                            "kind":{"type":"string","enum":import_spec::KINDS,"description":"rsa 私钥、ssh_public_key OpenSSH 公钥（自动去除注释）、token、note 或 recovery。"},
                             "name":{"type":"string","minLength":1,"maxLength":import_spec::MAX_NAME_CHARS},
-                            "category":{"type":["string","null"],"description":"已有分类 ID，省略或 null 为未分类。"},
-                            "purpose":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PURPOSE_CHARS,"description":"仅为新条目填写非敏感用途备注。"}
+                            "category":{"type":["string","null"],"description":"已有分类 ID；省略或 null 表示未分类。"},
+                            "purpose":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PURPOSE_CHARS,"description":"新条目的非敏感用途说明。"}
                         }
                     }}
                 }
@@ -188,7 +188,7 @@ fn tools_schema() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "可选：已有分类 ID（传入表示重命名，省略或留空表示新建）。不可为 uncategorized。"},
-                    "name": {"type": "string", "minLength": 1, "maxLength": 100, "description": "分类名称（去除首尾空白后非空，不超过 100 个字符）。"}
+                    "name": {"type": "string", "minLength": 1, "maxLength": import_spec::MAX_NAME_CHARS, "description": format!("分类名称（去除首尾空白后非空，不超过 {} 个字符）。", import_spec::MAX_NAME_CHARS)}
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -196,14 +196,15 @@ fn tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "update_item_metadata",
-            "description": "修改未排除且未移入回收站条目的标题、别名或所属分类，不涉及删除或修改密文字段与备注。仅在桌面端启用按需授权及「允许受信任客户端整理元数据」后可用，且仅限受信任客户端调用；不支持手动授权码。成功后仅返回 ok 和条目 item_ref。",
+            "description": "受信任客户端在开启按需授权与元数据整理后，可修改可用且未排除条目的标题、别名或分类；更新备注另需开启「备注整理」并经用户逐条标记。不可修改密文或使用手动授权码，成功仅返回 ok 和 item_ref。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "item_ref": {"type": "string", "description": "目标条目的 item_ref。"},
                     "name": {"type": "string", "minLength": 1, "description": "可选：新的条目标题（去除首尾空白后非空）。"},
                     "alias": {"type": ["string", "null"], "description": "可选：新的别名；传 null 或空字符串表示清空。"},
-                    "category": {"type": ["string", "null"], "description": "可选：目标分类 ID；传 null 或空字符串表示移至未分类。"}
+                    "category": {"type": ["string", "null"], "description": "可选：目标分类 ID；传 null 或空字符串表示移至未分类。"},
+                    "notes": {"type": "string", "minLength": 1, "maxLength": import_spec::MAX_PURPOSE_CHARS, "description": "仅用于已标记条目的非敏感单行用途说明，不可清空；严禁写入凭据正文。"}
                 },
                 "required": ["item_ref"],
                 "additionalProperties": false
@@ -416,6 +417,9 @@ fn run() -> anyhow::Result<()> {
                                 }
                                 "INVALID_REQUEST" if name == import_spec::TOOL => {
                                     "Check the file list, absolute paths and metadata. Never send file contents."
+                                }
+                                "AUTH_INVALID" | "INACCESSIBLE" if name == "update_item_metadata" || name == "save_category" => {
+                                    "Use a trusted client without a grant code. Check metadata organization, exclusions and per-item notes permission on the desktop."
                                 }
                                 "AUTH_INVALID" => {
                                     "Provide a valid temporary auth_code from ProtoOrigin (or set PROTOORIGIN_MCP_TOKEN)."

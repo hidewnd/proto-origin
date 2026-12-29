@@ -1,4 +1,9 @@
-use crate::{ipc, native, sync::SyncService, vault::Restore, Engine};
+use crate::{
+    ipc, native,
+    sync::SyncService,
+    vault::{file_import, Restore},
+    Engine,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -247,6 +252,17 @@ fn background_sync(
         }
     });
 }
+fn lock_active(
+    engine: &Mutex<Engine>,
+    generation: u64,
+) -> Result<std::sync::MutexGuard<'_, Engine>> {
+    let state = guard(engine)?;
+    if !state.is_active_session(generation) {
+        bail!("VAULT_LOCKED");
+    }
+    Ok(state)
+}
+
 fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Value> {
     if action == "battery_status" {
         return native::battery_status();
@@ -264,6 +280,13 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
         } else {
             state.generation
         }
+    };
+    // 每个待读取文件和等待中的 WSL 子进程都服从同一解锁会话。
+    let active = || {
+        runtime
+            .engine
+            .lock()
+            .is_ok_and(|state| state.is_active_session(generation))
     };
     let result = match action {
         "locked_view_ready" => {
@@ -534,6 +557,75 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
             state.record_operation("backup_export");
             json!({"path":path,"exported_at":at})
         }
+        "mcp_decide" => {
+            let scan = {
+                let mut state = guard(&runtime.engine)?;
+                let Engine {
+                    vault, approvals, ..
+                } = &mut *state;
+                approvals.begin_decision(
+                    vault.as_ref().context("VAULT_LOCKED")?,
+                    args,
+                    "desktop",
+                    crate::vault::now(),
+                )?
+            };
+            // WSL 启动和文件读取不能阻塞用户锁库。只在原会话仍有效时接纳本地核对结果。
+            let checked = scan.map(|scan| scan.read(&active)).transpose()?;
+            let mut state = lock_active(&runtime.engine, generation)?;
+            let Engine {
+                vault, approvals, ..
+            } = &mut *state;
+            if let Some(checked) = checked {
+                approvals.finish_scan(
+                    vault.as_ref().context("VAULT_LOCKED")?,
+                    checked,
+                    crate::vault::now(),
+                )?;
+            }
+            approvals.snapshot()
+        }
+        "file_import_preview" => {
+            let title = {
+                let state = guard(&runtime.engine)?;
+                state.vault.as_ref().context("VAULT_LOCKED")?;
+                if state.prefers_english() {
+                    "Choose local credential files"
+                } else {
+                    "选择本地凭据文件"
+                }
+            };
+            let Some(paths) = rfd::FileDialog::new().set_title(title).pick_files() else {
+                return Ok(Value::Null);
+            };
+            let files = file_import::picked(paths)?;
+            let selected = (0..files.len()).collect::<Vec<_>>();
+            let inspection = file_import::Inspection::read(&files, &selected, &active)?;
+            let mut state = lock_active(&runtime.engine, generation)?;
+            state.activity();
+            state
+                .vault
+                .as_mut()
+                .context("VAULT_LOCKED")?
+                .preview_files(files, inspection)?
+        }
+        "file_import" => {
+            let batch = guard(&runtime.engine)?
+                .vault
+                .as_mut()
+                .context("VAULT_LOCKED")?
+                .take_file_import(args)?;
+            let count = batch.selected.len();
+            let bodies = batch.read_selected(&active)?;
+            let mut state = lock_active(&runtime.engine, generation)?;
+            batch.commit(
+                state.vault.as_mut().context("VAULT_LOCKED")?,
+                bodies,
+                crate::vault::now(),
+            )?;
+            state.record_operation("file_import");
+            json!({"count": count})
+        }
         "browser_import_preview" => {
             let browser = match args["browser"].as_str() {
                 Some(name @ ("Edge" | "Chrome" | "Firefox")) => name,
@@ -629,7 +721,8 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
     }
     let wake_sync = match action {
         "save" | "category_save" => result["changed"] == true,
-        "browser_import"
+        "file_import"
+        | "browser_import"
         | "trash"
         | "trash_delete"
         | "trash_empty"
@@ -657,9 +750,19 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
 #[tauri::command]
 async fn dispatch(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     action: String,
     args: Value,
 ) -> std::result::Result<Value, String> {
+    if (action.starts_with("file_import")
+        || matches!(
+            action.as_str(),
+            "save" | "mcp_sync_review_list" | "mcp_sync_review_decide"
+        ))
+        && window.label() != "main"
+    {
+        return Err("INACCESSIBLE".into());
+    }
     if action.starts_with("update_") {
         return crate::updates::dispatch(&app, &action, &args)
             .await
@@ -796,7 +899,7 @@ pub fn run() {
                         .as_deref()
                         .and_then(|path| native::mcp_identity(Some(peer), path));
                     // 两阶段调度：短时持锁完成鉴权与解密，远程 SSH/HTTP 转发在锁外执行避免阻塞桌面界面。
-                    let (plan, instance, phone) = {
+                    let (plan, instance, generation, phone) = {
                         let mut state = guard(&core)?;
                         let was_open = state.vault.is_some();
                         // 信任匹配与权限消费在同一把锁下完成，避免移除后旧身份继续申请。
@@ -834,7 +937,7 @@ pub fn run() {
                                 }
                             }
                         }
-                        (plan, vault.instance.clone(), phone)
+                        (plan, vault.instance.clone(), state.generation, phone)
                     };
                     if let Some((peer, view)) = phone {
                         let (sync, engine, app) =
@@ -856,6 +959,30 @@ pub fn run() {
                             let _ = events.emit("changed", json!({"local": true}));
                             let _ = ipc_wake.try_send(());
                             Ok(val)
+                        }
+                        crate::grants::AccessPlan::Import(job) => {
+                            let bodies = job.read(&|| {
+                                core.lock()
+                                    .is_ok_and(|state| state.is_active_session(generation))
+                            });
+                            let mut state = guard(&core)?;
+                            if state.needs_lock() {
+                                state.lock()?;
+                            }
+                            let Engine {
+                                approvals, vault, ..
+                            } = &mut *state;
+                            let vault = vault
+                                .as_mut()
+                                .filter(|v| v.instance == instance)
+                                .context("VAULT_LOCKED")?;
+                            let receipt =
+                                job.finish(approvals, vault, bodies, crate::vault::now())?;
+                            state.record_operation(tool);
+                            drop(state);
+                            let _ = events.emit("changed", json!({"local":true}));
+                            let _ = ipc_wake.try_send(());
+                            Ok(receipt)
                         }
                         crate::grants::AccessPlan::Forward {
                             grant_id,

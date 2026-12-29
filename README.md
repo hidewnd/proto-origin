@@ -105,6 +105,14 @@ Closing the main window keeps ProtoOrigin running in the background:
    - Idle lock triggers after **5 minutes** by default (configurable in **Local Settings**). Copied fields are cleared after **30 seconds** by default unless another item was copied afterward.
    - When locked, use **More Options** to switch among `Local Vault 1, 2…`, create/restore/join a vault, or switch languages. Once unlocked, use the bottom-left sidebar status to lock or click **Switch Vault** to pick another vault.
 
+### Import local credentials
+
+Choose **Import → Import local credentials** to add up to 16 non-empty UTF-8 text files (up to 256 KiB each). Adjust names, types, categories, or purpose notes, create new categories inline, click **Review changes**, select the files to keep, and confirm. Originals are never modified or deleted.
+
+- Links and control characters (other than tabs and line breaks) are rejected. **SSH public key** accepts a single-line OpenSSH Ed25519, RSA, or ECDSA key, strips the comment, and stores it in the non-secret public key field.
+- On Windows, local fixed drives and explicit WSL paths (`\\wsl$\<distro>\...` or `\\wsl.localhost\<distro>\...`) on the distribution's Linux root filesystem are supported (requires Python 3). Use Windows drive paths for files under `/mnt/c`.
+- Content matches are unchecked by default (check to save a separate copy). Rename items that clash with same-type titles or SSH key references. Items matching active or paused grants must be recategorized, unchecked, or resolved by revoking those grants first.
+
 ### Trash & Operation Log
 
 - **Trash**: Right-click an item in Trash to **Restore Item** or **Permanently Remove**, or use **Empty Trash** at the top for the current vault. Default retention is **30 days** (set `1–3650` days or `0` to keep indefinitely in **Local Settings**). Permanent deletions sync across devices; previously exported backups remain unaffected.
@@ -159,10 +167,12 @@ Open **MCP Authorization → Integration Config** and select a tab: **Cursor**, 
 
 - Discover and read with `list_authorized_items` and `read_fields`; use `get_approval_status` to check pending on-demand requests. Use `forward_http` and `forward_ssh` for isolated forwarding.
 - Enable **Allow trusted clients to organize metadata** to create or rename categories with `save_category` and update an item's title, alias or category with `update_item_metadata`. This is off by default and does not use a manual grant. Pass `null` to move an item to Uncategorized. Writes return only a success receipt and the affected ID.
-- **Local file import** is off by default. Enable on-demand access and **Allow trusted clients to request local file imports**. While the vault is unlocked, a trusted client can call `import_local_files` without a grant code. Confirm the exact paths on this desktop for every batch. Locking cancels approval.
-  - In `files`, provide an absolute local `path`, a `kind` (`rsa`, `token`, `recovery` or `note`) and a `name`. You can add an existing category ID in `category` and a non-sensitive `purpose` for the new item. Never send file contents.
-  - Each batch accepts up to 16 non-empty UTF-8 text files of up to 256 KiB each. Links are rejected. Tabs and line breaks are preserved. Other control characters are rejected.
-  - Originals are preserved. Repeated files within a batch and matching type/title pairs return `duplicate`. New items return `imported` and `item_ref`. If a file fails validation or an active or paused local grant would gain access, no new items are saved. Check grants on other synced devices separately. Disable imports and save the policy before downgrading.
+- **Non-sensitive note editing** (off by default) requires both metadata organization and **Allow editing marked non-sensitive notes**, plus per-item opt-in under **Additional information**. Trusted clients may set or replace single-line `notes` (up to 300 characters) without clearing them or gaining read access. Opt-in stays local and resets after manual edits, remote changes, or backup restores.
+- **MCP file import** (off by default) requires on-demand access and **Allow trusted clients to request local file imports**. Trusted clients call `import_local_files` without a grant code while unlocked. Review paths on this desktop for each batch; unchecked paths are never read, phones cannot approve, and locking cancels the request.
+  - Each item in `files` requires an absolute `path`, `kind` (`rsa`, `ssh_public_key`, `token`, `recovery`, or `note`), and `name`, with optional existing `category` ID and non-sensitive `purpose`. Never send file contents.
+  - Clean batches approve in one step; conflicts enter a second review where you can rename, recategorize, or skip files. Only the desktop sees content matches and affected grants. Poll the same `approval_id` and resubmit once after approval.
+  - Results preserve input order: `imported` (with `item_ref`), `duplicate`, or `skipped`, without contents, hashes, existing IDs, or grant details.
+- Under **MCP Authorization → Sync review**, newly synced items from other devices stay hidden from matching existing auth codes (including paused, forwarding, and metadata-only codes) until you explicitly allow or keep them excluded per item/code pair. Newly issued codes cover matching items already in the vault. Update every receiving desktop; before downgrading, revoke affected codes and disable note editing and file imports.
 - With organization enabled and categories visible, an approved, unfiltered `list_authorized_items` request from a trusted client without a grant code includes all visible categories, even empty ones. A manual grant can filter by an explicitly authorized category ID without revealing the category field.
 - MCP moves respect exclusions and cannot extend active or paused manual grants on this device. Updated receivers flag incoming moves that would extend their own grants as sync conflicts. Keep the local category or revoke the affected grant before accepting the move. Update every device for this protection.
 - If a server references an SSH key by name or alias, switch its key reference to the item ID shown in the key details before renaming the key. This also resolves ambiguous names.

@@ -22,8 +22,11 @@ use crate::vault::{
 
 pub(crate) mod clients;
 pub(crate) mod demand;
-mod import_spec;
+use crate::vault::import_spec;
+pub(crate) mod sync_review;
 use import_spec::TOOL as IMPORT_LOCAL_FILES;
+pub(crate) use sync_review::RecordChanges;
+use sync_review::SyncHold;
 
 const VALID_GRANT_MINUTES: &[i64] = &[0, 5, 10, 60, 180, 1440];
 const MCP_POLICY_META_KEY: &str = "mcp_policy";
@@ -68,6 +71,9 @@ struct Grant {
     /// 可选分类过滤（空数组表示全部分类）。
     #[serde(default)]
     categories: Vec<String>,
+    // 只随本机授权体加密保存。缺少限制仍须检查原有类型、分类和字段范围。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sync_holds: BTreeMap<String, SyncHold>,
     /// 授权用途备注（方便用户识别与吊销）。
     #[serde(default)]
     label: Option<String>,
@@ -96,6 +102,23 @@ impl Grant {
         }
     }
 
+    fn is_live(&self, now: i64) -> bool {
+        matches!(self.status(now), "active" | "paused")
+    }
+
+    fn access_summary(
+        &self,
+        id: &str,
+        fields: Vec<(String, bool)>,
+        now: i64,
+        isolated: bool,
+    ) -> Value {
+        json!({
+            "grant_id":id, "label":self.label, "status":self.status(now), "expires_at":self.expires_at,
+            "mode":self.mode, "isolated":isolated || self.mode == GrantMode::Forward,"fields":fields
+        })
+    }
+
     fn require_active(&self, now: i64) -> Result<()> {
         match self.status(now) {
             "active" => Ok(()),
@@ -110,6 +133,7 @@ pub enum AccessPlan {
     Ready(Value),
     // 只在实际写入后触发桌面刷新。对外回执不暴露原值是否相同。
     Changed(Value),
+    Import(demand::ImportJob),
     Forward {
         grant_id: String,
         tool: &'static str,
@@ -309,6 +333,7 @@ pub fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value> {
                 scope: legacy_scope,
                 type_scope,
                 categories,
+                sync_holds: BTreeMap::new(),
                 label,
                 mode,
                 token: Some(token.clone()),
@@ -336,15 +361,8 @@ pub fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value> {
             }))
         }
         "mcp_list" => {
-            let mut statement = v
-                .conn
-                .prepare("SELECT id,body FROM grants ORDER BY rowid")?;
-            let rows = statement
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             let mut values = Vec::new();
-            for row in rows {
-                let (id, body) = row?;
-                let g: Grant = serde_json::from_slice(&v.unseal(&format!("grant/{id}"), &body)?)?;
+            for (id, g) in load_grants(&v.conn, &v.key, &v.id)? {
                 let status = g.status(now);
                 values.push(json!({
                     "id": id,
@@ -383,13 +401,7 @@ pub fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value> {
             } else {
                 g.paused = action == "mcp_pause";
             }
-            v.conn.execute(
-                "UPDATE grants SET body=?2 WHERE id=?1",
-                params![
-                    id,
-                    v.seal(&format!("grant/{id}"), &serde_json::to_vec(&g)?)?
-                ],
-            )?;
+            store_grant(&v.conn, &v.key, &v.id, id, &g)?;
             Ok(Value::Null)
         }
         "mcp_delete" => {
@@ -409,18 +421,9 @@ pub fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value> {
             Ok(Value::Null)
         }
         "mcp_prune" => {
-            let rows = {
-                let mut stmt = v.conn.prepare("SELECT id,body FROM grants")?;
-                let list = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                list
-            };
             let mut removed = 0usize;
-            for (id, body) in rows {
-                let g: Grant = serde_json::from_slice(&v.unseal(&format!("grant/{id}"), &body)?)?;
-                let active = matches!(g.status(now), "active" | "paused");
-                if !active {
+            for (id, g) in load_grants(&v.conn, &v.key, &v.id)? {
+                if !g.is_live(now) {
                     v.conn.execute("DELETE FROM grants WHERE id=?1", [&id])?;
                     removed += 1;
                 }
@@ -516,7 +519,7 @@ pub(crate) fn forward_outcome(result: &Result<Value>) -> &'static str {
 }
 
 // 旧服务器的“关联密钥说明”可能实际存放内嵌私钥，敏感性须和 SSH 解析规则一致。
-fn secret_field(item: &Item, field: &crate::vault::Field) -> bool {
+pub(crate) fn secret_field(item: &Item, field: &crate::vault::Field) -> bool {
     let key = item.canonical_field_key(field).unwrap_or(&field.id);
     field.mode == "secret"
         || is_secret_type_field_key(item.template_id(), key)
@@ -530,6 +533,14 @@ fn secret_field(item: &Item, field: &crate::vault::Field) -> bool {
 
 /// 解析某条目在当前授权下允许的字段列表：返回 Vec<(对外字段名, 是否密文)>。
 fn authorized_fields_for_item(g: &Grant, item: &Item) -> Option<Vec<(String, bool)>> {
+    if g.sync_holds.contains_key(&item.id) {
+        return None;
+    }
+    matching_fields_for_item(g, item)
+}
+
+// 导入、移类和首次同步的影响检查必须使用原始签发范围，不受现有排除决定影响。
+fn matching_fields_for_item(g: &Grant, item: &Item) -> Option<Vec<(String, bool)>> {
     if let Some(policy) = &g.demand {
         return policy.fields(item);
     }
@@ -598,33 +609,57 @@ pub(crate) fn category_move_expands_grants(
     if moved.trashed || moved.category.as_deref() == from {
         return Ok(false);
     }
-    any_live_grant(conn, key, vault_id, now, |grant| {
-        !grant.type_scope.is_empty()
+    Ok(load_grants(conn, key, vault_id)?.iter().any(|(_, grant)| {
+        grant.is_live(now)
+            && !grant.type_scope.is_empty()
             && !category_matches(&grant.categories, from)
-            && authorized_fields_for_item(grant, moved).is_some()
-    })
+            && matching_fields_for_item(grant, moved).is_some()
+    }))
 }
 
-// 按批扫描一次授权码，暂停中的授权恢复后仍然有效，也要纳入范围判断。
-fn any_live_grant(
+fn store_grant(
     conn: &Connection,
     key: &[u8; 32],
     vault_id: &str,
-    now: i64,
-    matches: impl Fn(&Grant) -> bool,
-) -> Result<bool> {
-    let mut statement = conn.prepare("SELECT id,body FROM grants")?;
-    let mut rows = statement.query([])?;
+    id: &str,
+    grant: &Grant,
+) -> Result<()> {
+    let bytes = Zeroizing::new(serde_json::to_vec(grant)?);
+    let body = seal_with(key, vault_id, &format!("grant/{id}"), &bytes)?;
+    anyhow::ensure!(
+        conn.execute("UPDATE grants SET body=?2 WHERE id=?1", params![id, body])? == 1,
+        "INACCESSIBLE"
+    );
+    Ok(())
+}
+
+fn load_grants(conn: &Connection, key: &[u8; 32], vault_id: &str) -> Result<Vec<(String, Grant)>> {
+    let mut stmt = conn.prepare("SELECT id,body FROM grants ORDER BY rowid")?;
+    let mut rows = stmt.query([])?;
+    let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let body: String = row.get(1)?;
-        let grant: Grant =
-            serde_json::from_slice(&unseal_with(key, vault_id, &format!("grant/{id}"), &body)?)?;
-        if matches!(grant.status(now), "active" | "paused") && matches(&grant) {
-            return Ok(true);
+        let bytes = unseal_with(key, vault_id, &format!("grant/{id}"), &body)?;
+        result.push((id, serde_json::from_slice(&bytes)?));
+    }
+    Ok(result)
+}
+
+// 每批只解密一次授权表。仅将命中项的用途和字段摘要交给桌面，不能返回授权码。
+pub(crate) fn import_impacts(v: &Vault, items: &[Item], now: i64) -> Result<Vec<Vec<Value>>> {
+    let mut impacts = vec![Vec::new(); items.len()];
+    let isolated = load_policy(v)?.forward.enabled;
+    for (id, grant) in load_grants(&v.conn, &v.key, &v.id)? {
+        if grant.is_live(now) {
+            for (item, list) in items.iter().zip(&mut impacts) {
+                if let Some(fields) = matching_fields_for_item(&grant, item) {
+                    list.push(grant.access_summary(&id, fields, now, isolated));
+                }
+            }
         }
     }
-    Ok(false)
+    Ok(impacts)
 }
 
 fn category_matches(allowed: &[String], item_category: Option<&str>) -> bool {
@@ -633,7 +668,7 @@ fn category_matches(allowed: &[String], item_category: Option<&str>) -> bool {
     }
     match item_category {
         Some(cat) => allowed.iter().any(|c| c == cat),
-        None => allowed.iter().any(|c| c == "uncategorized"),
+        None => allowed.iter().any(|c| c == crate::vault::UNCATEGORIZED_ID),
     }
 }
 
@@ -690,6 +725,7 @@ pub fn access(v: &mut Vault, token: &str, tool: &str, args: &Value, now: i64) ->
     let plan = prepare_access(v, token, tool, args, now, &PathBuf::new(), None)?;
     match plan {
         AccessPlan::Ready(val) | AccessPlan::Changed(val) => Ok(val),
+        AccessPlan::Import(_) => bail!("INACCESSIBLE"),
         AccessPlan::Forward {
             grant_id,
             tool,
@@ -1063,13 +1099,7 @@ fn execute_granted(
             return Ok((plan, detail));
         }
         g.last_used = Some(now);
-        v.conn.execute(
-            "UPDATE grants SET body=?2 WHERE id=?1",
-            params![
-                id,
-                v.seal(&format!("grant/{id}"), &serde_json::to_vec(&g)?)?
-            ],
-        )?;
+        store_grant(&v.conn, &v.key, &v.id, &id, &g)?;
         Ok((plan, detail))
     })();
 
@@ -1085,6 +1115,7 @@ fn execute_granted(
             );
             Ok(plan)
         }
+        Ok((AccessPlan::Import(_), _)) => bail!("INACCESSIBLE"),
         Ok((forward_plan @ AccessPlan::Forward { .. }, _)) => {
             // 转发任务的审计在远程执行完成后写入最终结果（ok / timeout / failed）。
             Ok(forward_plan)
@@ -1543,36 +1574,6 @@ fn prepare_http<'a>(
             secrets,
         }),
     })
-}
-
-pub fn remove_item(
-    tx: &Transaction<'_>,
-    key: &[u8; 32],
-    vault_id: &str,
-    item_id: &str,
-) -> Result<()> {
-    // 兼容清理旧版按条目 ID 签发的授权；新版按类型授权会在每次请求时动态检查条目状态。
-    let rows = {
-        let mut statement = tx.prepare("SELECT id,body FROM grants")?;
-        let values = statement
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        values
-    };
-    for (id, body) in rows {
-        let context = format!("grant/{id}");
-        let mut g: Grant = serde_json::from_slice(&unseal_with(key, vault_id, &context, &body)?)?;
-        if g.scope.remove(item_id).is_some() {
-            tx.execute(
-                "UPDATE grants SET body=?2 WHERE id=?1",
-                params![
-                    id,
-                    seal_with(key, vault_id, &context, &serde_json::to_vec(&g)?)?
-                ],
-            )?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2159,3 +2160,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "grants/sync_review_tests.rs"]
+mod sync_review_tests;

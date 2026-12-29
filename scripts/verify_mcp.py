@@ -119,6 +119,7 @@ def main():
             assert set(batch["properties"]) == {"files", "approval_id"} and not batch["additionalProperties"]
             entry = batch["properties"]["files"]["items"]
             assert set(entry["properties"]) == {"path", "kind", "name", "category", "purpose"}
+            assert set(entry["properties"]["kind"]["enum"]) == {"rsa", "ssh_public_key", "note", "recovery", "token"}
             assert set(entry["required"]) == {"path", "kind", "name"} and not entry["additionalProperties"]
             task_schema = tool_schemas["run_task"]
             assert task_schema["required"] == ["goal", "steps"]
@@ -133,6 +134,8 @@ def main():
                 assert schema["additionalProperties"] is False
                 assert "auth_code" not in schema["properties"]
             assert "on_demand" in tool_schemas["list_authorized_items"]["properties"]["scope"]["enum"]
+            notes = tool_schemas["update_item_metadata"]["properties"]["notes"]
+            assert notes["type"] == "string" and notes["minLength"] == 1 and notes["maxLength"] == 300
             result = rpc("tools/call", {"name": "list_authorized_items", "arguments": {}})["result"]
             assert not result["isError"]
             assert json.loads(result["content"][0]["text"])["items"][0]["item_ref"] == "test-item"
@@ -271,6 +274,7 @@ def main():
             for name, args, expected in (
                 ("save_category", {"name": "Fixture category"}, {"ok": True, "id": "test-category"}),
                 ("update_item_metadata", {"item_ref": "test-item", "category": None}, {"ok": True, "item_ref": "test-item"}),
+                ("update_item_metadata", {"item_ref": "test-item", "notes": "fixture purpose"}, {"ok": True, "item_ref": "test-item"}),
                 ("import_local_files", batch_call["arguments"], {"results": [
                     {"status": "imported", "item_ref": "test-item"}, {"status": "duplicate"},
                 ]}),

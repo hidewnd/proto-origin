@@ -277,7 +277,7 @@ pub fn show_locked_view(_window: &tauri::WebviewWindow) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub(crate) fn system_ssh_path() -> Result<std::path::PathBuf> {
+pub(crate) fn system_directory() -> Result<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -288,11 +288,9 @@ pub(crate) fn system_ssh_path() -> Result<std::path::PathBuf> {
     if n == 0 || n >= buffer.len() {
         bail!("FORWARD_FAILED");
     }
-    Ok(
-        std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]))
-            .join("OpenSSH")
-            .join("ssh.exe"),
-    )
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+        &buffer[..n],
+    )))
 }
 
 // 只信任系统报告的 IPC 对端、实际可执行文件与这次启动的 SSH 父进程。

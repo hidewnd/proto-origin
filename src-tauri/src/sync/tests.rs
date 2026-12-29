@@ -544,3 +544,64 @@ fn vault_sealed_sync_identity_roundtrip_and_aad_isolation() -> Result<()> {
     assert!(read_identity_from_vault(&other).is_err());
     Ok(())
 }
+
+#[test]
+fn first_snapshot_and_adopted_conflicts_protect_only_new_items() -> Result<()> {
+    use crate::grants::{self, sync_review};
+    let root = tempfile::tempdir()?;
+    let mut a = Vault::prepare("source-fixture-password")?.finish(root.path())?;
+    let mut b = Vault::join(
+        &root.path().join("receiver"),
+        a.pair_material()?,
+        "receiver-fixture-password",
+    )?;
+    let mut record = |name: &str| -> Result<RemoteRecord> {
+        let saved = a.command(
+            "save",
+            &json!({"item":{"kind":"token","name":name,
+            "fields":[{"id":"token","label":"Token","mode":"secret","value":"fixture"}]}}),
+        )?;
+        let id = saved["id"].as_str().unwrap();
+        Ok(RemoteRecord {
+            id: id.into(),
+            body: a.item_record(id)?.1,
+            version: 1,
+            source: "peer".into(),
+        })
+    };
+    let existing = record("before")?;
+    b.apply_remote(std::slice::from_ref(&existing), "before")?;
+    grants::command(
+        &mut b,
+        "mcp_issue",
+        &json!({"type_scope":{"token":["name"]},"minutes":0}),
+    )?;
+    let added = record("new")?;
+    let snapshot = BTreeMap::from([(existing.id.clone(), existing), (added.id.clone(), added)]);
+    let list = |v: &Vault| sync_review::list(v, 1, &json!({}));
+    SyncService::apply_snapshot(&mut b, snapshot.clone(), Default::default(), "scan")?;
+    let first = list(&b)?;
+    assert_eq!(first["pending"], 1);
+    assert_eq!(first["rows"][0]["name"], "new");
+    sync_review::decide(
+        &b,
+        1,
+        &json!({"decision":"allow","reviews":[first["rows"][0]["review_id"]]}),
+    )?;
+    SyncService::apply_snapshot(&mut b, snapshot, Default::default(), "replay")?;
+    let conflict = record("adopted")?;
+    b.conn.execute(
+        "INSERT INTO conflicts(id,body,version,source) VALUES(?1,?2,1,'peer')",
+        params![conflict.id, conflict.body],
+    )?;
+    assert_eq!(list(&b)?["pending"], 0);
+    conflicts::command(
+        &mut b,
+        "conflict_resolve",
+        &json!({"id":conflict.id,"choice":"remote"}),
+    )?;
+    let adopted = list(&b)?;
+    assert_eq!(adopted["pending"], 1);
+    assert_eq!(adopted["rows"][0]["name"], "adopted");
+    Ok(())
+}

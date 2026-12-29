@@ -3819,3 +3819,42 @@ body.approval-window {
     white-space: normal;
   }
 }
+
+.sync-review-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0;
+}
+.sync-review-controls[hidden], .sync-review-controls button[hidden] { display: none; }
+.sync-review-controls > span { margin-right: auto; }
+.sync-review-controls button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--panel);
+}
+.sync-review-entry {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  cursor: pointer;
+}
+.sync-review-entry small {
+  display: block;
+  color: var(--muted);
+  margin-top: 5px;
+  line-height: 1.5;
+}
+.sync-review-entry small.error { color: var(--danger); }
+.sync-review-entry code, .sync-review-summary code { color: var(--muted); }
+.sync-review-entry, .sync-review-summary { overflow-wrap: anywhere; }
+.sync-review-footer {
+  position: sticky;
+  bottom: 0;
+  background: var(--panel);
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}

@@ -229,13 +229,30 @@ pub(super) fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value
         None
     };
     let tx = v.conn.transaction()?;
+    let mut grants = crate::grants::RecordChanges::default();
+    if chosen.as_ref().is_none_or(|next| {
+        next["type"] == "deleted"
+            || l.as_ref()
+                .is_some_and(|old| old["data"]["notes"] != next["data"]["notes"])
+    }) {
+        vault::clear_notes_permission(&tx, id)?;
+    }
     // 解决冲突替换该记录所有未确认编辑，新操作以远端当前版本为基础。
     tx.execute("DELETE FROM pending WHERE record_id=?1", [id])?;
     if let Some(body) = body {
-        if chosen.as_ref().is_some_and(|r| {
-            r["type"] == "deleted" || (r["type"] == "item" && r["data"]["trashed"] == true)
-        }) {
-            crate::grants::remove_item(&tx, &v.key, &v.id, id)?;
+        if let Some(mut record) = chosen {
+            if record["type"] == "deleted" {
+                grants.deleted.insert(id.into());
+            } else if record["type"] == "item" {
+                if record["data"]["trashed"] == true {
+                    grants.trashed.insert(id.into());
+                }
+                if l.is_none() {
+                    grants
+                        .added
+                        .insert(id.into(), serde_json::from_value(record["data"].take())?);
+                }
+            }
         }
         tx.execute("INSERT INTO records(id,body,version) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body,version=excluded.version",params![id,body,version])?;
         if choice != "remote" {
@@ -245,9 +262,10 @@ pub(super) fn command(v: &mut Vault, action: &str, args: &Value) -> Result<Value
             )?;
         }
     } else {
-        crate::grants::remove_item(&tx, &v.key, &v.id, id)?;
+        grants.deleted.insert(id.into());
         tx.execute("DELETE FROM records WHERE id=?1", [id])?;
     }
+    grants.apply(&tx, &v.key, &v.id)?;
     tx.execute("DELETE FROM conflicts WHERE id=?1", [id])?;
     tx.commit()?;
     Ok(Value::Null)

@@ -467,7 +467,9 @@ fn system_ssh() -> Result<Command> {
     #[cfg(target_os = "macos")]
     let program = Path::new("/usr/bin/ssh");
     #[cfg(windows)]
-    let program = crate::native::system_ssh_path()?;
+    let program = crate::native::system_directory()?
+        .join("OpenSSH")
+        .join("ssh.exe");
     Ok(Command::new(program))
 }
 

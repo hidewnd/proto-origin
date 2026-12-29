@@ -2858,6 +2858,19 @@ body.dark .item.active {
   grid-column: 1 / -1;
 }
 
+.extra-fields .note-permission {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  line-height: 1.5;
+}
+.note-permission small {
+  display: block;
+  color: var(--muted);
+  margin-top: 3px;
+}
+
 .hide-key-hints .key-hint {
   display: none;
 }
@@ -4633,4 +4646,81 @@ label.vault-delete-confirm input[type="checkbox"] {
   input[type="checkbox"]:not(.ef-switch):checked::after {
     animation: none !important;
   }
+}
+
+/* 文件导入和 MCP 复核共用。原生选择框能在小尺寸审批窗口中独立展开。 */
+.file-dialog { width: min(760px, 94vw); }
+.file-dialog .dialog-body > p { margin-top: 0; }
+[data-file-review] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  font-size: 13px;
+}
+.file-sync, .file-count, .file-entry {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.file-sync {
+  margin: 0 0 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--soft);
+  font-size: 12px;
+}
+.file-count {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.file-count span, .file-entry small { color: var(--muted); }
+.file-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 14px;
+}
+.file-entry:has([data-pick]:checked) { border-color: var(--accent); }
+.file-path {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 9px;
+}
+.file-path input, [data-read-file] { flex: none; }
+.file-path code { min-width: 0; font-size: 12px; color: var(--ink); }
+.file-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+.file-inputs label {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.file-inputs label[hidden] { display: none; }
+.file-inputs :is(select, input, strong) {
+  min-width: 0;
+  width: 100%;
+  color: var(--ink);
+  font-size: 13px;
+}
+.file-inputs strong { margin-top: 7px; }
+.file-purpose, .file-new { grid-column: 1 / -1; }
+.file-problem {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+.file-grant { padding-left: 9px; border-left: 2px solid var(--danger); }
+@media (max-width: 580px) {
+  .file-inputs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .file-inputs label:first-child { grid-column: 1 / -1; }
 }

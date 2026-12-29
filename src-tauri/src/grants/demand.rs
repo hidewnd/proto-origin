@@ -4,7 +4,11 @@ use anyhow::{ensure, Context};
 use std::sync::Arc;
 
 mod import;
+use crate::vault::{file_import, NotesAccess, UNCATEGORIZED_ID};
+pub use import::ImportJob;
 mod task;
+
+const CLAIM_GRACE_SECONDS: i64 = 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -13,6 +17,8 @@ pub struct Policy {
     pub ask_metadata: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub allow_organize: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub allow_notes: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub allow_import: bool,
     pub supplement: bool,
@@ -43,6 +49,7 @@ impl Default for Policy {
             enabled: false,
             ask_metadata: false,
             allow_organize: false,
+            allow_notes: false,
             allow_import: false,
             supplement: false,
             restore_after_unlock: false,
@@ -228,7 +235,7 @@ impl Permit {
 // 后续复核和执行依赖前次确认的文件身份、手机或限时权限。
 #[derive(Default)]
 struct Approval {
-    files: Vec<import::Stamp>,
+    import: Option<Box<file_import::Batch>>,
     permit: Option<String>,
     phone: Option<String>,
 }
@@ -248,9 +255,29 @@ struct Request {
 impl Request {
     // 离开待审批状态后只保留领取凭据和操作摘要，立即释放路径、命令等预览信息。
     fn finish_review(&mut self, state: State) {
+        if state != State::Approved {
+            self.approved.import = None;
+        }
         self.state = state;
         self.view = Value::Null;
         self.details = Value::Null;
+    }
+
+    fn approve(&mut self, v: &Vault, id: &str, device: &str, scope: &str, minutes: u64, now: i64) {
+        if device != "desktop" {
+            self.approved.phone = Some(device.into());
+        }
+        self.pending_phone = None;
+        self.finish_review(State::Approved);
+        // 接近申请期限才批准时，为异步重提预留一次领取时间。
+        self.expires = now + CLAIM_GRACE_SECONDS;
+        audit(
+            v,
+            id,
+            &self.operation,
+            "approved",
+            &format!("{device} · {scope} · {minutes}m"),
+        );
     }
 
     // 先核对客户端、完整参数和目标版本，再一次性消费审批。执行失败也不能重放。
@@ -450,6 +477,19 @@ impl Session {
 
     // 桌面和手机均在持有 Engine 锁时进入这里。只有 Waiting 可以产生一次决定。
     pub fn decide(&mut self, v: &Vault, args: &Value, device: &str, now: i64) -> Result<()> {
+        if let Some(scan) = self.begin_decision(v, args, device, now)? {
+            self.finish_scan(v, scan.read(&|| !crate::native::screen_locked())?, now)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin_decision(
+        &mut self,
+        v: &Vault,
+        args: &Value,
+        device: &str,
+        now: i64,
+    ) -> Result<Option<import::Scan>> {
         self.prune(now);
         let id = args["id"].as_str().context("INVALID_REQUEST")?;
         let r = self.requests.get_mut(id).context("APPROVAL_EXPIRED")?;
@@ -495,7 +535,7 @@ impl Session {
             {
                 other.finish_review(State::Denied);
             }
-            return Ok(());
+            return Ok(None);
         }
         let minutes = args["minutes"].as_u64().context("INVALID_DURATION")?;
         ensure!(
@@ -507,13 +547,11 @@ impl Session {
                 device == "desktop" && policy.allow_import && minutes == 0,
                 "INACCESSIBLE"
             );
-            // 路径无法核实时终止本批，避免桌面报错后调用方仍在等待同一次批准。
-            let Ok(files) = import::confirm(&r.details) else {
-                r.finish_review(State::Cancelled);
-                audit(v, id, &r.operation, "inaccessible", device);
-                bail!("INACCESSIBLE");
-            };
-            r.approved.files = files;
+            let batch = r.approved.import.as_mut().context("INACCESSIBLE")?;
+            if batch.inspection.is_none() {
+                return Ok(Some(import::Scan::new(id, batch, args)?));
+            }
+            batch.select(args)?;
         }
         let scope = if minutes == 0 {
             "once"
@@ -535,21 +573,8 @@ impl Session {
                 device: device.into(),
             });
         }
-        if device != "desktop" {
-            r.approved.phone = Some(device.into());
-        }
-        r.pending_phone = None;
-        r.finish_review(State::Approved);
-        // 接近申请期限才批准时，为异步重提预留一次领取时间。
-        r.expires = now + 60;
-        audit(
-            v,
-            id,
-            &r.operation,
-            "approved",
-            &format!("{device} · {scope} · {minutes}m"),
-        );
-        Ok(())
+        r.approve(v, id, device, scope, minutes, now);
+        Ok(None)
     }
 
     fn status(&mut self, source: &Source, id: &str, cancel: bool, now: i64) -> Result<AccessPlan> {
@@ -938,7 +963,6 @@ impl Session {
             );
         }
         let mut policy = load_policy(v)?;
-        let p = &policy.on_demand;
         let expand = match args.get("scope") {
             None => false,
             Some(x) if x == "on_demand" && tool == "list_authorized_items" => true,
@@ -975,8 +999,19 @@ impl Session {
         let mut manual = String::new();
         let mut manual_expires = None;
         let mut manual_forward = None;
-        if !token.trim().is_empty() {
+        let grant = if token.trim().is_empty() {
+            None
+        } else {
             let grant = active_grant(v, token, tool, now)?;
+            // 本次调用的补充申请、扩大检索与任务定位均须继承该码的限制，不能污染全局策略。
+            policy
+                .on_demand
+                .exclude_items
+                .extend(grant.1.sync_holds.keys().cloned());
+            Some(grant)
+        };
+        let p = &policy.on_demand;
+        if let Some(grant) = grant {
             manual = grant.0.clone();
             manual_expires = grant.1.expires_at;
             let isolated = grant.1.mode == GrantMode::Forward;
@@ -1052,7 +1087,7 @@ impl Session {
         }
         // 文件导入只接受本批的桌面决定，不构造通用授权，也不查找可复用的限时许可。
         if tool == IMPORT_LOCAL_FILES {
-            let (mut preview, files) = import::preview(v, p, &call).inspect_err(|e| {
+            let (mut preview, original) = import::preview(v, p, &call).inspect_err(|e| {
                 record_audit(
                     &v.conn,
                     now,
@@ -1063,19 +1098,17 @@ impl Session {
                 )
             })?;
             let Some(id) = approval else {
-                return self.request(v, p, preview, None, Approval::default(), now);
+                let approved = Approval {
+                    import: Some(Box::new(original)),
+                    ..Default::default()
+                };
+                return self.request(v, p, preview, None, approved, now);
             };
             let approved = previous
                 .context("APPROVAL_EXPIRED")?
                 .claim(&mut preview.op)?;
-            // 文件系统和存储错误可能含有路径，只向调用方返回固定错误码。
-            let (outcome, result) = match import::execute(v, files, &approved.files, now) {
-                Ok(plan) => ("ok", Ok(plan)),
-                Err(e) if e.to_string() == "VAULT_LOCKED" => ("locked", Err(e)),
-                Err(_) => ("inaccessible", Err(anyhow!("INACCESSIBLE"))),
-            };
-            audit(v, &id, &preview.op, outcome, "desktop");
-            return result;
+            let batch = approved.import.context("INACCESSIBLE")?;
+            return Ok(AccessPlan::Import(ImportJob { id, batch }));
         }
         let manual_only = manual_forward.is_some();
         let (grant, mut preview, prepared) = if let Some(manual_plan) = manual_forward {
@@ -1300,7 +1333,7 @@ impl Session {
                     .context("INVALID_REQUEST")?;
                 let name = raw_name.trim();
                 ensure!(
-                    !name.is_empty() && name.chars().count() <= 100,
+                    !name.is_empty() && name.chars().count() <= import_spec::MAX_NAME_CHARS,
                     "INVALID_REQUEST"
                 );
                 let id = match map.get("id") {
@@ -1310,7 +1343,7 @@ impl Session {
                         if trimmed.is_empty() {
                             None
                         } else {
-                            ensure!(trimmed != "uncategorized", "INVALID_REQUEST");
+                            ensure!(trimmed != UNCATEGORIZED_ID, "INVALID_REQUEST");
                             Some(trimmed)
                         }
                     }
@@ -1330,6 +1363,13 @@ impl Session {
                 Ok(AccessPlan::Changed(receipt))
             }
             "update_item_metadata" => {
+                ensure!(
+                    map.keys().all(|key| matches!(
+                        key.as_str(),
+                        "item_ref" | "name" | "alias" | "category" | "notes"
+                    )),
+                    "INVALID_REQUEST"
+                );
                 let item_ref = map
                     .get("item_ref")
                     .and_then(Value::as_str)
@@ -1339,7 +1379,19 @@ impl Session {
                 let has_name = map.contains_key("name");
                 let has_alias = map.contains_key("alias");
                 let has_category = map.contains_key("category");
-                ensure!(has_name || has_alias || has_category, "INVALID_REQUEST");
+                let notes = map
+                    .get("notes")
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .filter(|s| file_import::visible(s, import_spec::MAX_PURPOSE_CHARS))
+                            .context("INVALID_REQUEST")
+                    })
+                    .transpose()?;
+                ensure!(
+                    has_name || has_alias || has_category || notes.is_some(),
+                    "INVALID_REQUEST"
+                );
                 for field in ["name", "alias", "category"] {
                     ensure!(
                         !map.contains_key(field) || !p.hidden.contains(field),
@@ -1352,6 +1404,14 @@ impl Session {
                     "INACCESSIBLE"
                 );
                 let mut item = previous.clone();
+                if let Some(notes) = notes {
+                    // 允许维护非敏感用途不授予读取权限，隐藏字段仍由查询策略独立控制。
+                    ensure!(
+                        p.allow_notes && v.notes_editable(&previous)?,
+                        "INACCESSIBLE"
+                    );
+                    item.notes = Some(notes.to_owned());
+                }
                 if has_name {
                     let name = map
                         .get("name")
@@ -1376,13 +1436,13 @@ impl Session {
                         Some(Value::Null) => None,
                         Some(Value::String(s)) => {
                             let id = s.trim();
-                            (!id.is_empty() && id != "uncategorized").then_some(id)
+                            (!id.is_empty() && id != UNCATEGORIZED_ID).then_some(id)
                         }
                         _ => bail!("INVALID_REQUEST"),
                     };
                     ensure!(
                         !p.exclude_categories
-                            .contains(category.unwrap_or("uncategorized")),
+                            .contains(category.unwrap_or(UNCATEGORIZED_ID)),
                         "INACCESSIBLE"
                     );
                     if let Some(id) = category {
@@ -1402,7 +1462,12 @@ impl Session {
                     );
                 }
                 let receipt = json!({"ok":true,"item_ref":item.id});
-                if !v.save_item_record(item, Some(&previous))? {
+                let notes_access = if notes.is_some() {
+                    NotesAccess::Set(true)
+                } else {
+                    NotesAccess::Preserve
+                };
+                if !v.save_item_record(item, Some(&previous), notes_access)? {
                     return Ok(AccessPlan::Ready(receipt));
                 }
                 self.invalidate_item(item_ref);
