@@ -1,6 +1,8 @@
 use super::*;
 use std::io::Read;
 
+const MAX_CSV_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(zeroize::ZeroizeOnDrop)]
 struct BrowserLogin {
     name: String,
@@ -57,17 +59,17 @@ fn csv_record(input: &mut &str) -> Result<Zeroizing<Vec<String>>> {
 
 impl BrowserImport {
     pub(crate) fn read(path: &Path) -> Result<Self> {
-        const MAX_BYTES: u64 = 16 * 1024 * 1024;
-        let mut text = Zeroizing::new(String::new());
+        let mut bytes = Zeroizing::new(Vec::new());
         fs::File::open(path)
             .context("IMPORT_CSV_READ")?
-            .take(MAX_BYTES + 1)
-            .read_to_string(&mut text)
+            .take(MAX_CSV_BYTES + 1)
+            .read_to_end(&mut bytes)
             .context("IMPORT_CSV_READ")?;
-        if text.len() as u64 > MAX_BYTES {
+        // 先判断字节上限，避免截断的多字节字符让合法导出文件被误报为编码错误。
+        if bytes.len() as u64 > MAX_CSV_BYTES {
             bail!("IMPORT_CSV_LIMIT");
         }
-        Self::parse(&text)
+        Self::parse(std::str::from_utf8(&bytes).context("IMPORT_CSV_READ")?)
     }
 
     fn parse(text: &str) -> Result<Self> {

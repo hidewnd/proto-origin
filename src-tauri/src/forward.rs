@@ -249,13 +249,13 @@ struct TempSecretFile {
 }
 
 impl TempSecretFile {
-    fn create(root: &Path, prefix: &str, content: &[u8]) -> Result<Self> {
+    fn create(root: &Path, content: &[u8]) -> Result<Self> {
         let dir = root.join("tmp");
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
         builder.recursive(true).create(&dir)?;
-        let path = dir.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        let path = dir.join(format!("po-ssh-key-{}", uuid::Uuid::new_v4()));
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -465,12 +465,9 @@ fn percent_encode_simple(raw: &str) -> String {
 
 fn system_ssh() -> Result<Command> {
     #[cfg(target_os = "macos")]
-    let program = Path::new("/usr/bin/ssh");
+    return Ok(Command::new("/usr/bin/ssh"));
     #[cfg(windows)]
-    let program = crate::native::system_directory()?
-        .join("OpenSSH")
-        .join("ssh.exe");
-    Ok(Command::new(program))
+    crate::native::system_command(r"OpenSSH\ssh.exe").map_err(|_| anyhow!("FORWARD_FAILED"))
 }
 
 pub fn execute(job: ForwardJob) -> Result<Value> {
@@ -501,7 +498,8 @@ fn execute_ssh(job: SshJob, mut cmd: Command, deadline: Instant) -> Result<(Valu
     } else {
         None
     };
-    let known_hosts = login_info.root.join("ssh_known_hosts");
+    // OpenSSH 会在配置路径里展开 %h、环境变量等。数据目录只交给系统，不拼进 SSH 选项。
+    cmd.current_dir(&login_info.root);
     // 私钥和密码均只用于校验过主机密钥的连接。不读本机别名、代理和复用配置。
     cmd.stdin(if sudo.is_some() {
         Stdio::piped()
@@ -529,10 +527,7 @@ fn execute_ssh(job: SshJob, mut cmd: Command, deadline: Instant) -> Result<(Valu
         "-o",
         "StrictHostKeyChecking=yes",
         "-o",
-        &format!(
-            "UserKnownHostsFile=\"{}\" ~/.ssh/known_hosts",
-            known_hosts.display()
-        ),
+        "UserKnownHostsFile=ssh_known_hosts ~/.ssh/known_hosts",
     ]);
     let mut key_file = None;
     let login_secret = if let Some(private_key) = &login_info.private_key {
@@ -540,8 +535,9 @@ fn execute_ssh(job: SshJob, mut cmd: Command, deadline: Instant) -> Result<(Valu
         if !key_bytes.ends_with(b"\n") {
             key_bytes.push(b'\n');
         }
-        let temp_key = TempSecretFile::create(&login_info.root, "po-ssh-key", &key_bytes)?;
-        cmd.arg("-i").arg(&temp_key.path).args([
+        let temp_key = TempSecretFile::create(&login_info.root, &key_bytes)?;
+        let identity_file = temp_key.path.strip_prefix(&login_info.root)?;
+        cmd.arg("-i").arg(identity_file).args([
             "-o",
             "IdentitiesOnly=yes",
             "-o",
@@ -1201,6 +1197,41 @@ mod tests {
             assert_eq!(redacted.len(), prefix.len());
             assert_eq!(redacted, prefix);
         }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the optional Windows OpenSSH client; uses offline config output only"]
+    fn openssh_keeps_portable_paths_literal() -> Result<()> {
+        let root = tempfile::Builder::new()
+            .prefix("本机 100% [QA] ")
+            .tempdir()?;
+        let session = Arc::new(());
+        let login = Arc::new(SshLogin {
+            host: "qa.invalid".into(),
+            port: 22,
+            username: None,
+            password: None,
+            private_key: Some(Zeroizing::new("configuration-only fixture".into())),
+            passphrase: None,
+            root: root.path().to_owned(),
+            askpass_bin: None,
+            target_summary: "qa.invalid".into(),
+            secrets: vec![],
+        });
+        let mut job = SshJob::new(login, None, &json!({"command":"pwd"}), 5)?;
+        job.access.session = Arc::downgrade(&session);
+        // -G 只解析客户端选项，不发起连接。文件只用于确认临时路径能被找到并清理。
+        let mut ssh = system_ssh()?;
+        ssh.arg("-G");
+        let (result, success) = execute_ssh(job, ssh, Instant::now() + Duration::from_secs(5))?;
+        assert!(success, "{}", result["stderr"]);
+        let config = result["stdout"].as_str().unwrap();
+        assert!(config.contains("userknownhostsfile ssh_known_hosts "));
+        assert!(config.contains(r"identityfile tmp\po-ssh-key-"));
+        assert_eq!(result["stderr"], "");
+        assert!(fs::read_dir(root.path().join("tmp"))?.next().is_none());
         Ok(())
     }
 

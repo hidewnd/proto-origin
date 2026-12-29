@@ -30,7 +30,7 @@ scenarios = ["replace", "rollback"]
 if os.name == "nt":
     scenarios.append("bridge-in-use")
 for scenario in scenarios:
-    with tempfile.TemporaryDirectory(prefix="ProtoOrigin 中文 空格 ") as temporary:
+    with tempfile.TemporaryDirectory(prefix="ProtoOrigin 中文 空格 [x64] ") as temporary:
         root = Path(temporary)
         staging = root / ".protoorigin-update-test"
         staging.mkdir()

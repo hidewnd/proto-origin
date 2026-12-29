@@ -40,7 +40,8 @@ pub(crate) fn prepare(root: &Path) -> Result<()> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let legacy = PathBuf::from(local).join("com.protoorigin.desktop");
         if legacy.exists() && !root.exists() {
-            let socket = crate::ipc::socket_path(&legacy)?;
+            // 旧版用原始 LOCALAPPDATA 路径命名，仍按旧规则检测运行中的实例。
+            let socket = crate::ipc::pipe_name(&legacy);
             // 旧版仍运行时可能继续写入原目录，必须先退出，避免产生两份分叉的数据。
             match fs::OpenOptions::new().read(true).write(true).open(socket) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

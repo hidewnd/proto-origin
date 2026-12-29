@@ -31,8 +31,6 @@ fn unpack(bytes: &[u8], destination: &Path) -> Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn install(bytes: &[u8]) -> Result<()> {
-    use std::{os::windows::process::CommandExt, process::Command};
-
     let executable = std::env::current_exe()?;
     ensure!(
         executable.file_name().and_then(|name| name.to_str()) == Some(EXECUTABLES[0]),
@@ -51,9 +49,7 @@ pub(crate) fn install(bytes: &[u8]) -> Result<()> {
         staging.path().join("install.ps1"),
         format!("\u{feff}{}", include_str!("update_portable.ps1")),
     )?;
-    let powershell = Path::new(&std::env::var_os("SystemRoot").context("缺少 Windows 系统目录")?)
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let mut helper = Command::new(powershell)
+    let mut helper = crate::native::system_command(r"WindowsPowerShell\v1.0\powershell.exe")?
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -68,7 +64,6 @@ pub(crate) fn install(bytes: &[u8]) -> Result<()> {
         .arg("-ParentProcessId")
         .arg(std::process::id().to_string())
         .current_dir(directory)
-        .creation_flags(0x08000000)
         .spawn()
         .context("无法启动便携版更新程序")?;
     let started = std::time::Instant::now();

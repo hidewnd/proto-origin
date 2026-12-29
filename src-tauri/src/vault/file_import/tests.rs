@@ -159,6 +159,50 @@ fn desktop_stale_plans_paths_and_new_permissions_fail_closed() -> Result<()> {
 }
 
 #[test]
+fn windows_text_exports_detect_uppercase_extensions_and_utf8_bom() -> Result<()> {
+    let (_root, mut v, first, second) = fixtures()?;
+    let public = first.with_file_name("办公 设备.PuB");
+    let certificate = second.with_file_name("站点 证书.PEM");
+    let key = ssh_key::PublicKey::new(ssh_key::public::Ed25519PublicKey([23; 32]).into(), "")
+        .to_openssh()
+        .unwrap();
+    let cert = include_str!("../../../certs/development-ca.pem");
+    fs::write(&public, format!("\u{feff}{key} fixture-comment\r\n"))?;
+    let original = format!("\u{feff}{cert}");
+    fs::write(&certificate, &original)?;
+    fs::write(&first, "\u{feff}正文\r\n")?;
+    let view = preview(&mut v, &[&public, &certificate, &first])?;
+    assert_eq!(view["files"][0]["kind"], "ssh_public_key");
+    assert_eq!(view["files"][1]["kind"], "certificate");
+    let result = commit(&mut v, &view, &[0, 1, 2])?;
+    let items = &result["results"];
+    assert_eq!(
+        v.field(items[0]["item_ref"].as_str().unwrap(), "public_key")?,
+        Some(key)
+    );
+    let item = v.item(items[1]["item_ref"].as_str().unwrap())?;
+    assert_eq!(
+        item.find_field_by_key("certificate")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some(original.as_str())
+    );
+    assert_eq!(
+        v.field(items[2]["item_ref"].as_str().unwrap(), "body")?
+            .as_deref(),
+        Some("\u{feff}正文\r\n")
+    );
+    fs::write(
+        &certificate,
+        format!("\u{feff}{cert}\n-----BEGIN PRIVATE KEY-----"),
+    )?;
+    let unsafe_pem = preview(&mut v, &[&certificate])?;
+    assert_eq!(unsafe_pem["files"][0]["kind"], "note");
+    Ok(())
+}
+
+#[test]
 fn public_key_requires_a_valid_single_key_and_drops_comments() -> Result<()> {
     let (_root, mut v, first, _second) = fixtures()?;
     let path = first.with_extension("pub");

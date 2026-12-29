@@ -32,6 +32,12 @@ pub(super) fn preview(v: &Vault, p: &Policy, call: &AccessCall<'_>) -> Result<(P
         .iter()
         .map(Entry::from_request)
         .collect::<Result<Vec<_>>>()?;
+    #[cfg(windows)]
+    let mut entries = entries;
+    #[cfg(windows)]
+    for entry in &mut entries {
+        entry.bind_local_root(&p.import_roots)?;
+    }
     p.check_import(&entries)?;
     let synced = v.is_sync_bound()?;
     let categories = if entries.iter().any(|entry| entry.category.is_some()) {
@@ -44,6 +50,10 @@ pub(super) fn preview(v: &Vault, p: &Policy, call: &AccessCall<'_>) -> Result<(P
     };
     let mut details = json!({"kind":"import","files":files,"synced":synced});
     for (index, entry) in entries.iter().enumerate() {
+        #[cfg(windows)]
+        if entry.path != files[index]["path"] {
+            details["files"][index]["path"] = json!(entry.path);
+        }
         if let Some(id) = &entry.category {
             let name = categories.get(id).context("INACCESSIBLE")?;
             details["files"][index]["category_name"] = json!(name);

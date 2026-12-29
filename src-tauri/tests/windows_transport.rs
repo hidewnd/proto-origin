@@ -8,11 +8,122 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::Duration,
 };
+
+#[test]
+fn portable_aliases_reach_the_same_pipe_without_merging_distinct_folders() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let data = root.path().join("客户端 QA");
+    let other = root.path().join("客户端 QA 副本");
+    std::fs::create_dir(&data)?;
+    std::fs::create_dir(&other)?;
+    let path = ipc::socket_path(&data)?;
+    assert_ne!(path, ipc::socket_path(&other)?);
+    let _server = ipc::serve(path.clone(), |_, _, _| Ok(json!("ok")))?;
+    for alias in [data.canonicalize()?, root.path().join("客户端 qa")] {
+        let client_path = ipc::socket_path(&alias)?;
+        assert_eq!(client_path, path);
+        assert_eq!(
+            ipc::request(&client_path, "", "status", &Value::Null)?,
+            "ok"
+        );
+        assert!(ipc::serve(client_path, |_, _, _| Ok(Value::Null)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_forward_does_not_block_another_client() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = ipc::socket_path(root.path())?;
+    let (started, entered) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let paused = Mutex::new(paused);
+    let _server = ipc::serve(path.clone(), move |_, tool, _| {
+        if tool == "forward_http" {
+            started.send(())?;
+            paused
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))?;
+        }
+        Ok(json!(tool))
+    })?;
+    let other = path.clone();
+    let forward = thread::spawn(move || ipc::request(&other, "", "forward_http", &Value::Null));
+    entered.recv_timeout(Duration::from_secs(2))?;
+    let (send, receive) = mpsc::channel();
+    let query = thread::spawn(move || {
+        let _ = send.send(ipc::request(&path, "", "get_approval_status", &Value::Null));
+    });
+    // 先记录是否及时收到响应，再释放阻塞的请求，失败时也要回收这两个客户端。
+    let answer = receive.recv_timeout(Duration::from_secs(2));
+    resume.send(())?;
+    assert_eq!(forward.join().unwrap()?, "forward_http");
+    query.join().unwrap();
+    assert_eq!(answer??, "get_approval_status");
+    Ok(())
+}
+
+#[test]
+fn concurrent_clients_receive_complete_responses_after_early_disconnects() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = ipc::socket_path(root.path())?;
+    let _server = ipc::serve(path.clone(), |_, _, args| Ok(args.clone()))?;
+    // 宿主可能在连接后、发送第一帧前就退出。后续响应跨越管道缓冲区，不能截断或串给其他请求。
+    for _ in 0..3 {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+    }
+    thread::scope(|scope| {
+        let clients: Vec<_> = (0..12)
+            .map(|id| {
+                let path = &path;
+                scope.spawn(move || -> Result<()> {
+                    let data = json!({"id":id, "text":"并发传输".repeat(8192)});
+                    assert_eq!(ipc::request(path, "", "echo", &data)?, data);
+                    Ok(())
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap()?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn stopping_server_does_not_wait_for_client_to_close() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = ipc::socket_path(root.path())?;
+    let server = ipc::serve(path.clone(), |_, _, _| Ok(json!("ready")))?;
+    let mut client = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    writeln!(client, "{}", json!({"token":"","tool":"status","args":{}}))?;
+    let mut line = String::new();
+    BufReader::new(&client).read_line(&mut line)?;
+    assert_eq!(serde_json::from_str::<Value>(&line)?["ok"], "ready");
+    let (done, stopped) = mpsc::channel();
+    let shutdown = thread::spawn(move || {
+        drop(server);
+        done.send(()).unwrap();
+    });
+    let result = stopped.recv_timeout(Duration::from_secs(2));
+    drop(client);
+    shutdown.join().unwrap();
+    result?;
+    let _restarted = ipc::serve(path, |_, _, _| Ok(Value::Null))?;
+    Ok(())
+}
 
 #[test]
 fn bridge_observes_revocation_and_releases_pipe_on_exit() -> Result<()> {

@@ -51,6 +51,22 @@ pub(crate) fn publish(source: &std::path::Path, target: &std::path::Path) -> Res
 }
 
 #[cfg(windows)]
+pub(crate) fn win32_path(path: &std::path::Path) -> std::borrow::Cow<'_, std::path::Path> {
+    use std::{borrow::Cow, path::Path};
+    // canonicalize 的盘符和 UNC 前缀不同，卷 GUID 等设备路径不能直接去掉前缀。
+    let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return Cow::Borrowed(path);
+    };
+    if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        return Cow::Owned(PathBuf::from(format!(r"\\{unc}")));
+    }
+    if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+        return Cow::Borrowed(Path::new(rest));
+    }
+    Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
 pub(crate) fn wide(path: &std::path::Path) -> Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
     let mut name: Vec<_> = path.as_os_str().encode_wide().collect();

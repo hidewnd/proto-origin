@@ -63,6 +63,35 @@ impl Entry {
         Ok(entry)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn bind_local_root(&mut self, roots: &BTreeSet<String>) -> Result<()> {
+        use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+        // 仅修正本地盘已授权目录的拼写。展示和打开都使用授权时的路径，
+        // 防止在区分大小写的 NTFS 目录中把同名的另一目录纳入授权。
+        if self.path.starts_with(r"\\") || within_roots(&self.path, roots) {
+            return Ok(());
+        }
+        let mut path: Vec<_> = self.path.encode_utf16().collect();
+        for root in roots {
+            let approved: Vec<_> = root.encode_utf16().collect();
+            let len = approved.len();
+            if path.get(len) != Some(&u16::from(b'\\')) {
+                continue;
+            }
+            // 分隔符保证前缀完整。两段均按 UTF-16 码元计数，避免按 UTF-8 字节截断目录名。
+            let equal = unsafe {
+                CompareStringOrdinal(path.as_ptr(), len as i32, approved.as_ptr(), len as i32, 1)
+            };
+            ensure!(equal != 0, "INACCESSIBLE");
+            if equal == CSTR_EQUAL {
+                path[..len].copy_from_slice(&approved);
+                self.path = String::from_utf16(&path)?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn draft(&self, category: Option<String>) -> Result<Item> {
         let (kind, _) = self.kind.destination();
         template_by_id(kind).context("INVALID_REQUEST")?.draft(
@@ -97,6 +126,8 @@ pub(crate) fn valid_purpose(s: &str) -> bool {
 // 公钥字段是非密文字段。只接受单个受支持的 OpenSSH 公钥，丢弃可能含私人信息的注释。
 fn public_key(text: &str) -> Option<String> {
     use ssh_key::public::KeyData;
+    // Windows 文本编辑器可能写入 UTF-8 BOM。只在解析结构化内容时跳过一个文件头。
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let line = text.trim_end_matches(['\n', '\r']);
     if (!line.starts_with("ssh-") && !line.starts_with("ecdsa-")) || line.contains(['\n', '\r']) {
         return None;
@@ -116,6 +147,7 @@ fn public_key(text: &str) -> Option<String> {
 // 这里只解析 X.509 结构，导入不会建立信任，也不要求证书仍在有效期内。
 fn valid_certificate_chain(text: &str) -> bool {
     use rustls::{pki_types::CertificateDer, server::ParsedCertificate};
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines().filter(|line| !line.is_empty());
     let mut found = false;
     while let Some(header) = lines.next() {
@@ -599,12 +631,12 @@ pub(crate) fn inspect_picked(
             .file_name()
             .and_then(|s| s.to_str())
             .context("IMPORT_PATH")?;
-        let kind = match name {
+        let kind = match name.to_ascii_lowercase().as_str() {
             "id_rsa" | "id_ed25519" | "id_ecdsa" => Kind::Rsa,
-            _ if name.ends_with(".pub") => Kind::SshPublicKey,
-            _ if name.ends_with(".crt") || name.ends_with(".cer") => Kind::Certificate,
+            lower if lower.ends_with(".pub") => Kind::SshPublicKey,
+            lower if lower.ends_with(".crt") || lower.ends_with(".cer") => Kind::Certificate,
             // .pem 也可能是私钥，只有确认为纯证书才默认选中公开字段。
-            _ if name.ends_with(".pem") && sample.as_ref().is_ok_and(|s| s.is_certificate) => {
+            lower if lower.ends_with(".pem") && sample.as_ref().is_ok_and(|s| s.is_certificate) => {
                 Kind::Certificate
             }
             _ => Kind::Note,

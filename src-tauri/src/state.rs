@@ -455,13 +455,12 @@ impl Engine {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        Ok(conn
-            .query_row(
-                "SELECT value FROM meta WHERE key='hello_binding'",
-                [],
-                |r| r.get(0),
-            )
-            .context("HELLO_INVALID_BINDING")?)
+        conn.query_row(
+            "SELECT value FROM meta WHERE key='hello_binding'",
+            [],
+            |r| r.get(0),
+        )
+        .context("HELLO_INVALID_BINDING")
     }
 
     #[cfg(any(windows, test))]
@@ -550,7 +549,7 @@ impl Engine {
         Ok(Value::Null)
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn configure_touch_id(
         engine: &std::sync::Mutex<Engine>,
         args: &Value,

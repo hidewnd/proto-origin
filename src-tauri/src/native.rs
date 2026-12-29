@@ -2,6 +2,8 @@ use anyhow::{bail, Result};
 use reqwest::{blocking::Client, redirect::Policy, Certificate};
 use std::{ffi::c_void, time::Duration};
 
+pub(crate) const APPROVAL_MIN_SIZE: tauri::LogicalSize<f64> = tauri::LogicalSize::new(460.0, 320.0);
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -22,25 +24,128 @@ pub(crate) fn main_window_is_foreground(main: &tauri::WebviewWindow) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn clear_popup_return_app() {}
 #[cfg(not(target_os = "macos"))]
-fn clamp_popup_logical_size(
-    popup: &tauri::WebviewWindow,
-    width: f64,
-    height: f64,
-) -> (f64, f64, Option<tauri::Monitor>) {
-    let monitor = popup
-        .cursor_position()
-        .ok()
-        .and_then(|pos| popup.monitor_from_point(pos.x, pos.y).ok().flatten())
-        .or_else(|| popup.current_monitor().ok().flatten());
-    if let Some(m) = monitor.as_ref() {
-        let scale = m.scale_factor();
-        let size = m.size().to_logical::<f64>(scale);
-        let max_w = (size.width - 48.0).max(460.0);
-        let max_h = (size.height - 80.0).max(320.0);
-        (width.clamp(460.0, max_w), height.clamp(260.0, max_h), monitor)
-    } else {
-        (width.max(460.0), height.max(260.0), None)
+fn popup_bounds(
+    requested: tauri::LogicalSize<f64>,
+    work: &tauri::PhysicalRect<i32, u32>,
+    scale: f64,
+) -> tauri::PhysicalRect<i32, u32> {
+    // 以目标屏幕的工作区和 DPI 计算物理坐标，避免跨屏时按旧窗口的缩放比例再次换算。
+    let available = work.size.to_logical::<f64>(scale);
+    let width = requested
+        .width
+        .min(available.width - 48.0)
+        .max(APPROVAL_MIN_SIZE.width);
+    let height = requested
+        .height
+        .min(available.height - 80.0)
+        .max(APPROVAL_MIN_SIZE.height);
+    let size = tauri::LogicalSize::new(width, height).to_physical::<u32>(scale);
+    let x = work.position.x + (work.size.width.saturating_sub(size.width) / 2) as i32;
+    let y = work.position.y
+        + (f64::from(work.size.height.saturating_sub(size.height)) * 0.44).round() as i32;
+    tauri::PhysicalRect {
+        position: tauri::PhysicalPosition::new(x, y),
+        size,
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fit_inner_size(
+    inner: tauri::PhysicalSize<u32>,
+    outer: tauri::PhysicalSize<u32>,
+    work: tauri::PhysicalSize<u32>,
+) -> tauri::PhysicalSize<u32> {
+    tauri::PhysicalSize::new(
+        inner
+            .width
+            .saturating_sub(outer.width.saturating_sub(work.width))
+            .max(1),
+        inner
+            .height
+            .saturating_sub(outer.height.saturating_sub(work.height))
+            .max(1),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fit_window_position(
+    work: &tauri::PhysicalRect<i32, u32>,
+    position: tauri::PhysicalPosition<i32>,
+    outer: tauri::PhysicalSize<u32>,
+) -> tauri::PhysicalPosition<i32> {
+    let left = work.position.x;
+    let top = work.position.y;
+    tauri::PhysicalPosition::new(
+        position.x.clamp(
+            left,
+            left + work.size.width.saturating_sub(outer.width) as i32,
+        ),
+        position.y.clamp(
+            top,
+            top + work.size.height.saturating_sub(outer.height) as i32,
+        ),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn fit_window(
+    window: &tauri::WebviewWindow,
+    monitor: &tauri::Monitor,
+    minimum: tauri::LogicalSize<f64>,
+) -> Result<()> {
+    let work = monitor.work_area();
+    let outer = window.outer_size()?;
+    if outer.width > work.size.width || outer.height > work.size.height {
+        // 创建时系统仍会执行最小尺寸限制。仅在外框超出工作区时按实际标题栏和边框缩小。
+        let size = fit_inner_size(window.inner_size()?, outer, work.size);
+        let logical = size.to_logical::<f64>(monitor.scale_factor());
+        window.set_min_size(Some(tauri::LogicalSize::new(
+            minimum.width.min(logical.width),
+            minimum.height.min(logical.height),
+        )))?;
+        window.set_size(size)?;
+    }
+    // 展开后只修正越界部分，保留用户在当前屏幕上选择的位置。
+    let position = window.outer_position()?;
+    let fitted = fit_window_position(work, position, outer);
+    if position != fitted {
+        window.set_position(fitted)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn layout_popup(
+    popup: &tauri::WebviewWindow,
+    requested: tauri::LogicalSize<f64>,
+    reposition: bool,
+) -> Result<()> {
+    // 展开已显示的审批时沿用窗口所在屏幕，鼠标可能已经移到别处。
+    let mut monitor = if reposition {
+        popup
+            .cursor_position()
+            .ok()
+            .and_then(|pos| popup.monitor_from_point(pos.x, pos.y).ok().flatten())
+    } else {
+        None
+    };
+    if monitor.is_none() {
+        monitor = popup.current_monitor()?;
+    }
+    if let Some(monitor) = monitor {
+        let bounds = popup_bounds(requested, monitor.work_area(), monitor.scale_factor());
+        if reposition {
+            popup.set_position(bounds.position)?;
+        }
+        popup.set_size(bounds.size)?;
+        fit_window(popup, &monitor, APPROVAL_MIN_SIZE)?;
+    } else {
+        popup.set_size(requested)?;
+        if reposition {
+            popup.center()?;
+        }
+    }
+    Ok(())
 }
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn present_popup_window(
@@ -50,21 +155,11 @@ pub(crate) fn present_popup_window(
     height: f64,
     reposition: bool,
 ) -> Result<()> {
-    let (w, h, monitor) = clamp_popup_logical_size(popup, width, height);
-    let was_visible = popup.is_visible().unwrap_or(false);
-    popup.set_size(tauri::LogicalSize::new(w, h))?;
-    if reposition || !was_visible {
-        if let Some(m) = monitor {
-            let scale = m.scale_factor();
-            let origin = m.position().to_logical::<f64>(scale);
-            let size = m.size().to_logical::<f64>(scale);
-            let x = origin.x + (size.width - w) * 0.5;
-            let y = origin.y + (size.height - h) * 0.44;
-            let _ = popup.set_position(tauri::LogicalPosition::new(x, y));
-        } else {
-            let _ = popup.center();
-        }
-    }
+    layout_popup(
+        popup,
+        tauri::LogicalSize::new(width, height),
+        reposition || !popup.is_visible()?,
+    )?;
     popup.set_always_on_top(true)?;
     popup.unminimize()?;
     popup.show()?;
@@ -77,12 +172,10 @@ pub(crate) fn resize_popup_window(
     width: f64,
     height: f64,
 ) -> Result<()> {
-    if !popup.is_visible().unwrap_or(false) {
+    if !popup.is_visible()? {
         return Ok(());
     }
-    let (w, h, _) = clamp_popup_logical_size(popup, width, height);
-    popup.set_size(tauri::LogicalSize::new(w, h))?;
-    Ok(())
+    layout_popup(popup, tauri::LogicalSize::new(width, height), false)
 }
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn hide_popup_window(
@@ -99,23 +192,11 @@ pub(crate) fn touch_id_available() -> bool {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn touch_id_embed_stop() {}
 #[cfg(all(not(target_os = "macos"), test))]
-pub(crate) fn touch_id_secret_set(
-    _root: &std::path::Path,
-    _instance: &str,
-    _key: &[u8; 32],
-) -> Result<()> {
-    Ok(())
-}
-#[cfg(all(not(target_os = "macos"), test))]
 pub(crate) fn touch_id_secret_get(
     _root: &std::path::Path,
     _instance: &str,
 ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
     Ok(None)
-}
-#[cfg(all(not(target_os = "macos"), test))]
-pub(crate) fn touch_id_secret_delete(_root: &std::path::Path, _instance: &str) -> Result<()> {
-    Ok(())
 }
 #[cfg(windows)]
 mod windows;
@@ -277,8 +358,9 @@ pub fn show_locked_view(_window: &tauri::WebviewWindow) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub(crate) fn system_directory() -> Result<std::path::PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
+pub(crate) fn system_command(program: &str) -> Result<std::process::Command> {
+    use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
     #[link(name = "kernel32")]
     extern "system" {
         fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
@@ -286,11 +368,13 @@ pub(crate) fn system_directory() -> Result<std::path::PathBuf> {
     let mut buffer = vec![0u16; 32768];
     let n = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
     if n == 0 || n >= buffer.len() {
-        bail!("FORWARD_FAILED");
+        bail!("缺少 Windows 系统目录");
     }
-    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(
-        &buffer[..n],
-    )))
+    // 系统工具均从系统目录启动，避免依赖 PATH 或给桌面用户弹出控制台窗口。
+    let directory = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
+    let mut command = std::process::Command::new(directory.join(program));
+    command.creation_flags(CREATE_NO_WINDOW);
+    Ok(command)
 }
 
 // 只信任系统报告的 IPC 对端、实际可执行文件与这次启动的 SSH 父进程。
@@ -309,7 +393,7 @@ pub(crate) fn askpass_child(peer: u32, ssh: u32, helper: &std::path::Path) -> bo
         extern "C" {
             fn po_askpass_child(peer: u32, ssh: u32, path: *const u16) -> bool;
         }
-        crate::paths::wide(helper)
+        crate::paths::wide(&crate::paths::win32_path(helper))
             .is_ok_and(|path| unsafe { po_askpass_child(peer, ssh, path.as_ptr()) })
     }
 }
@@ -370,7 +454,7 @@ pub(crate) fn mcp_identity(
                 fingerprint: *mut u8,
             ) -> bool;
         }
-        let path = crate::paths::wide(path).ok()?;
+        let path = crate::paths::wide(&crate::paths::win32_path(path)).ok()?;
         let (mut exe, mut publisher, mut fingerprint) = (vec![0; 32768], [0; 256], [0; 32]);
         if !unsafe {
             po_mcp_identity(
@@ -399,11 +483,10 @@ pub(crate) fn mcp_identity(
             return None;
         }
     }
-    let path = exe.to_str()?;
     #[cfg(windows)]
-    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let exe = crate::paths::win32_path(&exe);
     Some(Identity {
-        path: path.to_owned(),
+        path: exe.to_str()?.to_owned(),
         identifier,
         signer,
     })

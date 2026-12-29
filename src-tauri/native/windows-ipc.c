@@ -15,7 +15,7 @@ static DWORD current_user(void *buffer, DWORD capacity) {
     return error;
 }
 
-DWORD po_create_pipe(const WCHAR *path, HANDLE *pipe) {
+DWORD po_create_pipes(const WCHAR *path, HANDLE *pipes, DWORD count) {
     union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } token;
     DWORD error = current_user(&token, sizeof(token));
     if (error) return error;
@@ -33,11 +33,19 @@ DWORD po_create_pipe(const WCHAR *path, HANDLE *pipe) {
     if (InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) &&
         SetSecurityDescriptorOwner(&descriptor, token.user.User.Sid, FALSE) &&
         SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE)) {
-        // 保留首个实例句柄直到服务退出，阻止重复桌面进程接管同一端点。
-        *pipe = CreateNamedPipeW(path, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1, 65536, 65536, 0, &attributes);
-        if (*pipe == INVALID_HANDLE_VALUE) error = GetLastError();
+        // 只有首个实例抢占端点，后续连接使用相同的当前用户 ACL 和实例上限。
+        for (DWORD i = 0; i < count; ++i) {
+            DWORD flags = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+            if (i == 0) flags |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+            pipes[i] = CreateNamedPipeW(path, flags,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                count, 65536, 65536, 0, &attributes);
+            if (pipes[i] == INVALID_HANDLE_VALUE) {
+                error = GetLastError();
+                while (i > 0) CloseHandle(pipes[--i]);
+                break;
+            }
+        }
     } else {
         error = GetLastError();
     }
@@ -79,7 +87,6 @@ static bool parent_image(DWORD peer, DWORD stdio_owner, const WCHAR *bridge, WCH
     if (!process) return 0;
     BOOL ok = QueryFullProcessImageNameW(process, 0, path, &size);
     CloseHandle(process);
-    if (!wcsncmp(bridge, L"\\\\?\\", 4)) bridge += 4;
     if (!ok || _wcsicmp(path, bridge)) return 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;

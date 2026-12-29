@@ -54,7 +54,14 @@ fn unreadable_or_oversized_exports_fail_without_truncating_records() -> Result<(
     fs::write(&file, b"url,username,password\nsite,account,\xff")?;
     let error = BrowserImport::read(&file).err().expect("invalid UTF-8");
     assert_eq!(error.to_string(), "IMPORT_CSV_READ");
-    fs::File::create(&file)?.set_len(16 * 1024 * 1024 + 1)?;
+    fs::File::create(&file)?.set_len(MAX_CSV_BYTES + 1)?;
+    let error = BrowserImport::read(&file).err().expect("oversized CSV");
+    assert_eq!(error.to_string(), "IMPORT_CSV_LIMIT");
+    // 大小上限落在中文字符中间时，文件本身仍是合法的 UTF-8。
+    let mut text = b"url,username,password\r\nsite,user,".to_vec();
+    text.resize(MAX_CSV_BYTES as usize, b'a');
+    text.extend_from_slice("中".as_bytes());
+    fs::write(&file, text)?;
     let error = BrowserImport::read(&file).err().expect("oversized CSV");
     assert_eq!(error.to_string(), "IMPORT_CSV_LIMIT");
     let mut csv = format!("url,username,password\n{}", "site,user,qa\n".repeat(10_000));

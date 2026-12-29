@@ -39,29 +39,24 @@ pub(super) fn read(
     expected: Option<&Stamp>,
     active: &dyn Fn() -> bool,
 ) -> std::result::Result<(Stamp, Zeroizing<String>), ReadError> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let system_dir = crate::native::system_directory().map_err(|_| ReadError::Wsl)?;
-    let mut command = Command::new(system_dir.join("wsl.exe"));
-    command
-        .creation_flags(CREATE_NO_WINDOW)
-        .env_remove("WSLENV")
-        .args([
-            "--distribution",
-            distribution,
-            "--cd",
-            "/",
-            "--exec",
-            "/usr/bin/python3",
-        ]);
+    let mut command = crate::native::system_command("wsl.exe").map_err(|_| ReadError::Wsl)?;
+    command.env_remove("WSLENV").args([
+        "--distribution",
+        distribution,
+        "--cd",
+        "/",
+        "--exec",
+        "/usr/bin/python3",
+    ]);
     let path = format!("/{}", relative.replace('\\', "/"));
-    run(command, distribution, &path, expected, active).map_err(|_| {
+    let data = run(command, distribution, &path, expected, active).map_err(|_| {
         if active() {
             ReadError::Wsl
         } else {
             ReadError::Locked
         }
-    })
+    })?;
+    decode(distribution, &data)
 }
 
 fn run(
@@ -70,7 +65,7 @@ fn run(
     path: &str,
     expected: Option<&Stamp>,
     active: &dyn Fn() -> bool,
-) -> Result<(Stamp, Zeroizing<String>)> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let expected = match expected {
         None => "-".to_owned(),
         Some(Stamp::Wsl {
@@ -114,19 +109,28 @@ fn run(
         std::thread::sleep(LOCK_CHECK_INTERVAL);
     }
     ensure!(child.wait()?.success(), "IMPORT_WSL");
-    let data = reader.join().map_err(|_| anyhow!("IMPORT_WSL"))??;
-    ensure!(
-        data.len() > IDENTITY_BYTES && data.len() <= IDENTITY_BYTES + MAX_BYTES as usize,
-        "IMPORT_WSL"
-    );
-    let identity = data[..IDENTITY_BYTES].try_into()?;
-    let size = u64::from_be_bytes(data[SIZE_OFFSET..SIZE_OFFSET + 8].try_into()?);
-    ensure!(size == (data.len() - IDENTITY_BYTES) as u64, "IMPORT_WSL");
-    let body = std::str::from_utf8(&data[IDENTITY_BYTES..]).context("IMPORT_TEXT")?;
+    Ok(reader.join().map_err(|_| anyhow!("IMPORT_WSL"))??)
+}
+
+fn decode(
+    distribution: &str,
+    data: &[u8],
+) -> std::result::Result<(Stamp, Zeroizing<String>), ReadError> {
+    let (identity, body) = data
+        .split_first_chunk::<IDENTITY_BYTES>()
+        .ok_or(ReadError::Wsl)?;
+    let size = u64::from_be_bytes(identity[SIZE_OFFSET..SIZE_OFFSET + 8].try_into().unwrap());
+    if !(1..=MAX_BYTES).contains(&size) {
+        return Err(ReadError::Size);
+    }
+    if size != body.len() as u64 {
+        return Err(ReadError::Wsl);
+    }
+    let body = std::str::from_utf8(body).map_err(|_| ReadError::Text)?;
     Ok((
         Stamp::Wsl {
             distribution: distribution.to_ascii_lowercase(),
-            identity,
+            identity: *identity,
         },
         Zeroizing::new(body.to_owned()),
     ))
@@ -135,6 +139,26 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_distinguishes_file_errors_from_invalid_wsl_responses() {
+        for (size, body, expected) in [
+            (0_u64, &[][..], "IMPORT_SIZE"),
+            (MAX_BYTES + 1, &[], "IMPORT_SIZE"),
+            (1, &[0xff], "IMPORT_TEXT"),
+            (2, b"a", "IMPORT_WSL"),
+        ] {
+            let mut message = vec![0; IDENTITY_BYTES];
+            message[SIZE_OFFSET..SIZE_OFFSET + 8].copy_from_slice(&size.to_be_bytes());
+            message.extend_from_slice(body);
+            assert_eq!(decode("QA", &message).err().unwrap().to_string(), expected);
+        }
+        let mut message = vec![0; IDENTITY_BYTES];
+        message[SIZE_OFFSET..SIZE_OFFSET + 8].copy_from_slice(&2_u64.to_be_bytes());
+        message.extend_from_slice(b"ab");
+        assert_eq!(&**decode("QA", &message).unwrap().1, "ab");
+        assert!(decode("QA", &message[..8]).is_err());
+    }
 
     #[test]
     fn roots_match_only_descendants_in_the_same_distribution() {
@@ -184,42 +208,34 @@ mod tests {
         let root = tempfile::tempdir()?;
         let root = root.path().canonicalize()?;
         let file = root.join("fixture $() 中文");
-        let read = |path: &Path| {
-            run(
+        let read = |path: &Path, expected: Option<&Stamp>| -> Result<_> {
+            let data = run(
                 Command::new("python3"),
                 "qa",
                 path.to_str().unwrap(),
-                None,
+                expected,
                 &|| true,
-            )
+            )?;
+            Ok(decode("qa", &data)?)
         };
         fs::write(&file, "fixture\n")?;
-        let (stamp, body) = read(&file)?;
+        let (stamp, body) = read(&file, None)?;
         assert_eq!(&**body, "fixture\n");
-        let reread = || {
-            run(
-                Command::new("python3"),
-                "qa",
-                file.to_str().unwrap(),
-                Some(&stamp),
-                &|| true,
-            )
-        };
-        assert!(reread().is_ok());
+        assert!(read(&file, Some(&stamp)).is_ok());
         fs::rename(&file, root.join("old"))?;
         fs::write(&file, "fixture\n")?;
-        assert!(stamp != read(&file)?.0);
-        assert!(reread().is_err());
+        assert!(stamp != read(&file, None)?.0);
+        assert!(read(&file, Some(&stamp)).is_err());
         symlink(&file, root.join("link"))?;
         symlink(&root, root.join("parent"))?;
-        assert!(read(&root.join("link")).is_err());
-        assert!(read(&root.join("parent").join(file.file_name().unwrap())).is_err());
+        assert!(read(&root.join("link"), None).is_err());
+        assert!(read(&root.join("parent").join(file.file_name().unwrap()), None).is_err());
         fs::hard_link(&file, root.join("hard"))?;
-        assert!(read(&file).is_err());
+        assert!(read(&file, None).is_err());
         let big = root.join("large");
         fs::write(&big, vec![b'x'; MAX_BYTES as usize + 1])?;
-        assert!(read(&big).is_err());
-        assert!(read(&root).is_err());
+        assert_eq!(read(&big, None).err().unwrap().to_string(), "IMPORT_SIZE");
+        assert!(read(&root, None).is_err());
         Ok(())
     }
 }

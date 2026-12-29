@@ -40,7 +40,9 @@ try {
             [System.IO.File]::Move((Join-Path $staging $name), (Join-Path $Directory $name))
             $installed += $name
         }
-        Start-Process -FilePath (Join-Path $Directory $names[0]) -WorkingDirectory $Directory
+        # 两版 PowerShell 都会将工作目录中的方括号当成通配符，先按字面定位再传相对路径。
+        Set-Location -LiteralPath $Directory
+        Start-Process -FilePath (Join-Path $Directory $names[0]) -WorkingDirectory .
     } catch {
         $failure = $_
         $restoreErrors = @()
@@ -58,7 +60,6 @@ try {
         if ($restoreErrors.Count -gt 0) { throw "旧版恢复未完成，请使用暂存目录中的 .old 备份恢复。$($restoreErrors -join ' ')" }
         throw $failure
     }
-    Set-Location -LiteralPath $Directory
     try {
         Remove-Item -LiteralPath $staging -Recurse -Force
     } catch {

@@ -11,6 +11,8 @@ mod transport;
 #[cfg(windows)]
 #[path = "ipc/windows.rs"]
 mod transport;
+#[cfg(windows)]
+pub(crate) use transport::pipe_name;
 pub use transport::{serve_with_peer, socket_path, IpcServer};
 
 #[derive(Clone, Copy)]

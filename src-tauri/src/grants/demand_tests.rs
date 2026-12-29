@@ -1547,7 +1547,7 @@ fn request_preview_does_not_reveal_secrets_and_http_is_independent() -> Result<(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 #[ignore = "requires a local signed Codex CLI and built bridge; no model calls"]
 fn codex_approval_across_tasks() -> Result<()> {
@@ -1561,7 +1561,7 @@ fn codex_approval_across_tasks() -> Result<()> {
         "read_minutes":5,"wait_seconds":1,"allow_organize":true,"allow_notes":true
     }))?;
     let file = import_file(&setup, "qa-local-note", "note")?;
-    let certificate = import_file(&setup, "qa-site.crt", "certificate")?;
+    let certificate = import_file(&setup, "QA 站点.crt", "certificate")?;
     let root = setup.root.path().to_owned();
     let bridge = PathBuf::from(std::env::var("PROTOORIGIN_PACKAGED_BRIDGE")?).canonicalize()?;
     let fixture = Arc::new(Mutex::new(setup));
@@ -2987,6 +2987,33 @@ fn import_file(s: &Setup, name: &str, kind: &str) -> Result<Value> {
         std::fs::write(&path, format!("synthetic-body-{name}\n"))?;
     }
     Ok(json!({"path":path,"kind":kind,"name":name,"purpose":"fixture-use"}))
+}
+
+#[test]
+#[cfg(windows)]
+fn windows_import_uses_the_approved_directory_spelling() -> Result<()> {
+    let mut s = Setup::new()?;
+    let root = s.import_root()?;
+    let allowed = root.join("Keys ÉTÉ 资料");
+    std::fs::create_dir(&allowed)?;
+    let path = allowed.join("QA.txt");
+    std::fs::write(&path, "fixture\r\n")?;
+    s.enable(json!({"allow_import":true, "import_roots":[allowed]}))?;
+    let request = |directory: &str| {
+        let path = root.join(directory).join("QA.txt");
+        json!({"files":[{"path":path,"kind":"note","name":"QA"}]})
+    };
+    let outside = s.call(CODEX, "", IMPORT_LOCAL_FILES, request("keys été 资料-副本"));
+    assert_eq!(outside.unwrap_err().to_string(), "INACCESSIBLE");
+    let mut args = request("keys été 资料");
+    let pending = s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone())?;
+    let details = &s.session.snapshot()["pending"][0]["details"];
+    assert_eq!(details["files"][0]["path"], json!(path));
+    s.decide_import(&pending, &[0], &[])?;
+    args["approval_id"] = pending["approval_id"].clone();
+    let receipt = s.call(CODEX, "", IMPORT_LOCAL_FILES, args)?;
+    assert_eq!(receipt["results"][0]["status"], "imported");
+    Ok(())
 }
 
 #[test]

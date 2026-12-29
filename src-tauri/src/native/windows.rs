@@ -167,6 +167,74 @@ pub fn secret_delete(account: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_desktop_reserves_real_frame_size_before_clamping_the_minimum() {
+        use tauri::PhysicalSize;
+        // 1366×768、125% 缩放，扣除任务栏后只有 720 个物理像素高。
+        let inner = PhysicalSize::new(1050, 738);
+        let outer = PhysicalSize::new(1068, 785);
+        let small = PhysicalSize::new(1366, 720);
+        assert_eq!(
+            crate::native::fit_inner_size(inner, outer, small),
+            PhysicalSize::new(1050, 673)
+        );
+        assert_eq!(
+            crate::native::fit_inner_size(inner, outer, PhysicalSize::new(1920, 1040)),
+            inner
+        );
+    }
+
+    #[test]
+    fn approval_uses_target_monitor_pixels_and_excludes_taskbar() {
+        use tauri::{LogicalSize, PhysicalPosition, PhysicalRect, PhysicalSize};
+        let request = LogicalSize::new(660.0, 520.0);
+        for (left, expected) in [(1920, 2705), (-2560, -1775)] {
+            let work = PhysicalRect {
+                position: PhysicalPosition::new(left, -100),
+                size: PhysicalSize::new(2560, 1380),
+            };
+            let rect = crate::native::popup_bounds(request, &work, 1.5);
+            assert_eq!(rect.size, PhysicalSize::new(990, 780));
+            assert_eq!(rect.position, PhysicalPosition::new(expected, 164));
+        }
+        let work = PhysicalRect {
+            position: PhysicalPosition::new(50, 30),
+            size: PhysicalSize::new(1024, 700),
+        };
+        let rect = crate::native::popup_bounds(LogicalSize::new(860.0, 760.0), &work, 1.25);
+        assert!(rect.position.x >= 50 && rect.position.y >= 30);
+        assert!(rect.position.x + rect.size.width as i32 <= 1074);
+        assert!(rect.position.y + rect.size.height as i32 + 40 <= 730);
+        // 从收起状态展开时保留用户移动过的位置，仅把越过任务栏或屏幕边缘的部分移回。
+        let expanded = PhysicalSize::new(980, 660);
+        let inside = PhysicalPosition::new(60, 40);
+        assert_eq!(
+            crate::native::fit_window_position(&work, inside, expanded),
+            inside
+        );
+        let edge = PhysicalPosition::new(290, 180);
+        assert_eq!(
+            crate::native::fit_window_position(&work, edge, expanded),
+            PhysicalPosition::new(94, 70)
+        );
+    }
+
+    #[test]
+    fn canonical_client_paths_keep_their_windows_root() {
+        for (extended, expected) in [
+            (r"\\?\D:\程序 目录\host.exe", r"D:\程序 目录\host.exe"),
+            (r"\\?\UNC\server\共享\host.exe", r"\\server\共享\host.exe"),
+            (r"\\server\共享\host.exe", r"\\server\共享\host.exe"),
+            (r"\\?\Volume{test}\host.exe", r"\\?\Volume{test}\host.exe"),
+        ] {
+            assert_eq!(
+                paths::win32_path(Path::new(extended)).as_ref(),
+                Path::new(expected)
+            );
+        }
+    }
+
     #[test]
     fn dpapi_round_trip_preserves_long_pairing_data_and_binds_account() -> Result<()> {
         let fixture = "隔离测试".repeat(500);

@@ -22,7 +22,7 @@ def main():
         configuration = (
             '[analytics]\nenabled = false\n'
             '[mcp_servers.protoorigin_qa]\n'
-            f'command = {json.dumps(os.environ["PROTOORIGIN_MCP_BIN"])}\n'
+            f'command = {json.dumps(os.environ["PROTOORIGIN_MCP_BIN"], ensure_ascii=False)}\n'
             'env_vars = ["PROTOORIGIN_HOME", "PROTOORIGIN_MCP_TOKEN"]\n'
             f'enabled_tools = {json.dumps(enabled_tools)}\n'
         )
@@ -30,11 +30,16 @@ def main():
         environment = {key: os.environ[key] for key in ('PATH', 'HOME', 'TMPDIR', 'PROTOORIGIN_HOME', 'PROTOORIGIN_MCP_TOKEN') if key in os.environ}
         environment['CODEX_HOME'] = str(home)
         environment['HOME'] = str(home)
+        if os.name == 'nt':
+            # SQLite 迁移需要可写的 Windows 临时目录，宿主仍只使用本次测试的配置和数据。
+            environment.update(TEMP=str(home), TMP=str(home), USERPROFILE=str(home),
+                               SystemRoot=os.environ['SystemRoot'])
+            sys.stdin.reconfigure(encoding='utf-8')
         executable = os.environ['PROTOORIGIN_CODEX_BIN']
         version = subprocess.run([executable, '--version'], env=environment, text=True, capture_output=True, check=True).stdout.strip()
         with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as error_log:
             process = subprocess.Popen([executable, 'app-server', '--stdio'], env=environment, cwd=workspace,
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log, text=True)
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=error_log, encoding='utf-8')
             messages = queue.Queue()
             def read_messages():
                 for line in process.stdout:
@@ -104,7 +109,7 @@ def main():
                     outside = {**batch["files"][0], "path": str(workspace / 'outside.txt')}
                     call, error = tool("import_local_files", {"files": [outside]})
                     assert call["isError"] and error["error"] == "INACCESSIBLE"
-                    assert outside["path"] not in json.dumps(error)
+                    assert json.dumps(outside["path"])[1:-1] not in json.dumps(error)
                     call, pending = tool("import_local_files", batch)
                     assert not call.get("isError") and pending["status"] == "pending"
                     approval = {"approval_id": pending["approval_id"]}

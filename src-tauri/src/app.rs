@@ -33,6 +33,15 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+const APPROVAL_SIZE: tauri::LogicalSize<f64> = tauri::LogicalSize::new(660.0, 520.0);
+
+fn approval_size(args: &Value) -> (f64, f64) {
+    (
+        args["width"].as_f64().unwrap_or(APPROVAL_SIZE.width),
+        args["height"].as_f64().unwrap_or(APPROVAL_SIZE.height),
+    )
+}
+
 fn approval_window_title(english: bool) -> &'static str {
     if english {
         "ProtoOrigin · Approval"
@@ -80,8 +89,11 @@ fn present_approval_request(app: &AppHandle) {
             tauri::WebviewUrl::App("approval.html".into()),
         )
         .title(approval_window_title(english))
-        .inner_size(660.0, 520.0)
-        .min_inner_size(460.0, 320.0)
+        .inner_size(APPROVAL_SIZE.width, APPROVAL_SIZE.height)
+        .min_inner_size(
+            native::APPROVAL_MIN_SIZE.width,
+            native::APPROVAL_MIN_SIZE.height,
+        )
         .resizable(true)
         .minimizable(false)
         .maximizable(false)
@@ -306,8 +318,7 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
                     native::hide_popup_window(&popup, main.as_ref())?;
                 } else {
                     let _ = popup.set_title(approval_window_title(english));
-                    let width = args["width"].as_f64().unwrap_or(660.0);
-                    let height = args["height"].as_f64().unwrap_or(520.0);
+                    let (width, height) = approval_size(args);
                     let reposition = args["reposition"].as_bool().unwrap_or(false);
                     native::present_popup_window(&popup, main.as_ref(), width, height, reposition)?;
                 }
@@ -316,8 +327,7 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
         }
         "approval_window_resize" => {
             if let Some(popup) = app.get_webview_window("approval") {
-                let width = args["width"].as_f64().unwrap_or(660.0);
-                let height = args["height"].as_f64().unwrap_or(520.0);
+                let (width, height) = approval_size(args);
                 native::resize_popup_window(&popup, width, height)?;
             }
             Value::Null
@@ -856,9 +866,17 @@ pub fn run() {
             let root = native::app_root()?;
             #[cfg(windows)]
             for config in &app.config().app.windows {
-                tauri::WebviewWindowBuilder::from_config(app, config)?
+                let window = tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .prevent_overflow()
                     .data_directory(root.join("webview"))
                     .build()?;
+                if let (Some(width), Some(height), Some(monitor)) = (
+                    config.min_width,
+                    config.min_height,
+                    window.current_monitor()?,
+                ) {
+                    native::fit_window(&window, &monitor, tauri::LogicalSize::new(width, height))?;
+                }
             }
             let engine = Engine::new(root.clone())?;
             let english = engine.prefers_english();
