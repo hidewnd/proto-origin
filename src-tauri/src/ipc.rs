@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::io::BufRead;
+use std::path::Path;
 
 #[cfg(unix)]
 #[path = "ipc/unix.rs"]
@@ -10,7 +11,7 @@ mod transport;
 #[cfg(windows)]
 #[path = "ipc/windows.rs"]
 mod transport;
-pub use transport::{request, serve_with_peer, socket_path, IpcServer};
+pub use transport::{serve_with_peer, socket_path, IpcServer};
 
 #[derive(Clone, Copy)]
 pub struct LocalPeer {
@@ -30,15 +31,39 @@ pub fn serve(
 
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 
-fn encode_request(token: &str, tool: &str, args: &Value) -> Result<Vec<u8>> {
-    let request = json!({"token":token,"tool":tool,"args":args});
+pub(crate) struct Client<'a> {
+    path: &'a Path,
     #[cfg(windows)]
-    let request = {
-        let mut request = request;
-        // 此字段由桥接程序从自己的标准流取得，工具参数不能覆盖。
-        request["stdio_owner"] = json!(transport::stdio_owner());
-        request
-    };
+    stdio_owner: u32,
+}
+
+impl<'a> Client<'a> {
+    pub(crate) fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            #[cfg(windows)]
+            stdio_owner: transport::stdio_owner(),
+        }
+    }
+
+    pub(crate) fn request(&self, token: &str, tool: &str, args: &Value) -> Result<Value> {
+        let request = json!({"token":token,"tool":tool,"args":args});
+        #[cfg(windows)]
+        let request = {
+            let mut request = request;
+            // 宿主身份来自桥接进程自己的标准流，工具参数不能覆盖。
+            request["stdio_owner"] = json!(self.stdio_owner);
+            request
+        };
+        transport::exchange(self.path, request)
+    }
+}
+
+pub fn request(path: &Path, token: &str, tool: &str, args: &Value) -> Result<Value> {
+    Client::new(path).request(token, tool, args)
+}
+
+fn encode_request(request: Value) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(&request)?;
     if bytes.len() >= MAX_FRAME {
         bail!("REQUEST_TOO_LARGE");

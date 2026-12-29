@@ -134,8 +134,8 @@ pub fn serve_with_peer(
     })
 }
 
-pub fn request(path: &Path, token: &str, tool: &str, args: &Value) -> Result<Value> {
-    let bytes = encode_request(token, tool, args)?;
+pub(super) fn exchange(path: &Path, request: Value) -> Result<Value> {
+    let bytes = encode_request(request)?;
     Builder::new_current_thread()
         .enable_all()
         .build()?

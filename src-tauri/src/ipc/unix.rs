@@ -112,12 +112,12 @@ pub fn serve_with_peer(
     })
 }
 
-pub fn request(path: &Path, token: &str, tool: &str, args: &Value) -> Result<Value> {
+pub(super) fn exchange(path: &Path, request: Value) -> Result<Value> {
     let mut stream = UnixStream::connect(path).context("DESKTOP_NOT_RUNNING")?;
     // 安全转发工具最长允许 120 秒远端执行，客户端读超时留足余量。
     stream.set_read_timeout(Some(Duration::from_secs(130)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    stream.write_all(&encode_request(token, tool, args)?)?;
+    stream.write_all(&encode_request(request)?)?;
     decode_response(read_frame(&mut BufReader::new(stream))?)
 }
 

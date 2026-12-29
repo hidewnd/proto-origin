@@ -29,6 +29,7 @@ fn main() {
             .compile("protoorigin_native");
         cc::Build::new()
             .file("native/windows-ipc.c")
+            .flag_if_supported("/utf-8")
             .compile("protoorigin_ipc");
         for library in ["user32", "comctl32", "wtsapi32", "advapi32", "ncrypt"] {
             println!("cargo:rustc-link-lib={library}");

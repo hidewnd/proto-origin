@@ -216,6 +216,8 @@ fn tools_schema() -> Vec<Value> {
 fn run() -> anyhow::Result<()> {
     let root = paths::app_root()?;
     let path = ipc::socket_path(&root)?;
+    // Windows 同步管道会串行处理句柄操作。先取得宿主身份，避免查询被下一行的阻塞读取卡住。
+    let client = ipc::Client::new(&path);
     let tools = tools_schema();
     let env_token = std::env::var("PROTOORIGIN_MCP_TOKEN").unwrap_or_default();
     // 同步等待期间也要读取取消通知。其余调用保序，所有协议输出只由主线程写入。
@@ -307,7 +309,7 @@ fn run() -> anyhow::Result<()> {
                     Err((-32602, "Unknown tool"))
                 } else if let Some(token) = token.as_deref().map(str::trim) {
                     let started = Instant::now();
-                    let mut result = ipc::request(&path, token, name, &clean_args);
+                    let mut result = client.request(token, name, &clean_args);
                     // 每次只轮询当前编号。后续提权申请沿用首次调用的同步等待起点。
                     while let Ok(pending) = &result {
                         let (Some(seconds), Some(request)) = (
@@ -349,8 +351,7 @@ fn run() -> anyhow::Result<()> {
                             }
                             deferred.push_back(next);
                         };
-                        let check = ipc::request(
-                            &path,
+                        let check = client.request(
                             "",
                             "get_approval_status",
                             &json!({"approval_id":request,"cancel":cancelled}),
@@ -368,7 +369,7 @@ fn run() -> anyhow::Result<()> {
                             }
                             Ok(status) if status["status"] == "approved" => {
                                 clean_args["approval_id"] = json!(request);
-                                result = ipc::request(&path, token, name, &clean_args);
+                                result = client.request(token, name, &clean_args);
                             }
                             Ok(_) => continue,
                         }
