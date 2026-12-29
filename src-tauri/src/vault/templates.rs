@@ -78,6 +78,58 @@ pub(super) fn role(id: &str) -> Option<(&'static Template, &'static TemplateFiel
         .find(|f| f.slot.as_deref() == Some(&slot))?;
     Some((template, field))
 }
+
+impl Template {
+    // 与桌面编辑器的 draft 一致，固定模板使用字段键，预设模板使用带角色的 UUID v8。
+    pub(crate) fn draft(
+        &self,
+        name: String,
+        category: Option<String>,
+        notes: Option<String>,
+    ) -> Result<Item> {
+        let tag = self
+            .tag
+            .as_deref()
+            .map(|s| u16::from_str_radix(s, 16))
+            .transpose()?;
+        let mut fields = Vec::with_capacity(self.fields.len());
+        for field in &self.fields {
+            let id = if let Some(tag) = tag {
+                let slot = field.slot.as_deref().context("缺少预设模板字段编号")?;
+                let role = u16::from_str_radix(slot, 16)?;
+                let random = Uuid::new_v4();
+                let (head, _, _, tail) = random.as_fields();
+                Uuid::from_fields(head, tag, 0x8000 | role, tail).to_string()
+            } else {
+                field.key.clone()
+            };
+            fields.push(Field {
+                id,
+                label: field.label[0].clone(),
+                mode: field.mode.clone(),
+                value: tag.map(|_| String::new()),
+                present: None,
+            });
+        }
+        Ok(Item {
+            id: uuid(),
+            kind: if tag.is_some() {
+                "custom".into()
+            } else {
+                self.id.clone()
+            },
+            name,
+            alias: None,
+            category,
+            notes,
+            expires: None,
+            trashed: false,
+            trashed_at: None,
+            fields,
+        })
+    }
+}
+
 impl Field {
     pub(super) fn protect_template_secret(&mut self) {
         if self.mode != "secret" && role(&self.id).is_some_and(|(_, role)| role.mode == "secret") {

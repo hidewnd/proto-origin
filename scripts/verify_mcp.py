@@ -53,6 +53,10 @@ def main():
                             response = {"ok": {"fixture": "executed"}}
                         else:
                             response = {"ok": {"status": "pending", "approval_id": "fast", "sync_seconds": 2}}
+                    elif request["tool"] == "import_local_files":
+                        response = {"error": "INACCESSIBLE"} if request["token"] else {
+                            "ok": {"results": [{"status": "imported", "item_ref": "test-item"}, {"status": "duplicate"}]}
+                        }
                     elif not request["token"] and request["tool"] in ("save_category", "update_item_metadata"):
                         ref = {"id": "test-category"} if request["tool"] == "save_category" else {"item_ref": "test-item"}
                         response = {"ok": {"ok": True, **ref}}
@@ -100,6 +104,7 @@ def main():
                 "forward_ssh",
                 "forward_http",
                 "get_approval_status",
+                "import_local_files",
                 "save_category",
                 "update_item_metadata",
             }
@@ -107,9 +112,14 @@ def main():
             approval_schema = tool_schemas["get_approval_status"]
             assert approval_schema["properties"]["approval_id"]["type"] == "string"
             assert "approval_id" in approval_schema["required"]
-            for name in ("list_authorized_items", "read_fields", "forward_ssh", "forward_http", "run_task"):
+            for name in ("list_authorized_items", "read_fields", "forward_ssh", "forward_http", "run_task", "import_local_files"):
                 assert tool_schemas[name]["properties"]["approval_id"]["type"] == "string"
                 assert "approval_id" not in tool_schemas[name].get("required", [])
+            batch = tool_schemas["import_local_files"]
+            assert set(batch["properties"]) == {"files", "approval_id"} and not batch["additionalProperties"]
+            entry = batch["properties"]["files"]["items"]
+            assert set(entry["properties"]) == {"path", "kind", "name", "category", "purpose"}
+            assert set(entry["required"]) == {"path", "kind", "name"} and not entry["additionalProperties"]
             task_schema = tool_schemas["run_task"]
             assert task_schema["required"] == ["goal", "steps"]
             steps = task_schema["properties"]["steps"]["items"]["oneOf"]
@@ -229,8 +239,14 @@ def main():
                     ("run_task", {**task, "approval_id": approval_id}),
                 ])
             assert [(q["tool"], q["args"]) for q in state["calls"][start:]] == expected
-            before_missing_token = len(state["calls"])
             state["synchronous"] = False
+            files = [{"path": "/fixture/local.txt", "kind": "note", "name": "Fixture"}] * 2
+            batch_call = {"name": "import_local_files", "arguments": {"files": files}}
+            denied = rpc("tools/call", batch_call)["result"]
+            error = json.loads(denied["content"][0]["text"])
+            assert denied["isError"] and error["error"] == "INACCESSIBLE"
+            assert "import" in error["message"].lower() and "list_authorized_items" not in error["message"]
+            before_missing_token = len(state["calls"])
             bridge.stdin.close()
             assert bridge.wait(timeout=5) == 0
             assert bridge.stderr.read() == b""
@@ -255,6 +271,9 @@ def main():
             for name, args, expected in (
                 ("save_category", {"name": "Fixture category"}, {"ok": True, "id": "test-category"}),
                 ("update_item_metadata", {"item_ref": "test-item", "category": None}, {"ok": True, "item_ref": "test-item"}),
+                ("import_local_files", batch_call["arguments"], {"results": [
+                    {"status": "imported", "item_ref": "test-item"}, {"status": "duplicate"},
+                ]}),
             ):
                 call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}}
                 result = subprocess.run([binary], input=(json.dumps(call) + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=missing_env, timeout=5, check=True)
@@ -275,7 +294,7 @@ def main():
                 result = subprocess.run([binary], input=b"", capture_output=True, env=askpass, timeout=5)
                 assert result.returncode != 0 and not result.stdout and not result.stderr
                 assert len(state["calls"]) == before_prompt
-            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, eight MCP tools and tokenless metadata receipts, pending approval + status query + approved resubmission, SSH and multi-step task approvals, askpass prompt isolation, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
+            print("PASS: four protocol versions + fallback, dynamic auth_code + missing-token IPC audit forwarding, notifications, nine MCP tools and tokenless metadata receipts, pending approval + status query + approved resubmission, SSH and multi-step task approvals, askpass prompt isolation, approval lifecycle errors, isolation/forwarding/lock/expiry/revocation errors, unknown tools, clean stdout and shutdown")
         finally:
             if bridge.poll() is None:
                 bridge.kill()

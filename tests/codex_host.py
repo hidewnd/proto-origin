@@ -16,12 +16,15 @@ def main():
         workspace = home / 'empty-workspace'
         workspace.mkdir()
         demand = os.environ.get("PROTOORIGIN_QA_DEMAND") == "1"
+        enabled_tools = ['list_authorized_items', 'read_fields', 'get_approval_status']
+        if demand:
+            enabled_tools.append('import_local_files')
         configuration = (
             '[analytics]\nenabled = false\n'
             '[mcp_servers.protoorigin_qa]\n'
             f'command = {json.dumps(os.environ["PROTOORIGIN_MCP_BIN"])}\n'
             'env_vars = ["PROTOORIGIN_HOME", "PROTOORIGIN_MCP_TOKEN"]\n'
-            'enabled_tools = ["list_authorized_items", "read_fields", "get_approval_status"]\n'
+            f'enabled_tools = {json.dumps(enabled_tools)}\n'
         )
         (home / 'config.toml').write_text(configuration, encoding='utf-8')
         environment = {key: os.environ[key] for key in ('PATH', 'HOME', 'TMPDIR', 'PROTOORIGIN_HOME', 'PROTOORIGIN_MCP_TOKEN') if key in os.environ}
@@ -67,7 +70,7 @@ def main():
                 assert server['runtimeStatus'] == 'connected', server['runtimeStatus']
                 assert server['serverInfo']['name'] == 'protoorigin'
                 tools = {tool['name'] for tool in server['tools'].values()}
-                assert tools == {'list_authorized_items', 'read_fields', 'get_approval_status'}, tools
+                assert tools == set(enabled_tools), tools
                 def tool(name, args):
                     response = request('mcpServer/tool/call', {'threadId': thread_id, 'server': 'protoorigin_qa', 'tool': name, 'arguments': args})
                     body = json.loads(next(content['text'] for content in response['content'] if content['type'] == 'text'))
@@ -96,6 +99,18 @@ def main():
                     call, reused = tool("read_fields", args)
                     assert not call.get("isError") and reused["fields"]["service"]["value"] == "synthetic-api"
                     print('{"phase":"reused"}', flush=True)
+                    # 其他工具的限时授权不能代替导入清单的单次桌面批准。
+                    batch = {"files": [json.loads(sys.stdin.readline())]}
+                    call, pending = tool("import_local_files", batch)
+                    assert not call.get("isError") and pending["status"] == "pending"
+                    approval = {"approval_id": pending["approval_id"]}
+                    print(json.dumps(approval), flush=True)
+                    assert sys.stdin.readline().strip() == "approved"
+                    call, receipt = tool("import_local_files", {**batch, **approval})
+                    assert not call.get("isError")
+                    item = receipt["results"][0]
+                    assert receipt == {"results": [{"status": "imported", "item_ref": item["item_ref"]}]}
+                    print(json.dumps(item), flush=True)
                     return
                 assert inventory['items'][0]['field_ids'] == ['token']
                 assert 'name' not in inventory['items'][0]

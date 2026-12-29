@@ -1517,7 +1517,8 @@ fn codex_approval_across_tasks() -> Result<()> {
         sync::{Arc, Mutex},
     };
     let mut setup = Setup::new()?;
-    setup.enable(json!({"read_minutes":5,"wait_seconds":1}))?;
+    setup.enable(json!({"read_minutes":5,"wait_seconds":1,"allow_import":true}))?;
+    let file = import_file(&setup, "qa-local-note", "note")?;
     let root = setup.root.path().to_owned();
     let bridge = PathBuf::from(std::env::var("PROTOORIGIN_PACKAGED_BRIDGE")?).canonicalize()?;
     let fixture = Arc::new(Mutex::new(setup));
@@ -1559,10 +1560,28 @@ fn codex_approval_across_tasks() -> Result<()> {
         .lock()
         .unwrap()
         .decide(&first["approval_id"], 5, "fields")?;
-    writeln!(child.stdin.take().unwrap(), "approved")?;
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "approved")?;
     assert_eq!(
         output.next().context("Missing second task")??,
         r#"{"phase":"reused"}"#
+    );
+    writeln!(input, "{file}")?;
+    let pending: Value = serde_json::from_str(&output.next().context("No import request")??)?;
+    fixture
+        .lock()
+        .unwrap()
+        .decide(&pending["approval_id"], 0, "once")?;
+    writeln!(input, "approved")?;
+    let receipt: Value = serde_json::from_str(&output.next().context("No import receipt")??)?;
+    assert_eq!(
+        fixture
+            .lock()
+            .unwrap()
+            .vault
+            .field(receipt["item_ref"].as_str().unwrap(), "body")?
+            .as_deref(),
+        Some("synthetic-body-qa-local-note\n")
     );
     assert!(child.wait()?.success());
     assert!(
@@ -2902,5 +2921,377 @@ fn desktop_snapshot_includes_structured_details_without_changing_relay_view() ->
         assert!(!second_details.to_string().contains(secret));
         assert!(!basic_details.to_string().contains(secret));
     }
+    Ok(())
+}
+
+fn approve_import(s: &mut Setup, mut args: Value) -> Result<Value> {
+    let request = s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone())?;
+    assert_eq!(request["status"], "pending");
+    s.decide(&request["approval_id"], 0, "once")?;
+    args["approval_id"] = request["approval_id"].clone();
+    Ok(args)
+}
+
+fn import_file(s: &Setup, name: &str, kind: &str) -> Result<Value> {
+    #[cfg(unix)]
+    let root = s.root.path().canonicalize()?;
+    #[cfg(windows)]
+    let root = s.root.path();
+    let path = root.join(name);
+    std::fs::write(&path, format!("synthetic-body-{name}\n"))?;
+    Ok(json!({"path":path,"kind":kind,"name":name,"purpose":"fixture-use"}))
+}
+
+#[test]
+fn import_requires_desktop_once_and_binds_the_whole_batch() -> Result<()> {
+    let mut s = Setup::new()?;
+    let mut args = json!({"files":[import_file(&s, "fixture-one", "note")?]});
+    s.enable(json!({"allow_organize":true}))?;
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone()).is_err());
+    assert!(serde_json::to_value(load_policy(&s.vault)?.on_demand)?
+        .get("allow_import")
+        .is_none());
+    s.enable(json!({"allow_import":true,"phone":{"id":"phone","box_pk":"x","sign_pk":"y"}}))?;
+    s.session.mobile_peers.insert("phone".into());
+    assert!(s
+        .call(Source::Unknown(11), "", IMPORT_LOCAL_FILES, args.clone())
+        .is_err());
+    assert!(s
+        .call(CODEX, "po_fixture", IMPORT_LOCAL_FILES, args.clone())
+        .is_err());
+    for key in ["value", "notes", "item_ref", "body", "category_name"] {
+        let mut bad = args.clone();
+        bad["files"][0][key] = json!("not-allowed");
+        assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, bad).is_err());
+    }
+    let mut bad = args.clone();
+    bad["files"][0]["purpose"] = Value::Null;
+    assert_eq!(
+        s.call(CODEX, "", IMPORT_LOCAL_FILES, bad)
+            .unwrap_err()
+            .to_string(),
+        "INVALID_REQUEST"
+    );
+    for kind in [json!("server"), json!({"note": null})] {
+        let mut invalid = args.clone();
+        invalid["files"][0]["kind"] = kind;
+        assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, invalid).is_err());
+    }
+    for count in [0, 17] {
+        let files = vec![args["files"][0].clone(); count];
+        assert!(s
+            .call(CODEX, "", IMPORT_LOCAL_FILES, json!({"files": files}))
+            .is_err());
+    }
+    let denied = s.call(OTHER, "", IMPORT_LOCAL_FILES, args.clone())?["approval_id"].clone();
+    s.session.decide(
+        &s.vault,
+        &json!({"id":denied,"approved":false}),
+        "desktop",
+        s.now,
+    )?;
+    assert_eq!(
+        s.call(OTHER, "", IMPORT_LOCAL_FILES, args.clone())?["error"],
+        "APPROVAL_COOLDOWN"
+    );
+    let response = s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone())?;
+    assert_eq!(response["status"], "pending");
+    assert!(!response.to_string().contains("fixture"));
+    let id = &response["approval_id"];
+    assert!(s.session.view(id.as_str().unwrap()).is_none());
+    let snapshot = s.session.snapshot();
+    assert_eq!(
+        snapshot["pending"][0]["details"]["files"][0]["path"],
+        args["files"][0]["path"]
+    );
+    assert!(!snapshot.to_string().contains("synthetic-body"));
+    assert!(s
+        .session
+        .decide(
+            &s.vault,
+            &json!({"id":id,"approved":true,"minutes":0}),
+            "phone",
+            s.now
+        )
+        .is_err());
+    assert!(s.decide(id, 1, "once").is_err());
+    s.decide(id, 0, "once")?;
+    args["approval_id"] = id.clone();
+    assert!(s.call(OTHER, "", IMPORT_LOCAL_FILES, args.clone()).is_err());
+    for key in ["path", "name", "purpose"] {
+        let mut changed = args.clone();
+        changed["files"][0][key] = json!(format!(
+            "{}-changed",
+            args["files"][0][key].as_str().unwrap()
+        ));
+        assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, changed).is_err());
+    }
+    s.session.lock(true);
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, args).is_err());
+    assert_eq!(s.vault.items()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn import_encrypts_only_new_items_and_never_echoes_paths_or_secrets() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_import":true}))?;
+    let category = s
+        .vault
+        .command("category_save", &json!({"name":"Fixture category"}))?["id"]
+        .clone();
+    let mut files = vec![];
+    for kind in ["rsa", "note", "recovery", "token"] {
+        let mut entry = import_file(&s, &format!("fixture-{kind}"), kind)?;
+        entry["category"] = category.clone();
+        files.push(entry);
+    }
+    files.push(files[0].clone());
+    files.push(import_file(&s, "integration", "token")?);
+    let args = json!({"files":files});
+    let approved = approve_import(&mut s, args.clone())?;
+    let reply = s.call(CODEX, "", IMPORT_LOCAL_FILES, approved.clone())?;
+    for (i, key) in ["private_key", "body", "codes", "token"].iter().enumerate() {
+        let row = &reply["results"][i];
+        assert_eq!(
+            *row,
+            json!({"status":"imported","item_ref":row["item_ref"]})
+        );
+        let (item, sealed) = s.vault.item_record(row["item_ref"].as_str().unwrap())?;
+        let original = std::fs::read_to_string(files[i]["path"].as_str().unwrap())?;
+        assert_eq!(item.template_id(), files[i]["kind"].as_str().unwrap());
+        assert_eq!(item.notes.as_deref(), Some("fixture-use"));
+        assert_eq!(item.category.as_deref(), category.as_str());
+        let field = item.find_field_by_key(key).unwrap();
+        assert_eq!(field.mode, "secret");
+        assert_eq!(field.value.as_deref(), Some(original.as_str()));
+        assert!(!sealed.contains("synthetic-body"));
+    }
+    for i in [4, 5] {
+        assert_eq!(reply["results"][i], json!({"status":"duplicate"}));
+    }
+    assert_eq!(s.vault.item(&s.id)?.notes.as_deref(), Some("private-note"));
+    assert_eq!(s.vault.items()?.len(), 5);
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, approved).is_err());
+    assert_eq!(
+        s.call(CODEX, "", IMPORT_LOCAL_FILES, args)?["status"],
+        "pending"
+    );
+    let audit = command(&mut s.vault, "audit", &json!({}))?.to_string();
+    for text in [audit, reply.to_string()] {
+        assert!(!text.contains("fixture-") && !text.contains("synthetic-body"));
+    }
+    Ok(())
+}
+
+#[test]
+fn import_rechecks_file_identity_and_live_grants_before_writing() -> Result<()> {
+    let mut s = Setup::new()?;
+    let a = import_file(&s, "fixture-first", "note")?;
+    let b = import_file(&s, "fixture-last", "token")?;
+    let args = json!({"files":[a,b]});
+    for mut policy in [
+        json!({"exclude_types":["token"]}),
+        json!({"exclude_categories":["uncategorized"]}),
+    ] {
+        policy["allow_import"] = json!(true);
+        s.enable(policy)?;
+        assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone()).is_err());
+    }
+    s.enable(json!({"allow_import":true}))?;
+    let retry = approve_import(&mut s, args.clone())?;
+    let last = Path::new(b["path"].as_str().unwrap());
+    std::fs::rename(last, last.with_extension("old"))?;
+    std::fs::write(last, "synthetic-body-fixture-last\n")?;
+    assert_eq!(
+        s.call(CODEX, "", IMPORT_LOCAL_FILES, retry)
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    std::fs::write(last, [0xff, 0])?;
+    let retry = approve_import(&mut s, args.clone())?;
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, retry).is_err());
+    std::fs::write(last, "synthetic-body")?;
+    let retry = approve_import(&mut s, args.clone())?;
+    let issued = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({"type_scope":{"token":["token"]},"minutes":10}),
+    )?;
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, retry).is_err());
+    command(&mut s.vault, "mcp_pause", &json!({"id":issued["id"]}))?;
+    let retry = approve_import(&mut s, args.clone())?;
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, retry).is_err());
+    command(&mut s.vault, "mcp_revoke", &json!({"id":issued["id"]}))?;
+    s.vault
+        .set_meta_value("relay_url", "https://fixture.invalid")?;
+    s.vault.conn.execute_batch(
+        "CREATE TRIGGER stop_import BEFORE INSERT ON pending
+         WHEN (SELECT count(*) FROM pending) > 0
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    )?;
+    let retry = approve_import(&mut s, args.clone())?;
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, retry).is_err());
+    assert_eq!(s.vault.items()?.len(), 1);
+    assert_eq!(s.vault.summary()?["sync_pending"], 0);
+    Ok(())
+}
+
+#[test]
+fn import_refuses_unsafe_paths_and_does_not_probe_before_approval() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_import":true}))?;
+    let mut file = import_file(&s, "fixture-path", "note")?;
+    let path = PathBuf::from(file["path"].as_str().unwrap());
+    for bad in [
+        json!("relative"),
+        json!(path.join("..").join("other")),
+        json!(format!("{}\u{202e}txt", path.display())),
+    ] {
+        file["path"] = bad;
+        assert!(s
+            .call(CODEX, "", IMPORT_LOCAL_FILES, json!({"files":[file]}))
+            .is_err());
+    }
+    let mut unsafe_paths = vec![
+        path.with_extension("missing"),
+        path.parent().unwrap().to_owned(),
+    ];
+    #[cfg(unix)]
+    {
+        let link = path.with_extension("link");
+        std::os::unix::fs::symlink(&path, &link)?;
+        unsafe_paths.push(link);
+        let parent = path.with_extension("dir");
+        std::os::unix::fs::symlink(path.parent().unwrap(), &parent)?;
+        unsafe_paths.push(parent.join(path.file_name().unwrap()));
+    }
+    let hard = path.with_extension("hard");
+    let original = path.with_extension("original");
+    std::fs::write(&original, "synthetic-hardlink")?;
+    std::fs::hard_link(&original, &hard)?;
+    unsafe_paths.push(hard);
+    let large = path.with_extension("large");
+    std::fs::File::create(&large)?.set_len(256 * 1024 + 1)?;
+    unsafe_paths.push(large);
+    for bad in unsafe_paths {
+        file["path"] = json!(bad);
+        let id =
+            s.call(CODEX, "", IMPORT_LOCAL_FILES, json!({"files":[file]}))?["approval_id"].clone();
+        assert_eq!(
+            s.decide(&id, 0, "once").unwrap_err().to_string(),
+            "INACCESSIBLE"
+        );
+        assert!(!s.session.waiting(id.as_str().unwrap()));
+        assert_eq!(
+            s.call(CODEX, "", "get_approval_status", json!({"approval_id":id}))
+                .unwrap_err()
+                .to_string(),
+            "APPROVAL_CANCELLED"
+        );
+    }
+    assert_eq!(s.vault.items()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn import_rejects_non_text_without_blocking_the_sync_queue() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_import":true}))?;
+    s.vault
+        .set_meta_value("relay_url", "https://fixture.invalid")?;
+    let first = import_file(&s, "fixture-text", "note")?;
+    let last = import_file(&s, "fixture-control", "note")?;
+    let path = last["path"].as_str().unwrap();
+    let args = json!({"files":[first,last]});
+    // 转义控制字符后，原始大小合规的二进制输入仍可能超过中继的密文上限。
+    std::fs::write(path, vec![1; 256 * 1024])?;
+    let args = approve_import(&mut s, args)?;
+    let result = s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone());
+    assert_eq!(s.vault.summary()?["sync_pending"], 0);
+    assert_eq!(result.unwrap_err().to_string(), "INACCESSIBLE");
+    assert_eq!(s.vault.items()?.len(), 1);
+    assert_eq!(
+        s.call(CODEX, "", IMPORT_LOCAL_FILES, args)
+            .unwrap_err()
+            .to_string(),
+        "APPROVAL_USED"
+    );
+    // 恰好达到上限的普通文本仍可导入，制表符与换行须原样保留。
+    let text = "x\t\r\n".repeat(64 * 1024);
+    std::fs::write(path, &text)?;
+    let approved = approve_import(&mut s, json!({"files":[last]}))?;
+    let reply = s.call(CODEX, "", IMPORT_LOCAL_FILES, approved)?;
+    let id = reply["results"][0]["item_ref"].as_str().unwrap();
+    assert_eq!(s.vault.field(id, "body")?.as_deref(), Some(text.as_str()));
+    assert_eq!(s.vault.summary()?["sync_pending"], 1);
+    Ok(())
+}
+
+#[test]
+fn import_requires_the_reviewed_category_and_order() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_import":true}))?;
+    let category = s
+        .vault
+        .command("category_save", &json!({"name":"Original"}))?["id"]
+        .clone();
+    let mut first = import_file(&s, "first", "recovery")?;
+    first["category"] = category.clone();
+    let last = import_file(&s, "last", "note")?;
+    let args = approve_import(&mut s, json!({"files":[first,last]}))?;
+    let mut reordered = args.clone();
+    reordered["files"].as_array_mut().unwrap().reverse();
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, reordered).is_err());
+    s.vault
+        .command("category_save", &json!({"id":category,"name":"Renamed"}))?;
+    assert_eq!(
+        s.call(CODEX, "", IMPORT_LOCAL_FILES, args)
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    assert_eq!(s.vault.items()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn import_respects_ssh_key_labels_and_stable_ids() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable(json!({"allow_import":true}))?;
+    let key = s.vault.command(
+        "save",
+        &json!({"item":{
+            "kind":"rsa","name":"primary","alias":"alias-key",
+            "fields":[{"id":"private_key","label":"Private","mode":"secret","value":"fixture"}]
+        }}),
+    )?["id"]
+        .clone();
+    let mut server = crate::grants::tests::make_server_item("ssh", "qa.invalid", "qa", "");
+    server["fields"][5]["value"] = json!(" alias-key ");
+    let server_id = s.vault.command("save", &json!({"item":server}))?["id"].clone();
+    let args = json!({"files":[import_file(&s,"alias-key","rsa")?]});
+    let args = approve_import(&mut s, args)?;
+    assert_eq!(
+        s.call(CODEX, "", IMPORT_LOCAL_FILES, args)
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+
+    let mut server = s
+        .vault
+        .command("detail", &json!({"id":server_id,"edit":true}))?;
+    server["fields"][5]["value"] = key.clone();
+    s.vault.command("save", &json!({"item":server}))?;
+    let args = json!({"files":[import_file(&s,key.as_str().unwrap(),"rsa")?]});
+    let args = approve_import(&mut s, args)?;
+    assert_eq!(
+        s.call(CODEX, "", IMPORT_LOCAL_FILES, args)?["results"][0]["status"],
+        "imported"
+    );
+    let selected = resolve_ssh_key(&s.vault, key.as_str().unwrap(), s.now)?.unwrap();
+    assert_eq!(selected.id, key);
     Ok(())
 }

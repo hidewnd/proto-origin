@@ -22,6 +22,8 @@ use crate::vault::{
 
 pub(crate) mod clients;
 pub(crate) mod demand;
+mod import_spec;
+use import_spec::TOOL as IMPORT_LOCAL_FILES;
 
 const VALID_GRANT_MINUTES: &[i64] = &[0, 5, 10, 60, 180, 1440];
 const MCP_POLICY_META_KEY: &str = "mcp_policy";
@@ -482,6 +484,7 @@ pub fn normalize_tool_name(tool: &str) -> &'static str {
         "run_task" => "run_task",
         "forward_ssh" => "forward_ssh",
         "forward_http" => "forward_http",
+        IMPORT_LOCAL_FILES => IMPORT_LOCAL_FILES,
         "save_category" => "save_category",
         "update_item_metadata" => "update_item_metadata",
         _ => "unknown",
@@ -595,6 +598,21 @@ pub(crate) fn category_move_expands_grants(
     if moved.trashed || moved.category.as_deref() == from {
         return Ok(false);
     }
+    any_live_grant(conn, key, vault_id, now, |grant| {
+        !grant.type_scope.is_empty()
+            && !category_matches(&grant.categories, from)
+            && authorized_fields_for_item(grant, moved).is_some()
+    })
+}
+
+// 按批扫描一次授权码，暂停中的授权恢复后仍然有效，也要纳入范围判断。
+fn any_live_grant(
+    conn: &Connection,
+    key: &[u8; 32],
+    vault_id: &str,
+    now: i64,
+    matches: impl Fn(&Grant) -> bool,
+) -> Result<bool> {
     let mut statement = conn.prepare("SELECT id,body FROM grants")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
@@ -602,11 +620,7 @@ pub(crate) fn category_move_expands_grants(
         let body: String = row.get(1)?;
         let grant: Grant =
             serde_json::from_slice(&unseal_with(key, vault_id, &format!("grant/{id}"), &body)?)?;
-        if matches!(grant.status(now), "active" | "paused")
-            && !grant.type_scope.is_empty()
-            && !category_matches(&grant.categories, from)
-            && authorized_fields_for_item(&grant, moved).is_some()
-        {
+        if matches!(grant.status(now), "active" | "paused") && matches(&grant) {
             return Ok(true);
         }
     }

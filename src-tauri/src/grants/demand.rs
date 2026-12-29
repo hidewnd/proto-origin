@@ -3,6 +3,7 @@ use super::*;
 use anyhow::{ensure, Context};
 use std::sync::Arc;
 
+mod import;
 mod task;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub struct Policy {
     pub ask_metadata: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub allow_organize: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub allow_import: bool,
     pub supplement: bool,
     pub restore_after_unlock: bool,
     pub exclude_types: BTreeSet<String>,
@@ -40,6 +43,7 @@ impl Default for Policy {
             enabled: false,
             ask_metadata: false,
             allow_organize: false,
+            allow_import: false,
             supplement: false,
             restore_after_unlock: false,
             exclude_types: BTreeSet::new(),
@@ -169,6 +173,25 @@ struct Operation {
 }
 
 impl Operation {
+    fn new(call: &AccessCall<'_>, manual: &str) -> Self {
+        Self {
+            target: Target {
+                source: call.source.clone(),
+                tool: call.tool,
+                item: String::new(),
+                stage: ApprovalStage::Access,
+            },
+            include_categories: false,
+            manual_id: manual.to_owned(),
+            binding: String::new(),
+            exact: hash(&call.args.to_string()),
+            fields: BTreeSet::new(),
+            method: String::new(),
+            key_item: None,
+            components: BTreeSet::new(),
+        }
+    }
+
     fn blocked_by(&self, denied: &Target) -> bool {
         self.target == *denied
             || (self.target.source == denied.source
@@ -202,9 +225,10 @@ impl Permit {
     }
 }
 
-// 后续确认和执行都依赖前面已批准的手机或限时授权。
+// 后续复核和执行依赖前次确认的文件身份、手机或限时权限。
 #[derive(Default)]
 struct Approval {
+    files: Vec<import::Stamp>,
     permit: Option<String>,
     phone: Option<String>,
 }
@@ -219,6 +243,29 @@ struct Request {
     details: Value,
     expires: i64,
     state: State,
+}
+
+impl Request {
+    // 离开待审批状态后只保留领取凭据和操作摘要，立即释放路径、命令等预览信息。
+    fn finish_review(&mut self, state: State) {
+        self.state = state;
+        self.view = Value::Null;
+        self.details = Value::Null;
+    }
+
+    // 先核对客户端、完整参数和目标版本，再一次性消费审批。执行失败也不能重放。
+    fn claim(&mut self, op: &mut Operation) -> Result<Approval> {
+        op.target.stage = self.operation.target.stage;
+        ensure!(self.operation == *op, "INACCESSIBLE");
+        match self.state {
+            State::Approved => self.state = State::Used,
+            State::Used => bail!("APPROVAL_USED"),
+            State::Denied => bail!("APPROVAL_DENIED"),
+            State::Waiting => bail!("INVALID_REQUEST"),
+            State::Cancelled => bail!("APPROVAL_CANCELLED"),
+        }
+        Ok(std::mem::take(&mut self.approved))
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -340,7 +387,10 @@ impl Session {
     }
 
     pub fn view(&self, id: &str) -> Option<Value> {
-        self.requests.get(id).map(|r| r.view.clone())
+        self.requests
+            .get(id)
+            .filter(|r| r.operation.target.tool != IMPORT_LOCAL_FILES)
+            .map(|r| r.view.clone())
     }
 
     pub fn waiting(&self, id: &str) -> bool {
@@ -419,7 +469,6 @@ impl Session {
                 "INACCESSIBLE"
             );
         }
-        let op = &r.operation;
         if !args["approved"].as_bool().context("INVALID_REQUEST")? {
             let seconds = args["cooldown"]
                 .as_u64()
@@ -428,10 +477,9 @@ impl Session {
                 (policy.cooldown_seconds as u64..=3600).contains(&seconds),
                 "INVALID_DURATION"
             );
-            r.view = Value::Null;
-            r.state = State::Denied;
+            r.finish_review(State::Denied);
             r.expires = now + seconds as i64;
-            let mut target = op.target.clone();
+            let mut target = r.operation.target.clone();
             if target.stage != ApprovalStage::Access {
                 target.tool = "forward_ssh";
             }
@@ -439,14 +487,13 @@ impl Session {
                 target: target.clone(),
                 expires: r.expires,
             });
-            audit(v, id, op, "denied", device);
+            audit(v, id, &r.operation, "denied", device);
             for other in self
                 .requests
                 .values_mut()
                 .filter(|x| x.state == State::Waiting && x.operation.blocked_by(&target))
             {
-                other.view = Value::Null;
-                other.state = State::Denied;
+                other.finish_review(State::Denied);
             }
             return Ok(());
         }
@@ -455,6 +502,19 @@ impl Session {
             minutes <= r.view["max_minutes"].as_u64().unwrap_or(0),
             "INVALID_DURATION"
         );
+        if r.operation.target.tool == IMPORT_LOCAL_FILES {
+            ensure!(
+                device == "desktop" && policy.allow_import && minutes == 0,
+                "INACCESSIBLE"
+            );
+            // 路径无法核实时终止本批，避免桌面报错后调用方仍在等待同一次批准。
+            let Ok(files) = import::confirm(&r.details) else {
+                r.finish_review(State::Cancelled);
+                audit(v, id, &r.operation, "inaccessible", device);
+                bail!("INACCESSIBLE");
+            };
+            r.approved.files = files;
+        }
         let scope = if minutes == 0 {
             "once"
         } else {
@@ -469,24 +529,23 @@ impl Session {
             );
             self.permits.push(Permit {
                 id: id.into(),
-                operation: op.clone(),
+                operation: r.operation.clone(),
                 scope: scope.into(),
                 expires: now + minutes as i64 * 60,
                 device: device.into(),
             });
         }
-        r.view = Value::Null;
         if device != "desktop" {
             r.approved.phone = Some(device.into());
         }
         r.pending_phone = None;
-        r.state = State::Approved;
+        r.finish_review(State::Approved);
         // 接近申请期限才批准时，为异步重提预留一次领取时间。
         r.expires = now + 60;
         audit(
             v,
             id,
-            op,
+            &r.operation,
             "approved",
             &format!("{device} · {scope} · {minutes}m"),
         );
@@ -497,8 +556,7 @@ impl Session {
         let req = self.requests.get_mut(id).context("APPROVAL_EXPIRED")?;
         ensure!(req.operation.target.source == *source, "INACCESSIBLE");
         if cancel && matches!(req.state, State::Waiting | State::Approved) {
-            req.view = Value::Null;
-            req.state = State::Cancelled;
+            req.finish_review(State::Cancelled);
             self.permits.retain(|p| p.id != id);
             self.running
                 .retain(|r| r.approved.permit.as_deref() != Some(id));
@@ -639,22 +697,7 @@ fn prepare_operation(
 ) -> Result<(Preview, Option<ForwardJob>)> {
     let (tool, args, now) = (call.tool, call.args, call.now);
     let p = &policy.on_demand;
-    let mut op = Operation {
-        include_categories: false,
-        target: Target {
-            source: call.source.clone(),
-            tool,
-            item: String::new(),
-            stage: ApprovalStage::Access,
-        },
-        manual_id: manual.to_owned(),
-        binding: String::new(),
-        exact: hash(&args.to_string()),
-        fields: BTreeSet::new(),
-        method: String::new(),
-        key_item: None,
-        components: BTreeSet::new(),
-    };
+    let mut op = Operation::new(call, manual);
     if tool == "run_task" {
         return task::prepare(v, policy, grant, op, call);
     }
@@ -902,7 +945,11 @@ impl Session {
             _ => bail!("INVALID_REQUEST"),
         };
         let args = Value::Object(args);
-        if matches!(tool, "save_category" | "update_item_metadata") && !token.trim().is_empty() {
+        if matches!(
+            tool,
+            "save_category" | "update_item_metadata" | IMPORT_LOCAL_FILES
+        ) && !token.trim().is_empty()
+        {
             record_audit(
                 &v.conn,
                 now,
@@ -1003,6 +1050,33 @@ impl Session {
             record_audit(&v.conn, now, None, tool, outcome, Some(source.label()));
             return result;
         }
+        // 文件导入只接受本批的桌面决定，不构造通用授权，也不查找可复用的限时许可。
+        if tool == IMPORT_LOCAL_FILES {
+            let (mut preview, files) = import::preview(v, p, &call).inspect_err(|e| {
+                record_audit(
+                    &v.conn,
+                    now,
+                    None,
+                    tool,
+                    audit_outcome(&e.to_string()),
+                    None,
+                )
+            })?;
+            let Some(id) = approval else {
+                return self.request(v, p, preview, None, Approval::default(), now);
+            };
+            let approved = previous
+                .context("APPROVAL_EXPIRED")?
+                .claim(&mut preview.op)?;
+            // 文件系统和存储错误可能含有路径，只向调用方返回固定错误码。
+            let (outcome, result) = match import::execute(v, files, &approved.files, now) {
+                Ok(plan) => ("ok", Ok(plan)),
+                Err(e) if e.to_string() == "VAULT_LOCKED" => ("locked", Err(e)),
+                Err(_) => ("inaccessible", Err(anyhow!("INACCESSIBLE"))),
+            };
+            audit(v, &id, &preview.op, outcome, "desktop");
+            return result;
+        }
         let manual_only = manual_forward.is_some();
         let (grant, mut preview, prepared) = if let Some(manual_plan) = manual_forward {
             manual_plan
@@ -1044,17 +1118,7 @@ impl Session {
         let mut grant_id = String::new();
         let mut approved = Approval::default();
         if let Some(id) = approval {
-            let request = previous.context("APPROVAL_EXPIRED")?;
-            op.target.stage = request.operation.target.stage;
-            ensure!(request.operation == *op, "INACCESSIBLE");
-            match request.state {
-                State::Approved => request.state = State::Used,
-                State::Used => bail!("APPROVAL_USED"),
-                State::Denied => bail!("APPROVAL_DENIED"),
-                State::Waiting => bail!("INVALID_REQUEST"),
-                State::Cancelled => bail!("APPROVAL_CANCELLED"),
-            }
-            approved = std::mem::take(&mut request.approved);
+            approved = previous.context("APPROVAL_EXPIRED")?.claim(op)?;
             grant_id = id;
         } else if manual_only
             && tool == "run_task"
@@ -1194,6 +1258,7 @@ impl Session {
             "expanded":target.tool == "list_authorized_items" && !op.manual_id.is_empty()
         });
         audit(v, &id, &op, "pending", "");
+        let desktop_only = target.tool == IMPORT_LOCAL_FILES;
         self.requests.insert(
             id.clone(),
             Request {
@@ -1202,6 +1267,7 @@ impl Session {
                 review_step: task_review.map(|(index, _)| index),
                 pending_phone: p
                     .approval_phone()
+                    .filter(|_| !desktop_only)
                     .and_then(|peer| peer["id"].as_str())
                     .map(str::to_owned),
                 view,

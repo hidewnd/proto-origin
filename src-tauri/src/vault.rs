@@ -82,6 +82,14 @@ impl Item {
     pub(crate) fn matches_label(&self, reference: &str) -> bool {
         self.name == reference || self.alias.as_deref() == Some(reference)
     }
+    pub(crate) fn ssh_key_reference(&self) -> Option<&str> {
+        if self.trashed || self.template_id() != "server" {
+            return None;
+        }
+        self.projected_value(self.find_field_by_key("key")?)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("-----BEGIN "))
+    }
     pub fn field_ids(&self) -> Vec<String> {
         ["name", "alias", "category", "notes", "expires"]
             .into_iter()
@@ -553,6 +561,24 @@ impl Vault {
         Ok(categories)
     }
 
+    // 导入只接收本机生成的新 ID，整批与同步队列一起提交。
+    pub(crate) fn insert_imported(&mut self, items: Vec<Item>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for item in items {
+            validate_item(&item)?;
+            let id = item.id.clone();
+            anyhow::ensure!(
+                !tx.prepare_cached("SELECT 1 FROM records WHERE id=?1")?
+                    .exists([&id])?,
+                "INACCESSIBLE"
+            );
+            write_record(&tx, &self.key, &self.id, &id, &Record::Item(item))?;
+        }
+        anyhow::ensure!(!crate::native::screen_locked(), "VAULT_LOCKED");
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn save_item_record(&mut self, item: Item, previous: Option<&Item>) -> Result<bool> {
         // 相同内容不能生成新版本，否则会误撤销按旧版本批准的操作并重复同步。
         if previous == Some(&item) {
@@ -562,18 +588,7 @@ impl Vault {
             if old.template_id() == "rsa" && (old.name != item.name || old.alias != item.alias) {
                 // 名称和别名可能仍是服务器的引用。整理权限不能代替用户改写服务器字段。
                 let records = self.items()?;
-                for server in &records {
-                    if server.template_id() != "server" || server.trashed {
-                        continue;
-                    }
-                    let Some(reference) = server
-                        .find_field_by_key("key")
-                        .and_then(|field| server.projected_value(field))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.starts_with("-----BEGIN "))
-                    else {
-                        continue;
-                    };
+                for reference in records.iter().filter_map(Item::ssh_key_reference) {
                     // 已按 ID 指定的引用不受重名影响。旧标签不能失效，也不能被另一把密钥占用。
                     if old.matches_label(reference) == item.matches_label(reference)
                         || records.iter().any(|key| key.id == reference)

@@ -1,3 +1,5 @@
+#[path = "../grants/import_spec.rs"]
+mod import_spec;
 #[allow(dead_code, unused_imports)]
 #[path = "../ipc.rs"]
 mod ipc;
@@ -158,6 +160,26 @@ fn tools_schema() -> Vec<Value> {
             "name": "forward_http",
             "description": "同一目标的连续请求请优先用 run_task。单次请求可按需申请，pending 时查询 get_approval_status。由 ProtoOrigin 终端内部使用已授权条目的凭据注入认证并代发 HTTP/HTTPS 请求，返回脱敏后的状态码、响应头和响应体，敏感凭据全程隔离。",
             "inputSchema": http
+        }),
+        json!({
+            "name": import_spec::TOOL,
+            "description": format!("仅限受信任客户端在已解锁且开启按需授权与本地文件导入时申请。只提交用户授权的绝对路径和非敏感元数据，切勿读取文件或传入正文、密码或授权码。每批须在桌面确认。仅新增 UTF-8 文本，每文件最多 {} KiB，保留原件。按顺序返回 imported 和 item_ref 或 duplicate。pending 时查询 get_approval_status，获批后用原参数和 approval_id 重提一次。失败或结果未知时不要自动重试。", import_spec::MAX_FILE_KIB),
+            "inputSchema": {
+                "type":"object", "required":["files"], "additionalProperties":false,
+                "properties":{
+                    "approval_id": approval,
+                    "files":{"type":"array","minItems":1,"maxItems":import_spec::MAX_FILES,"items":{
+                        "type":"object","required":["path","kind","name"],"additionalProperties":false,
+                        "properties":{
+                            "path":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PATH_CHARS,"description":"桌面端本机绝对路径，不接受链接。"},
+                            "kind":{"type":"string","enum":import_spec::DESTINATIONS.map(|(kind, _)| kind),"description":"私钥、令牌、安全笔记或恢复码。"},
+                            "name":{"type":"string","minLength":1,"maxLength":import_spec::MAX_NAME_CHARS},
+                            "category":{"type":["string","null"],"description":"已有分类 ID，省略或 null 为未分类。"},
+                            "purpose":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PURPOSE_CHARS,"description":"仅为新条目填写非敏感用途备注。"}
+                        }
+                    }}
+                }
+            }
         }),
         json!({
             "name": "save_category",
@@ -389,6 +411,12 @@ fn run() -> anyhow::Result<()> {
                                 "VAULT_LOCKED" => "Unlock the issuing vault in the desktop app.",
                                 "APPROVAL_DENIED" | "APPROVAL_COOLDOWN" => "User declined. Do not retry automatically.",
                                 "APPROVAL_USED" | "APPROVAL_EXPIRED" | "APPROVAL_CANCELLED" => "Approval ended. Do not replay the operation.",
+                                "AUTH_INVALID" | "INACCESSIBLE" if name == import_spec::TOOL => {
+                                    "Local file import requires a trusted client without a grant code. Check desktop import settings, file access and existing grants. Do not retry automatically."
+                                }
+                                "INVALID_REQUEST" if name == import_spec::TOOL => {
+                                    "Check the file list, absolute paths and metadata. Never send file contents."
+                                }
                                 "AUTH_INVALID" => {
                                     "Provide a valid temporary auth_code from ProtoOrigin (or set PROTOORIGIN_MCP_TOKEN)."
                                 }

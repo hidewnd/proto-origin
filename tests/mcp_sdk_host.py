@@ -24,6 +24,7 @@ async def main():
                 'forward_ssh',
                 'forward_http',
                 'get_approval_status',
+                'import_local_files',
                 'save_category',
                 'update_item_metadata',
             }

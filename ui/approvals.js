@@ -3,6 +3,7 @@ const DEFAULT_POLICY = {
   enabled: false,
   ask_metadata: false,
   allow_organize: false,
+  allow_import: false,
   supplement: false,
   restore_after_unlock: false,
   exclude_types: [],
@@ -22,7 +23,7 @@ const DEFAULT_POLICY = {
 };
 
 const POLICY_KEYS = Object.keys(DEFAULT_POLICY);
-const BOOL_KEYS = ["enabled", "ask_metadata", "allow_organize", "supplement", "restore_after_unlock", "ssh_all"];
+const BOOL_KEYS = POLICY_KEYS.filter((key) => typeof DEFAULT_POLICY[key] === "boolean");
 const NUM_RULES = {
   metadata_minutes: [0, 60],
   read_minutes: [0, 15],
@@ -43,6 +44,7 @@ function labels(t) {
     site: t("同站点所有请求（含删除）", "All requests on this origin, including DELETE"),
     server: t("当前服务器的基础查询", "Basic queries on this server"),
     read_fields: t("读取明文", "Read plaintext"),
+    import_local_files: t("本地文件导入", "Local file import"),
     run_task: t("任务审批", "Task approval"),
     forward_ssh: t("SSH 转发", "SSH forwarding"),
     elevation: t("SSH 提权", "SSH elevation"),
@@ -79,11 +81,7 @@ function formatLeft(expires, t) {
 function normalizeForCompare(v) {
   const sorted = (arr) => [...new Set(Array.isArray(arr) ? arr : [])].sort();
   return JSON.stringify({
-    enabled: Boolean(v.enabled),
-    ask_metadata: Boolean(v.ask_metadata),
-    allow_organize: Boolean(v.allow_organize),
-    supplement: Boolean(v.supplement),
-    restore_after_unlock: Boolean(v.restore_after_unlock),
+    ...Object.fromEntries(BOOL_KEYS.map((key) => [key, Boolean(v[key])])),
     exclude_types: sorted(v.exclude_types),
     exclude_categories: sorted(v.exclude_categories),
     exclude_items: sorted(v.exclude_items),
@@ -92,7 +90,6 @@ function normalizeForCompare(v) {
     read_minutes: Number(v.read_minutes),
     ssh_minutes: Number(v.ssh_minutes),
     http_minutes: Number(v.http_minutes),
-    ssh_all: Boolean(v.ssh_all),
     http_scope: v.http_scope,
     wait_seconds: Number(v.wait_seconds),
     expires_seconds: Number(v.expires_seconds),
@@ -351,6 +348,24 @@ function renderRequestPreview(req, { t, esc, kinds }) {
       </div>`;
     return `<div class="demand-preview">${overview}${bodyHtml}</div>`;
   };
+
+  if (d?.kind === "import") {
+    const fileKinds = {
+      rsa: t("私钥", "Private key"),
+      token: t("令牌", "Token"),
+      note: t("安全笔记", "Secure note"),
+      recovery: t("恢复码", "Recovery codes"),
+    };
+    const rows = d.files.map((file, index) => `
+      <li><span class="demand-task-index">${index + 1}</span>
+        <div class="demand-task-goal">
+          <div class="demand-task-command"><code dir="ltr">${esc(file.path)}</code></div>
+          <strong>${esc(file.name)}</strong> · ${esc(fileKinds[file.kind])} · ${esc(file.category_name ?? t("未分类", "Uncategorized"))}
+          ${file.purpose ? `<div class="muted">${esc(t("用途", "Purpose"))} · ${esc(file.purpose)}</div>` : ""}
+        </div>
+      </li>`).join("");
+    return { html: `<div class="demand-preview"><ol class="demand-task-steps">${rows}</ol></div>`, codeBlocks };
+  }
 
   const reasons = {
     administrator: t("管理员账号登录", "Administrator login"),
@@ -850,6 +865,13 @@ export function renderDemandSettings({
           t("允许受信任客户端整理元数据", "Allow trusted clients to organize metadata"),
           t("受信任程序可直接新建或重命名分类、修改条目标题、别名和分类，不能删除条目或修改密文字段。分类可见时，获准的无筛选查询还会列出所有可见分类（含空分类）。", "Trusted programs can create or rename categories and update item names, aliases and categories. They cannot delete items or edit secrets. Approved searches without filters also list all visible categories, including empty ones."),
           p.allow_organize,
+        )}
+
+        ${switchRow(
+          "allow_import",
+          t("允许受信任客户端申请导入本地文件", "Allow trusted clients to request local file imports"),
+          t("每批都须在桌面核对路径并确认。仅新增，不回传文件内容，不允许手动授权码或手机审批。", "Review each batch on this desktop. Only new items are created. File contents stay out of replies. Manual codes and phone approval are unavailable."),
+          p.allow_import,
         )}
 
         <div class="demand-exclusions-wrap" data-exclusions-wrap ${p.ask_metadata ? "" : "hidden"}>
@@ -1630,6 +1652,14 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
         title = info.title;
         allow = info.allow || t("仅本次执行", "Run once");
         warning = info.warning || "";
+      } else if (req.tool === "import_local_files") {
+        title = t("确认本地文件导入", "Review local files");
+        const count = req.details.files.length;
+        allow = t(`仅本次导入（${count} 个文件）`, `Import once (${count})`);
+        warning = t(
+          "请逐项核对路径和用途。仅允许读取清单中的文件并加密入库，保留原件，跳过重复项。AI 只收到状态和新条目 ID。请核对其他同步设备上的授权范围。",
+          "Check each path and purpose. Only listed files will be read and encrypted. Originals stay in place. Duplicates are skipped. AI receives only status and new item IDs. Check grants on other synced devices.",
+        );
       } else if (req.tool === "run_task") {
         title = t("确认任务清单", "Review task");
         allow = t("批准本次任务", "Approve task once");
@@ -1652,13 +1682,23 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
         if (approved && (!Number.isInteger(mins) || mins < 0 || mins > req.max_minutes)) {
           throw new Error(t(`授权时长须为 0–${req.max_minutes} 的整数分钟`, `Duration must be an integer from 0 to ${req.max_minutes} minutes`));
         }
-        await invoke("mcp_decide", {
-          id: req.id,
-          approved,
-          minutes: mins,
-          scope,
-          cooldown: Number(d.querySelector("[name=cooldown]").value),
-        });
+        try {
+          await invoke("mcp_decide", {
+            id: req.id,
+            approved,
+            minutes: mins,
+            scope,
+            cooldown: Number(d.querySelector("[name=cooldown]").value),
+          });
+        } catch (e) {
+          if (req.tool === "import_local_files" && approved && String(e) === "INACCESSIBLE") {
+            throw new Error(t(
+              "已取消本批导入。请检查文件是否可读、大小是否符合限制，并确认路径不含链接。",
+              "Import cancelled. Check file permissions, sizes and paths. Links are not allowed.",
+            ));
+          }
+          throw e;
+        }
       };
       const cooldownOptions = [req.cooldown, ...[300, 900, 3600].filter((v) => v > req.cooldown)];
       const cooldownOptionsHtml = cooldownOptions
