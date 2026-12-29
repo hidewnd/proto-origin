@@ -1,24 +1,29 @@
 // 两个入口共用核对表。正文、文件身份与内容摘要都只在 Rust 侧处理。
 export const IMPORT_TOOL = "import_local_files";
-export const FILE_IMPORT_LIMITS = { files: 16, name: 100, purpose: 300 };
+export const FILE_IMPORT_LIMITS = { files: 16, name: 100 };
 export const shortId = (id) => String(id ?? "").slice(0, 8);
 
-export function setActionDisabled(button, disabled) {
-  button.disabled = disabled;
-  button.dataset.unavailable = String(disabled);
+function noteChoice(t, { selected = true, marked = false } = {}) {
+  return `<label class="file-note-choice">
+    <input type="checkbox" data-edit-notes ${selected ? "" : "disabled"} ${selected && marked ? "checked" : ""}>
+    <span>${t("允许本机受信任客户端编辑或清空这条非敏感备注", "Allow trusted local clients to edit or clear this non-sensitive note")}
+      <small>${t("需开启元数据和备注整理，不授予读取权限。", "Requires metadata and note editing. Grants no read access.")}</small>
+    </span>
+  </label>`;
 }
 
-export function fileKinds(t) {
-  return {
-    rsa: t("SSH 私钥", "SSH private key"),
-    ssh_public_key: t("SSH 公钥", "SSH public key"),
-    token: t("令牌", "Token"),
-    note: t("安全笔记", "Secure note"),
-    recovery: t("恢复码", "Recovery codes"),
-  };
+function fileSelection(root) {
+  const selected = [];
+  const notes_editable = [];
+  for (const pick of root.querySelectorAll("[data-pick]:checked")) {
+    const index = Number(pick.value);
+    selected.push(index);
+    if (pick.closest("[data-file-row]").querySelector("[data-edit-notes]:checked")) notes_editable.push(index);
+  }
+  return { selected, notes_editable };
 }
 
-export function syncHint(synced, t) {
+function syncHint(synced, t) {
   return synced
     ? t(
         "已开启同步，新凭据将加密同步至已配对设备；接收端已有授权码需单独确认后才可访问。",
@@ -55,20 +60,28 @@ export function describeGrantAccess(grant, { t, date, fieldLabel }) {
   };
 }
 
-function grantLabel(grant, t) {
+function syncBanner(synced, t, esc) {
+  const icon = synced ? "icons/sync.png" : "icons/safe.png";
+  const cls = synced ? "is-synced" : "is-local";
+  return `<p class="file-sync ${cls}">
+    <span class="glyph file-sync-icon" style="--glyph:url('${icon}')" aria-hidden="true"></span>
+    <span>${esc(syncHint(synced, t))}</span>
+  </p>`;
+}
+
+function renderGrantCard(grant, t, esc) {
   const info = describeGrantAccess(grant, { t });
-  return [
-    info.title,
-    info.shortId,
-    info.modeText,
-    info.accessText,
-    info.fieldsText,
-    info.statusText,
-    info.expiresText,
-    info.isolationWarning,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const meta = [info.modeText, info.fieldsText, info.statusText, info.expiresText].filter(Boolean).join(" · ");
+  const accessClass = info.directPlaintext ? "error" : info.hasSecret ? "warn" : "inactive";
+  return `<div class="file-grant">
+    <div class="file-grant-head">
+      <strong>${esc(info.title)}</strong>
+      <code class="file-grant-id">${esc(info.shortId)}</code>
+      <span class="mcp-status ${accessClass}">${esc(info.accessText)}</span>
+    </div>
+    ${meta ? `<div class="file-grant-meta">${esc(meta)}</div>` : ""}
+    ${info.isolationWarning ? `<div class="file-grant-warn">${esc(info.isolationWarning)}</div>` : ""}
+  </div>`;
 }
 
 const NON_EDITABLE_PROBLEMS = new Set(["skipped", "unreadable", "wsl", "size", "text", "duplicate"]);
@@ -76,7 +89,72 @@ const NON_EDITABLE_PROBLEMS = new Set(["skipped", "unreadable", "wsl", "size", "
 export function mountFileReview(dialog, initial, { t, esc, invoke, requestId, onResize }) {
   const root = dialog.querySelector("[data-file-review]");
   const primary = dialog.querySelector(".actions .primary");
-  const kinds = fileKinds(t);
+  const kinds = {
+    rsa: t("SSH 私钥", "SSH private key"),
+    ssh_public_key: t("SSH 公钥", "SSH public key"),
+    certificate: t("TLS 证书", "TLS certificate"),
+    token: t("令牌", "Token"),
+    note: t("安全笔记", "Secure note"),
+    recovery: t("恢复码", "Recovery codes"),
+  };
+  const hints = {
+    ssh_public_key: t("仅保存公钥主体，自动去除末尾注释。公钥为非密文字段。", "Only key data is stored. The comment is removed. The public key is a non-secret field."),
+    certificate: t("仅接受纯 PEM 证书或证书链，写入非密文字段。请勿包含私钥。", "Only PEM certificates or chains are accepted. The certificate field is non-secret. Do not include private keys."),
+  };
+  let data = initial;
+  let dirty = false;
+
+  function syncButtons() {
+    const n = root.querySelectorAll("[data-pick]:checked").length;
+    primary.disabled = !dirty && !n;
+    primary.dataset.unavailable = String(primary.disabled);
+    if (!data.revision) {
+      primary.textContent = t(`仅本次导入（${n} 个文件）`, `Import once (${n})`);
+      return;
+    }
+    primary.textContent = dirty ? t("重新核对", "Review changes") : t(`确认导入（${n}）`, `Import selected (${n})`);
+    root.querySelector("[role=status]").textContent = dirty
+      ? t("修改后请重新核对。", "Review changes before importing.")
+      : t(`已选 ${n} / ${data.files.length} 项`, `${n} of ${data.files.length} selected`);
+  }
+
+  root.addEventListener("change", ({ target }) => {
+    if (!target.hasAttribute("data-pick")) return;
+    const note = target.closest("[data-file-row]").querySelector("[data-edit-notes]");
+    if (note) {
+      note.disabled = !target.checked;
+      if (!target.checked) note.checked = false;
+    }
+    syncButtons();
+  });
+
+  // 首次审批只展示客户端提交的路径和元数据，桌面确认读取后才有复核版本号。
+  if (!initial.revision) {
+    const rows = initial.files.map((file, index) => {
+      const hint = hints[file.kind];
+      const categoryLabel = file.category_name ?? t("未分类", "Uncategorized");
+      return `<li class="file-entry is-preview" data-file-row>
+        <div class="file-preview-head">
+          <label class="file-preview-pick">
+            <input type="checkbox" data-pick checked value="${index}" aria-label="${esc(t("读取", "Read") + " " + file.name)}">
+            <strong class="file-entry-title">${esc(file.name)}</strong>
+          </label>
+          <div class="file-entry-tags">
+            <span class="file-tag is-kind">${esc(kinds[file.kind])}</span>
+            <span class="file-tag is-cat">${esc(categoryLabel)}</span>
+          </div>
+        </div>
+        <div class="file-path-box"><code dir="ltr">${esc(file.path)}</code></div>
+        ${file.purpose ? `<div class="file-purpose-box"><span class="file-purpose-label">${esc(t("用途", "Purpose"))}</span><span class="file-purpose-text">${esc(file.purpose)}</span></div>` : ""}
+        ${hint ? `<p class="file-kind-hint">${esc(hint)}</p>` : ""}
+        ${noteChoice(t)}
+      </li>`;
+    }).join("");
+    root.innerHTML = `${syncBanner(initial.synced, t, esc)}<ol class="file-preview-list">${rows}</ol>`;
+    syncButtons();
+    return { decision: () => fileSelection(root) };
+  }
+
   const problems = {
     skipped: t("本次未勾选读取", "Unchecked"),
     duplicate: t("同批重复选择同一文件，已跳过", "Duplicate file in batch; skipped"),
@@ -85,6 +163,10 @@ export function mountFileReview(dialog, initial, { t, esc, invoke, requestId, on
     public_key: t(
       "需为单行 OpenSSH 公钥（支持 Ed25519、RSA、ECDSA）",
       "Requires a single-line OpenSSH public key (Ed25519, RSA, or ECDSA)",
+    ),
+    certificate: t(
+      "请选择仅含 X.509 证书的 PEM 文件，不能包含私钥、说明或其他内容",
+      "Choose a PEM file containing only X.509 certificates, with no private keys, comments, or other data",
     ),
     metadata: t(
       "名称、分类或用途为空、超长或含控制字符",
@@ -107,12 +189,8 @@ export function mountFileReview(dialog, initial, { t, esc, invoke, requestId, on
       "Only non-empty UTF-8 text without control characters is supported",
     ),
   };
-  let data = initial;
-  let dirty = false;
-
   const picker = (name, options) => `<span class="ef-select"><select data-native name="${name}">${options}</select>
     <span class="glyph ef-select-chevron" style="--glyph:url('icons/down.png')" aria-hidden="true"></span></span>`;
-  const chosen = () => [...root.querySelectorAll("[data-pick]:checked")].map((input) => Number(input.value));
 
   function categoryOptions(file) {
     const list = data.categories.map(
@@ -132,7 +210,7 @@ export function mountFileReview(dialog, initial, { t, esc, invoke, requestId, on
 
   function renderFields(file, label) {
     const typeControl = requestId
-      ? `<strong>${esc(label)}</strong>`
+      ? `<span class="file-readonly-val">${esc(label)}</span>`
       : picker(
           "kind",
           data.kinds
@@ -141,9 +219,9 @@ export function mountFileReview(dialog, initial, { t, esc, invoke, requestId, on
         );
     const extraFields = !requestId
       ? `<label class="file-new" ${file.new_category == null ? "hidden" : ""}>${t("新分类名称", "New category name")}<input name="new_category" maxlength="${FILE_IMPORT_LIMITS.name}" autocomplete="off" value="${esc(file.new_category)}"></label>
-         <label class="file-purpose">${t("用途说明（可选）", "Purpose note (optional)")}<input name="purpose" maxlength="${FILE_IMPORT_LIMITS.purpose}" autocomplete="off" value="${esc(file.purpose)}"></label>`
+         <label class="file-purpose">${t("非敏感用途说明（可选）", "Non-sensitive purpose (optional)")}<textarea name="purpose" rows="2" maxlength="${data.purpose_limit}" autocomplete="off">${esc(file.purpose)}</textarea></label>`
       : file.purpose
-        ? `<div class="file-purpose">${t("用途", "Purpose")} · ${esc(file.purpose)}</div>`
+        ? `<div class="file-purpose file-purpose-box"><span class="file-purpose-label">${t("用途", "Purpose")}</span><span class="file-purpose-text">${esc(file.purpose)}</span></div>`
         : "";
     return `<div class="file-inputs">
       <label>${t("名称", "Name")}<input name="name" value="${esc(file.name)}" maxlength="${FILE_IMPORT_LIMITS.name}" autocomplete="off"></label>
@@ -154,56 +232,62 @@ export function mountFileReview(dialog, initial, { t, esc, invoke, requestId, on
   }
 
   function renderEntry(file, check, index, retain) {
-    const pick = !check.problem && (retain ? retain.includes(index) : !check.similar);
+    const pick = !check.problem && (retain ? retain.selected.includes(index) : !check.similar);
     const editable = !NON_EDITABLE_PROBLEMS.has(check.problem);
     const label = kinds[file.kind];
-    const body = editable ? renderFields(file, label) : `<div>${esc(file.name)} · ${esc(label)}</div>`;
-    const publicKeyNote =
-      file.kind === "ssh_public_key"
-        ? `<small>${t("仅保存公钥主体（自动去除末尾注释，属非密文字段）", "Stores key data only (comment stripped; non-secret field)")}</small>`
-        : "";
+    const isSimilar = Boolean(check.similar && check.problem !== "duplicate");
+    const stateClasses = [
+      check.problem ? "is-blocked" : "",
+      isSimilar ? "is-similar" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const body = editable
+      ? renderFields(file, label)
+      : `<div class="file-readonly-summary"><strong class="file-entry-title">${esc(file.name)}</strong><span class="file-tag is-kind">${esc(label)}</span></div>`;
+    const hint = hints[file.kind];
+    const marked = (retain?.notes_editable ?? data.notes_editable).includes(index);
     const problemNote = check.problem ? `<p class="file-problem">${esc(problems[check.problem])}</p>` : "";
-    const similarNote =
-      check.similar && check.problem !== "duplicate"
-        ? `<p class="file-problem">${t("与已有凭据内容相同，勾选可另存副本", "Content matches an existing item; check to save a copy")}</p>`
-        : "";
-    const grants = check.grants
-      .map((grant) => `<small class="file-grant">${esc(grantLabel(grant, t))}</small>`)
-      .join("");
-    return `<article class="file-entry" data-index="${index}">
+    const similarNote = isSimilar
+      ? `<p class="file-warning">${t("与已有凭据内容相同，勾选可另存副本", "Content matches an existing item; check to save a copy")}</p>`
+      : "";
+    const grants = check.grants.length
+      ? `<div class="file-grants-wrap">
+          <div class="file-grants-title">${esc(t(`命中 ${check.grants.length} 项已有授权`, `Matches ${check.grants.length} existing grant(s)`))}</div>
+          ${check.grants.map((grant) => renderGrantCard(grant, t, esc)).join("")}
+        </div>`
+      : "";
+    return `<article class="file-entry ${stateClasses}" data-file-row>
       <label class="file-path"><input type="checkbox" data-pick value="${index}" ${check.problem ? "disabled" : ""} ${pick ? "checked" : ""}>
         <code dir="ltr">${esc(file.path)}</code></label>
       ${body}
-      ${publicKeyNote}
+      ${hint ? `<p class="file-kind-hint">${esc(hint)}</p>` : ""}
+      ${editable ? noteChoice(t, { selected: pick, marked }) : ""}
       ${problemNote}
       ${similarNote}
       ${grants}
     </article>`;
   }
 
-  function syncButtons() {
-    const n = chosen().length;
-    primary.textContent = dirty ? t("重新核对", "Review changes") : t(`确认导入（${n}）`, `Import selected (${n})`);
-    setActionDisabled(primary, !dirty && !n);
-    root.querySelector("[role=status]").textContent = dirty
-      ? t("修改后请重新核对。", "Review changes before importing.")
-      : t(`已选 ${n} / ${data.files.length} 项`, `${n} of ${data.files.length} selected`);
-  }
-
   function render(retain) {
-    root.innerHTML = `<p class="file-sync">${esc(syncHint(data.synced, t))}</p>
-      <div class="file-count"><strong role="status"></strong><span>${t("原文件保持不变", "Originals unchanged")}</span></div>
+    root.innerHTML = `${syncBanner(data.synced, t, esc)}
+      <div class="file-count"><strong role="status"></strong><span class="file-immutable-pill">${t("原文件保持不变", "Originals unchanged")}</span></div>
       ${data.files.map((file, index) => renderEntry(file, data.checks[index], index, retain)).join("")}`;
     syncButtons();
     onResize?.(dialog);
   }
 
   root.addEventListener("input", (event) => {
-    if (!event.target.hasAttribute("data-pick")) dirty = true;
+    if (!event.target.name) return;
+    if (event.target.name === "purpose") {
+      event.target.closest("article").querySelector("[data-edit-notes]").checked = false;
+    }
+    dirty = true;
     syncButtons();
   });
   root.addEventListener("change", (event) => {
-    if (!event.target.hasAttribute("data-pick")) dirty = true;
+    if (!event.target.name) return;
+    dirty = true;
     if (event.target.name === "category" && !requestId) {
       const extra = event.target.closest("article").querySelector(".file-new");
       extra.hidden = event.target.value !== "new";
@@ -218,10 +302,10 @@ export function mountFileReview(dialog, initial, { t, esc, invoke, requestId, on
       return data.revision;
     },
     async decision() {
+      const selection = fileSelection(root);
       if (!dirty) {
-        const selected = chosen();
-        if (!selected.length) throw t("请至少选择一个可导入文件", "Select at least one available file");
-        return { revision: data.revision, selected };
+        if (!selection.selected.length) throw t("请至少选择一个可导入文件", "Select at least one available file");
+        return { revision: data.revision, ...selection };
       }
       const files = [...root.querySelectorAll("article")].map((row, i) => {
         const file = { ...data.files[i] };
@@ -237,7 +321,6 @@ export function mountFileReview(dialog, initial, { t, esc, invoke, requestId, on
         }
         return file;
       });
-      const retain = chosen();
       const next = await invoke(requestId ? "mcp_import_review" : "file_import_review", {
         id: requestId,
         revision: data.revision,
@@ -245,10 +328,10 @@ export function mountFileReview(dialog, initial, { t, esc, invoke, requestId, on
       });
       if (!dialog.open) return;
       // 修改后新增的重复提示必须重新勾选，避免沿用旧清单的选择。
-      const approved = retain.filter((i) => !next.checks[i].similar || data.checks[i].similar);
+      selection.selected = selection.selected.filter((i) => !next.checks[i].similar || data.checks[i].similar);
       data = next;
       dirty = false;
-      render(approved);
+      render(selection);
     },
   };
 }

@@ -651,12 +651,7 @@ impl Vault {
         let tx = self.conn.transaction()?;
         if let Some(enabled) = permission {
             if enabled {
-                let name = notes_permission_key(&id);
-                set_meta(
-                    &tx,
-                    &name,
-                    &seal_with(&self.key, &self.id, &name, &item.notes_digest()?)?,
-                )?;
+                grant_notes_permission(&tx, &self.key, &self.id, &item)?;
             } else {
                 clear_notes_permission(&tx, &id)?;
             }
@@ -766,6 +761,20 @@ impl Vault {
 fn fixed_fields(kind: &str) -> Result<Vec<(&'static str, &'static str, &'static str)>> {
     templates::fixed(kind)
 }
+fn grant_notes_permission(
+    tx: &Transaction,
+    key: &[u8; 32],
+    vault_id: &str,
+    item: &Item,
+) -> Result<()> {
+    let name = notes_permission_key(&item.id);
+    set_meta(
+        tx,
+        &name,
+        &seal_with(key, vault_id, &name, &item.notes_digest()?)?,
+    )
+}
+
 pub(crate) fn clear_notes_permission(tx: &Transaction, id: &str) -> Result<()> {
     tx.execute("DELETE FROM meta WHERE key=?1", [notes_permission_key(id)])?;
     Ok(())

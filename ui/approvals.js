@@ -1,5 +1,5 @@
 // 本文件只负责展示和收集选择。时限、可选范围、最终决定由桌面核心校验。
-import { IMPORT_TOOL, fileKinds, mountFileReview, setActionDisabled, syncHint } from "./file-import.js";
+import { IMPORT_TOOL, mountFileReview } from "./file-import.js";
 
 const DEFAULT_POLICY = {
   enabled: false,
@@ -7,6 +7,7 @@ const DEFAULT_POLICY = {
   allow_organize: false,
   allow_notes: false,
   allow_import: false,
+  import_roots: [],
   supplement: false,
   restore_after_unlock: false,
   exclude_types: [],
@@ -27,6 +28,7 @@ const DEFAULT_POLICY = {
 
 const POLICY_KEYS = Object.keys(DEFAULT_POLICY);
 const BOOL_KEYS = POLICY_KEYS.filter((key) => typeof DEFAULT_POLICY[key] === "boolean");
+const LIST_KEYS = POLICY_KEYS.filter((key) => Array.isArray(DEFAULT_POLICY[key]));
 const NUM_RULES = {
   metadata_minutes: [0, 60],
   read_minutes: [0, 15],
@@ -47,7 +49,7 @@ function labels(t) {
     site: t("同站点所有请求（含删除）", "All requests on this origin, including DELETE"),
     server: t("当前服务器的基础查询", "Basic queries on this server"),
     read_fields: t("读取明文", "Read plaintext"),
-    import_local_files: t("本地文件导入", "Local file import"),
+    [IMPORT_TOOL]: t("本地文件导入", "Local file import"),
     run_task: t("任务审批", "Task approval"),
     forward_ssh: t("SSH 转发", "SSH forwarding"),
     elevation: t("SSH 提权", "SSH elevation"),
@@ -85,18 +87,9 @@ function normalizeForCompare(v) {
   const sorted = (arr) => [...new Set(Array.isArray(arr) ? arr : [])].sort();
   return JSON.stringify({
     ...Object.fromEntries(BOOL_KEYS.map((key) => [key, Boolean(v[key])])),
-    exclude_types: sorted(v.exclude_types),
-    exclude_categories: sorted(v.exclude_categories),
-    exclude_items: sorted(v.exclude_items),
-    hidden: sorted(v.hidden),
-    metadata_minutes: Number(v.metadata_minutes),
-    read_minutes: Number(v.read_minutes),
-    ssh_minutes: Number(v.ssh_minutes),
-    http_minutes: Number(v.http_minutes),
+    ...Object.fromEntries(LIST_KEYS.map((key) => [key, sorted(v[key])])),
+    ...Object.fromEntries(Object.keys(NUM_RULES).map((key) => [key, Number(v[key])])),
     http_scope: v.http_scope,
-    wait_seconds: Number(v.wait_seconds),
-    expires_seconds: Number(v.expires_seconds),
-    cooldown_seconds: Number(v.cooldown_seconds),
     phone: v.phone?.id || null,
   });
 }
@@ -353,18 +346,7 @@ function renderRequestPreview(req, { t, esc, kinds }) {
   };
 
   if (d?.kind === "import") {
-    if (d.revision) return { html: "<div data-file-review></div>", codeBlocks };
-    const kinds = fileKinds(t);
-    const rows = d.files.map((file, index) => `
-      <li><input type="checkbox" data-read-file checked value="${index}" aria-label="${esc(t("读取", "Read") + " " + file.name)}">
-        <div class="demand-task-goal">
-          <div class="demand-task-command"><code dir="ltr">${esc(file.path)}</code></div>
-          <strong>${esc(file.name)}</strong> · ${esc(kinds[file.kind])} · ${esc(file.category_name ?? t("未分类", "Uncategorized"))}
-          ${file.kind === "ssh_public_key" ? `<div class="muted">${t("仅保存公钥主体（自动去除末尾注释，属非密文字段）", "Stores key data only (comment stripped; non-secret field)")}</div>` : ""}
-          ${file.purpose ? `<div class="muted">${esc(t("用途", "Purpose"))} · ${esc(file.purpose)}</div>` : ""}
-        </div>
-      </li>`).join("");
-    return { html: `<div class="demand-preview"><p class="file-sync">${esc(syncHint(d.synced, t))}</p><ol class="demand-task-steps">${rows}</ol></div>`, codeBlocks };
+    return { html: "<div data-file-review></div>", codeBlocks };
   }
 
   const reasons = {
@@ -870,16 +852,31 @@ export function renderDemandSettings({
         ${switchRow(
           "allow_notes",
           t("允许整理已标记的非敏感备注", "Allow editing marked non-sensitive notes"),
-          t("需同时开启元数据整理并在条目编辑页逐条勾选。仅允许填写或替换用途说明，不可清空备注，也不开放读取。", "Requires metadata organization and per-item opt-in. Allows setting or replacing purpose notes only; cannot clear notes or grant read access."),
+          t("需开启元数据整理，并在导入或编辑时逐条勾选。允许填写、替换或清空多行用途说明，不授予读取权限。", "Requires metadata organization and per-item opt-in during import or editing. Allows setting, replacing, or clearing multiline notes. Grants no read access."),
           p.allow_notes,
         )}
 
         ${switchRow(
           "allow_import",
           t("允许受信任客户端申请导入本地文件", "Allow trusted clients to request local file imports"),
-          t("每批须在桌面核对路径并确认。仅新增、不回传文件内容，不支持手动授权码或手机审批。", "Review paths on this desktop for each batch. New items only; contents stay local and phone/code approval is disabled."),
+          t("仅限下方目录及其子目录，每批仍须在桌面确认。只新增条目，不回传文件内容。", "Only files in the folders below and their subfolders qualify. Review each batch on this desktop. New items only, no contents returned."),
           p.allow_import,
         )}
+        <div class="demand-import-folders" data-import-folders>
+          <div class="demand-import-folders-head">
+            <div class="demand-import-folders-title">
+              <span class="glyph" style="--glyph:url('icons/folder.png')" aria-hidden="true"></span>
+              <strong>${h(t("允许导入的目录", "Allowed import folders"))}</strong>
+              <span class="mcp-type-count" data-root-count>0</span>
+            </div>
+            <button type="button" class="mcp-mini-btn demand-add-root-btn" data-add-root>
+              <span class="glyph" style="--glyph:url('icons/plus.png')" aria-hidden="true"></span>
+              <span>${h(t("添加目录…", "Add folder…"))}</span>
+            </button>
+          </div>
+          <div data-root-list aria-live="polite"></div>
+          <p class="demand-import-folders-hint">${h(t("仅对本机当前协议库生效。请选择具体目录，不能使用磁盘根目录或链接。", "Applies to this vault on this device. Choose a specific folder, not a drive root or link."))}</p>
+        </div>
 
         <div class="demand-exclusions-wrap" data-exclusions-wrap ${p.ask_metadata ? "" : "hidden"}>
           <div class="demand-exclusion-grid">
@@ -1070,6 +1067,21 @@ export function renderDemandSettings({
   const advancedDetails = form.querySelector("[data-advanced]");
   let onlyExcluded = false;
 
+  const rootList = form.querySelector("[data-root-list]");
+  const addRoot = form.querySelector("[data-add-root]");
+  const importFoldersEl = form.querySelector("[data-import-folders]");
+  const rootCountBadge = form.querySelector("[data-root-count]");
+  const renderRoots = (roots) => {
+    rootList.innerHTML = roots.map((root) => `
+      <div class="demand-root-row" data-root-row>
+        <input type="hidden" name="import_roots" value="${h(root)}">
+        <span class="glyph demand-root-icon" style="--glyph:url('icons/folder.png')" aria-hidden="true"></span>
+        <code class="demand-root-path" dir="ltr">${h(root)}</code>
+        <button type="button" class="mcp-mini-btn demand-root-remove" data-remove-root aria-label="${h(t("移除目录", "Remove folder") + " " + root)}">${h(t("移除", "Remove"))}</button>
+      </div>`).join("") || `<div class="demand-root-empty" data-root-empty>${h(t("尚未添加目录，所有 MCP 文件导入申请都会被拒绝。", "No folders added. All MCP file import requests will be denied."))}</div>`;
+  };
+  renderRoots(p.import_roots);
+
   const ensurePhoneOption = (peerObj, selectIt = false) => {
     if (!peerObj?.id) return;
     peers.set(peerObj.id, peerObj);
@@ -1126,6 +1138,7 @@ export function renderDemandSettings({
   };
 
   const applyPolicyToForm = (target) => {
+    renderRoots(target.import_roots);
     for (const k of BOOL_KEYS) {
       form.elements.namedItem(k).checked = Boolean(target[k]);
     }
@@ -1180,6 +1193,22 @@ export function renderDemandSettings({
     offBannerEl.hidden = v.enabled;
     sectionsEl.classList.toggle("is-muted", !v.enabled);
     form.querySelector("[data-exclusions-wrap]").hidden = !v.ask_metadata;
+    importFoldersEl.hidden = !v.allow_import && !v.import_roots.length;
+    const rootCount = v.import_roots.length;
+    const emptyWarn = v.allow_import && rootCount === 0;
+    importFoldersEl.classList.toggle("is-empty-warn", emptyWarn);
+    if (rootCountBadge) {
+      if (rootCount > 0) {
+        rootCountBadge.textContent = t(`已选 ${rootCount}`, `${rootCount}`);
+        rootCountBadge.className = "mcp-type-count active";
+      } else if (emptyWarn) {
+        rootCountBadge.textContent = t("未配置", "Required");
+        rootCountBadge.className = "mcp-type-count is-bad";
+      } else {
+        rootCountBadge.textContent = "0";
+        rootCountBadge.className = "mcp-type-count";
+      }
+    }
 
     // 规则计数与 pill 高亮
     for (const key of ["exclude_types", "exclude_categories", "exclude_items", "hidden"]) {
@@ -1364,6 +1393,34 @@ export function renderDemandSettings({
   if (searchInput) {
     searchInput.addEventListener("input", filterItems);
   }
+
+  addRoot.addEventListener("click", () =>
+    run(async () => {
+      addRoot.disabled = true;
+      try {
+        const root = await invoke("file_import_pick_root");
+        if (!alive() || !root) return;
+        const roots = Array.from(rootList.querySelectorAll("input"), (input) => input.value);
+        if (roots.includes(root)) return toast(t("这个目录已添加", "Folder already added"));
+        renderRoots([...roots, root]);
+        updateUI();
+      } catch (error) {
+        if (String(error) === "IMPORT_ROOT") {
+          throw new Error(t("请选择本地磁盘或 WSL 中的具体目录，不能选择根目录。", "Select a local or WSL folder below the filesystem root."));
+        }
+        throw error;
+      } finally {
+        addRoot.disabled = false;
+      }
+    }),
+  );
+  rootList.addEventListener("click", (event) => {
+    const remove = event.target.closest("[data-remove-root]");
+    if (!remove) return;
+    remove.closest("[data-root-row]")?.remove();
+    if (!rootList.querySelector("[data-root-row]")) renderRoots([]);
+    updateUI();
+  });
 
   scanPhoneBtn.addEventListener("click", () =>
     run(async () => {
@@ -1661,8 +1718,6 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
         warning = info.warning || "";
       } else if (req.tool === IMPORT_TOOL) {
         title = req.details.revision ? t("核对导入清单", "Review selected files") : t("确认本地文件导入", "Review local files");
-        const count = req.details.files.length;
-        allow = t(`仅本次导入（${count} 个文件）`, `Import once (${count})`);
         warning = req.details.revision
           ? t("以下文件需要核对后才可导入；请改名、调整分类或取消勾选。", "These files need review before importing. Rename, recategorize, or uncheck them.")
           : t("仅读取所选路径并加密新增，原文件保留；若存在重复或冲突将进入二次核对。",
@@ -1693,9 +1748,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
         try {
           let selection;
           if (approved && req.tool === IMPORT_TOOL) {
-            selection = fileReview ? await fileReview.decision() : {
-              selected: [...d.querySelectorAll("[data-read-file]:checked")].map(box => Number(box.value)),
-            };
+            selection = await fileReview.decision();
             if (!selection) return false;
           }
           await invoke("mcp_decide", {
@@ -1789,17 +1842,7 @@ export function approvalPresenter({ invoke, t, esc, modal, error, unlocked, onPr
       d.dataset.id = req.id;
       d.classList.add("connection-dialog", "demand-dialog");
       if (req.tool === IMPORT_TOOL) {
-        if (req.details.revision) {
-          fileReview = mountFileReview(d, req.details, { t, esc, invoke, requestId: req.id, onResize });
-        } else {
-          d.addEventListener("change", event => {
-            if (!event.target.hasAttribute("data-read-file")) return;
-            const n = d.querySelectorAll("[data-read-file]:checked").length;
-            const primary = d.querySelector(".actions .primary");
-            setActionDisabled(primary, !n);
-            primary.textContent = t(`仅本次导入（${n} 个文件）`, `Import once (${n})`);
-          });
-        }
+        fileReview = mountFileReview(d, req.details, { t, esc, invoke, requestId: req.id, onResize });
       }
       wirePreviewControls(d, preview.codeBlocks, t, onResize);
       const input = d.querySelector("[name=minutes]");

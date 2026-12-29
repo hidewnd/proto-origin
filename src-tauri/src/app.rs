@@ -263,6 +263,10 @@ fn lock_active(
     Ok(state)
 }
 
+fn import_active(engine: &Mutex<Engine>, generation: u64, id: &str) -> bool {
+    lock_active(engine, generation).is_ok_and(|state| state.approvals.import_active(id))
+}
+
 fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Value> {
     if action == "battery_status" {
         return native::battery_status();
@@ -282,12 +286,7 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
         }
     };
     // 每个待读取文件和等待中的 WSL 子进程都服从同一解锁会话。
-    let active = || {
-        runtime
-            .engine
-            .lock()
-            .is_ok_and(|state| state.is_active_session(generation))
-    };
+    let active = || lock_active(&runtime.engine, generation).is_ok();
     let result = match action {
         "locked_view_ready" => {
             let locked = guard(&runtime.engine)?.vault.is_none();
@@ -571,7 +570,9 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
                 )?
             };
             // WSL 启动和文件读取不能阻塞用户锁库。只在原会话仍有效时接纳本地核对结果。
-            let checked = scan.map(|scan| scan.read(&active)).transpose()?;
+            let checked = scan
+                .map(|scan| scan.read(&|id| import_active(&runtime.engine, generation, id)))
+                .transpose()?;
             let mut state = lock_active(&runtime.engine, generation)?;
             let Engine {
                 vault, approvals, ..
@@ -584,6 +585,22 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
                 )?;
             }
             approvals.snapshot()
+        }
+        "file_import_pick_root" => {
+            let title = if lock_active(&runtime.engine, generation)?.prefers_english() {
+                "Choose an allowed MCP import folder"
+            } else {
+                "选择允许 MCP 申请导入的目录"
+            };
+            let Some(path) = rfd::FileDialog::new().set_title(title).pick_folder() else {
+                return Ok(Value::Null);
+            };
+            lock_active(&runtime.engine, generation)?.activity();
+            let root = path
+                .to_str()
+                .filter(|s| file_import::valid_path(s))
+                .context("IMPORT_ROOT")?;
+            json!(root)
         }
         "file_import_preview" => {
             let title = {
@@ -598,9 +615,7 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
             let Some(paths) = rfd::FileDialog::new().set_title(title).pick_files() else {
                 return Ok(Value::Null);
             };
-            let files = file_import::picked(paths)?;
-            let selected = (0..files.len()).collect::<Vec<_>>();
-            let inspection = file_import::Inspection::read(&files, &selected, &active)?;
+            let (files, inspection) = file_import::inspect_picked(paths, &active)?;
             let mut state = lock_active(&runtime.engine, generation)?;
             state.activity();
             state
@@ -615,7 +630,7 @@ fn dispatch_blocking(app: &AppHandle, action: &str, args: &Value) -> Result<Valu
                 .as_mut()
                 .context("VAULT_LOCKED")?
                 .take_file_import(args)?;
-            let count = batch.selected.len();
+            let count = batch.selection.indices.len();
             let bodies = batch.read_selected(&active)?;
             let mut state = lock_active(&runtime.engine, generation)?;
             batch.commit(
@@ -757,7 +772,11 @@ async fn dispatch(
     if (action.starts_with("file_import")
         || matches!(
             action.as_str(),
-            "save" | "mcp_sync_review_list" | "mcp_sync_review_decide"
+            "save"
+                | "mcp_policy_get"
+                | "mcp_policy_save"
+                | "mcp_sync_review_list"
+                | "mcp_sync_review_decide"
         ))
         && window.label() != "main"
     {
@@ -961,10 +980,7 @@ pub fn run() {
                             Ok(val)
                         }
                         crate::grants::AccessPlan::Import(job) => {
-                            let bodies = job.read(&|| {
-                                core.lock()
-                                    .is_ok_and(|state| state.is_active_session(generation))
-                            });
+                            let bodies = job.read(&|id| import_active(&core, generation, id));
                             let mut state = guard(&core)?;
                             if state.needs_lock() {
                                 state.lock()?;

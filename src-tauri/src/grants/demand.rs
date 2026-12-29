@@ -21,6 +21,8 @@ pub struct Policy {
     pub allow_notes: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub allow_import: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub import_roots: BTreeSet<String>,
     pub supplement: bool,
     pub restore_after_unlock: bool,
     pub exclude_types: BTreeSet<String>,
@@ -51,6 +53,7 @@ impl Default for Policy {
             allow_organize: false,
             allow_notes: false,
             allow_import: false,
+            import_roots: BTreeSet::new(),
             supplement: false,
             restore_after_unlock: false,
             exclude_types: BTreeSet::new(),
@@ -79,6 +82,12 @@ impl Policy {
 
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
+            self.import_roots
+                .iter()
+                .all(|root| file_import::valid_path(root)),
+            "IMPORT_ROOT"
+        );
+        ensure!(
             (1..=30).contains(&self.wait_seconds)
                 && (10..=120).contains(&self.expires_seconds)
                 && self.wait_seconds < self.expires_seconds
@@ -104,12 +113,16 @@ impl Policy {
         Ok(())
     }
 
-    fn excludes(&self, item: &Item) -> bool {
-        self.exclude_types.contains(item.template_id())
-            || self.exclude_items.contains(&item.id)
+    fn excludes_type_or_category(&self, kind: &str, category: Option<&str>) -> bool {
+        self.exclude_types.contains(kind)
             || self
                 .exclude_categories
-                .contains(item.category.as_deref().unwrap_or("uncategorized"))
+                .contains(category.unwrap_or(UNCATEGORIZED_ID))
+    }
+
+    fn excludes(&self, item: &Item) -> bool {
+        self.exclude_items.contains(&item.id)
+            || self.excludes_type_or_category(item.template_id(), item.category.as_deref())
     }
 
     pub(super) fn fields(&self, item: &Item) -> Option<Vec<(String, bool)>> {
@@ -478,7 +491,7 @@ impl Session {
     // 桌面和手机均在持有 Engine 锁时进入这里。只有 Waiting 可以产生一次决定。
     pub fn decide(&mut self, v: &Vault, args: &Value, device: &str, now: i64) -> Result<()> {
         if let Some(scan) = self.begin_decision(v, args, device, now)? {
-            self.finish_scan(v, scan.read(&|| !crate::native::screen_locked())?, now)?;
+            self.finish_scan(v, scan.read(&|_| !crate::native::screen_locked())?, now)?;
         }
         Ok(())
     }
@@ -543,11 +556,9 @@ impl Session {
             "INVALID_DURATION"
         );
         if r.operation.target.tool == IMPORT_LOCAL_FILES {
-            ensure!(
-                device == "desktop" && policy.allow_import && minutes == 0,
-                "INACCESSIBLE"
-            );
+            ensure!(device == "desktop" && minutes == 0, "INACCESSIBLE");
             let batch = r.approved.import.as_mut().context("INACCESSIBLE")?;
+            policy.check_import(&batch.files)?;
             if batch.inspection.is_none() {
                 return Ok(Some(import::Scan::new(id, batch, args)?));
             }
@@ -931,6 +942,15 @@ impl PreparedHttp<'_> {
             "body": body_preview,
         });
         (summary, details)
+    }
+}
+
+// 单行元数据先去掉首尾空白。必填项由调用处拒绝空值，备注另有多行及清空规则。
+fn metadata_text(value: &Value) -> Result<Option<&str>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.trim()).filter(|s| !s.is_empty())),
+        _ => bail!("INVALID_REQUEST"),
     }
 }
 
@@ -1363,35 +1383,16 @@ impl Session {
                 Ok(AccessPlan::Changed(receipt))
             }
             "update_item_metadata" => {
+                // 必须有 item_ref 和至少一个待修改字段。显式 null 也算一次修改。
                 ensure!(
-                    map.keys().all(|key| matches!(
-                        key.as_str(),
-                        "item_ref" | "name" | "alias" | "category" | "notes"
-                    )),
+                    map.len() > 1
+                        && map.keys().all(|key| matches!(
+                            key.as_str(),
+                            "item_ref" | "name" | "alias" | "category" | "notes"
+                        )),
                     "INVALID_REQUEST"
                 );
-                let item_ref = map
-                    .get("item_ref")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .context("INVALID_REQUEST")?;
-                let has_name = map.contains_key("name");
-                let has_alias = map.contains_key("alias");
-                let has_category = map.contains_key("category");
-                let notes = map
-                    .get("notes")
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .filter(|s| file_import::visible(s, import_spec::MAX_PURPOSE_CHARS))
-                            .context("INVALID_REQUEST")
-                    })
-                    .transpose()?;
-                ensure!(
-                    has_name || has_alias || has_category || notes.is_some(),
-                    "INVALID_REQUEST"
-                );
+                let item_ref = metadata_text(&args["item_ref"])?.context("INVALID_REQUEST")?;
                 for field in ["name", "alias", "category"] {
                     ensure!(
                         !map.contains_key(field) || !p.hidden.contains(field),
@@ -1404,42 +1405,29 @@ impl Session {
                     "INACCESSIBLE"
                 );
                 let mut item = previous.clone();
-                if let Some(notes) = notes {
+                let notes_access = if let Some(notes) = map.get("notes") {
                     // 允许维护非敏感用途不授予读取权限，隐藏字段仍由查询策略独立控制。
                     ensure!(
                         p.allow_notes && v.notes_editable(&previous)?,
                         "INACCESSIBLE"
                     );
-                    item.notes = Some(notes.to_owned());
-                }
-                if has_name {
-                    let name = map
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .context("INVALID_REQUEST")?;
-                    item.name = name.to_owned();
-                }
-                if has_alias {
-                    item.alias = match map.get("alias") {
-                        Some(Value::Null) => None,
-                        Some(Value::String(s)) => {
-                            let trimmed = s.trim();
-                            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                        }
+                    item.notes = match notes {
+                        Value::Null => None,
+                        Value::String(s) if file_import::valid_purpose(s) => Some(s.clone()),
                         _ => bail!("INVALID_REQUEST"),
                     };
+                    NotesAccess::Set(true)
+                } else {
+                    NotesAccess::Preserve
+                };
+                if let Some(name) = map.get("name") {
+                    item.name = metadata_text(name)?.context("INVALID_REQUEST")?.to_owned();
                 }
-                if has_category {
-                    let category = match map.get("category") {
-                        Some(Value::Null) => None,
-                        Some(Value::String(s)) => {
-                            let id = s.trim();
-                            (!id.is_empty() && id != UNCATEGORIZED_ID).then_some(id)
-                        }
-                        _ => bail!("INVALID_REQUEST"),
-                    };
+                if let Some(alias) = map.get("alias") {
+                    item.alias = metadata_text(alias)?.map(str::to_owned);
+                }
+                if let Some(category) = map.get("category") {
+                    let category = metadata_text(category)?.filter(|id| *id != UNCATEGORIZED_ID);
                     ensure!(
                         !p.exclude_categories
                             .contains(category.unwrap_or(UNCATEGORIZED_ID)),
@@ -1462,11 +1450,6 @@ impl Session {
                     );
                 }
                 let receipt = json!({"ok":true,"item_ref":item.id});
-                let notes_access = if notes.is_some() {
-                    NotesAccess::Set(true)
-                } else {
-                    NotesAccess::Preserve
-                };
                 if !v.save_item_record(item, Some(&previous), notes_access)? {
                     return Ok(AccessPlan::Ready(receipt));
                 }

@@ -117,9 +117,12 @@ def main():
                 assert "approval_id" not in tool_schemas[name].get("required", [])
             batch = tool_schemas["import_local_files"]
             assert set(batch["properties"]) == {"files", "approval_id"} and not batch["additionalProperties"]
-            entry = batch["properties"]["files"]["items"]
-            assert set(entry["properties"]) == {"path", "kind", "name", "category", "purpose"}
-            assert set(entry["properties"]["kind"]["enum"]) == {"rsa", "ssh_public_key", "note", "recovery", "token"}
+            files_schema = batch["properties"]["files"]
+            assert files_schema["maxItems"] == 16
+            entry = files_schema["items"]
+            fields = entry["properties"]
+            assert set(fields) == {"path", "kind", "name", "category", "purpose"}
+            assert set(fields["kind"]["enum"]) == {"rsa", "ssh_public_key", "certificate", "note", "recovery", "token"}
             assert set(entry["required"]) == {"path", "kind", "name"} and not entry["additionalProperties"]
             task_schema = tool_schemas["run_task"]
             assert task_schema["required"] == ["goal", "steps"]
@@ -134,8 +137,11 @@ def main():
                 assert schema["additionalProperties"] is False
                 assert "auth_code" not in schema["properties"]
             assert "on_demand" in tool_schemas["list_authorized_items"]["properties"]["scope"]["enum"]
-            notes = tool_schemas["update_item_metadata"]["properties"]["notes"]
-            assert notes["type"] == "string" and notes["minLength"] == 1 and notes["maxLength"] == 300
+            metadata = tool_schemas["update_item_metadata"]["properties"]
+            assert "notes_editable" not in metadata
+            notes = metadata["notes"]
+            assert set(notes["type"]) == {"string", "null"} and notes["minLength"] == 1
+            assert notes["maxLength"] == fields["purpose"]["maxLength"] == 1000
             result = rpc("tools/call", {"name": "list_authorized_items", "arguments": {}})["result"]
             assert not result["isError"]
             assert json.loads(result["content"][0]["text"])["items"][0]["item_ref"] == "test-item"
@@ -243,7 +249,10 @@ def main():
                 ])
             assert [(q["tool"], q["args"]) for q in state["calls"][start:]] == expected
             state["synchronous"] = False
-            files = [{"path": "/fixture/local.txt", "kind": "note", "name": "Fixture"}] * 2
+            files = [
+                {"path": "/fixture/local.txt", "kind": "note", "name": "Fixture"},
+                {"path": "/fixture/site.crt", "kind": "certificate", "name": "TLS", "purpose": "设备 A\n保留原件"},
+            ]
             batch_call = {"name": "import_local_files", "arguments": {"files": files}}
             denied = rpc("tools/call", batch_call)["result"]
             error = json.loads(denied["content"][0]["text"])
@@ -274,7 +283,8 @@ def main():
             for name, args, expected in (
                 ("save_category", {"name": "Fixture category"}, {"ok": True, "id": "test-category"}),
                 ("update_item_metadata", {"item_ref": "test-item", "category": None}, {"ok": True, "item_ref": "test-item"}),
-                ("update_item_metadata", {"item_ref": "test-item", "notes": "fixture purpose"}, {"ok": True, "item_ref": "test-item"}),
+                ("update_item_metadata", {"item_ref": "test-item", "notes": "fixture purpose\nkeep original"}, {"ok": True, "item_ref": "test-item"}),
+                ("update_item_metadata", {"item_ref": "test-item", "notes": None}, {"ok": True, "item_ref": "test-item"}),
                 ("import_local_files", batch_call["arguments"], {"results": [
                     {"status": "imported", "item_ref": "test-item"}, {"status": "duplicate"},
                 ]}),

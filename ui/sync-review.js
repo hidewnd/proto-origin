@@ -46,13 +46,17 @@ export function mountSyncReviews(panel, env) {
   panel.dataset.syncReviews = "";
   const controls = document.createElement("div");
   controls.className = "sync-review-controls";
+  const segment = document.createElement("div");
+  segment.className = "sync-review-segment";
   const list = document.createElement("div");
+  list.className = "sync-review-list";
   const footer = document.createElement("div");
   footer.className = "sync-review-controls sync-review-footer";
   const count = document.createElement("span");
+  count.className = "sync-review-count";
   count.setAttribute("role", "status");
   const intro = document.createElement("p");
-  intro.className = "muted";
+  intro.className = "muted sync-review-intro";
   intro.textContent = t(
     "新同步的凭据已存入本机，在确认放行前对以下已有授权码隐藏。",
     "Synced items are saved locally and hidden from existing auth codes below until you allow access.",
@@ -84,14 +88,17 @@ export function mountSyncReviews(panel, env) {
         `${selected.length} decisions across ${items} items and ${codes} auth codes.`,
       );
       form.append(summary);
+      const summaryList = document.createElement("div");
+      summaryList.className = "sync-review-summary-list";
       for (const row of selected) {
         const info = describe(row);
         const line = document.createElement("div");
         line.className = "sync-review-summary";
-        line.innerHTML = `<strong>${esc(row.name)}</strong> · ${esc(info.title)} <code>${esc(info.shortId)}</code>
-          <div>${esc(info.modeText)} · ${esc(info.accessText)} · ${esc(info.fieldsText)}</div>`;
-        form.append(line);
+        line.innerHTML = `<div class="sync-review-summary-head"><strong>${esc(row.name)}</strong><code>${esc(info.shortId)}</code><span class="mcp-status ${info.directPlaintext ? "error" : "inactive"}">${esc(info.accessText)}</span></div>
+          <div class="sync-review-summary-meta">${esc(info.title)} · ${esc(info.modeText)} · ${esc(info.fieldsText)}</div>`;
+        summaryList.append(line);
       }
+      form.append(summaryList);
       const hint = document.createElement("p");
       hint.className = "sync-banner warn";
       hint.textContent = allow
@@ -138,7 +145,10 @@ export function mountSyncReviews(panel, env) {
     excluded = true;
     render();
   });
-  controls.append(pendingTab, excludedTab, button(t("刷新", "Refresh"), refresh));
+  segment.append(pendingTab, excludedTab);
+  const refreshBtn = button(t("刷新", "Refresh"), refresh);
+  refreshBtn.classList.add("sync-review-refresh");
+  controls.append(segment, refreshBtn);
 
   function checked() {
     return [...list.querySelectorAll("input:checked")].map((box) => data.rows[Number(box.value)]);
@@ -168,9 +178,17 @@ export function mountSyncReviews(panel, env) {
     for (const entries of groups.values()) {
       const item = entries[0].row;
       const card = document.createElement("article");
-      card.className = "mcp-grant";
-      card.innerHTML = `<h3>${esc(item.name)} <code>${esc(shortId(item.item_id))}</code></h3>
-        <p class="muted">${esc(typeLabel(item.kind))} · ${esc(item.category ?? t("未分类", "Uncategorized"))}</p>`;
+      card.className = "mcp-grant sync-review-card";
+      card.innerHTML = `<div class="sync-review-item-head">
+          <div class="sync-review-item-title">
+            <h3>${esc(item.name)}</h3>
+            <code>${esc(shortId(item.item_id))}</code>
+          </div>
+          <div class="file-entry-tags">
+            <span class="file-tag is-kind">${esc(typeLabel(item.kind))}</span>
+            <span class="file-tag is-cat">${esc(item.category ?? t("未分类", "Uncategorized"))}</span>
+          </div>
+        </div>`;
       for (const { row, index } of entries) {
         const info = describe(row);
         const label = document.createElement("label");

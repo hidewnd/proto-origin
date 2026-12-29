@@ -41,6 +41,18 @@ impl Setup {
         command(&mut self.vault, "mcp_policy_save", &json!({"on_demand":p}))?;
         Ok(())
     }
+    fn import_root(&self) -> Result<PathBuf> {
+        #[cfg(unix)]
+        let root = self.root.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = self.root.path().to_owned();
+        Ok(root)
+    }
+    fn enable_import(&mut self, mut options: Value) -> Result<()> {
+        options["allow_import"] = json!(true);
+        options["import_roots"] = json!([self.import_root()?]);
+        self.enable(options)
+    }
     // 用模拟的两类来源验证核心边界，只核对转发计划，绝不发出远程请求。
     fn call(&mut self, source: Source, token: &str, tool: &str, args: Value) -> Result<Value> {
         match self.session.prepare(
@@ -55,7 +67,7 @@ impl Setup {
         )? {
             AccessPlan::Ready(v) | AccessPlan::Changed(v) => Ok(v),
             AccessPlan::Import(job) => {
-                let values = job.read(&|| true);
+                let values = job.read(&|id| self.session.import_active(id));
                 job.finish(&self.session, &mut self.vault, values, self.now)
             }
             AccessPlan::Forward { tool, .. } => Ok(json!({"plan":tool})),
@@ -87,6 +99,30 @@ impl Setup {
             "desktop",
             self.now,
         )
+    }
+    fn decide_import(
+        &mut self,
+        request: &Value,
+        selected: &[usize],
+        notes_editable: &[usize],
+    ) -> Result<()> {
+        let id = &request["approval_id"];
+        let pending = self.session.snapshot();
+        let row = pending["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == *id)
+            .expect("missing pending import");
+        let mut answer = json!({
+            "id":id, "approved":true, "minutes":0,
+            "selected":selected, "notes_editable":notes_editable
+        });
+        if let Some(revision) = row["details"].get("revision") {
+            answer["revision"] = revision.clone();
+        }
+        self.session
+            .decide(&self.vault, &answer, "desktop", self.now)
     }
 }
 
@@ -1521,8 +1557,11 @@ fn codex_approval_across_tasks() -> Result<()> {
         sync::{Arc, Mutex},
     };
     let mut setup = Setup::new()?;
-    setup.enable(json!({"read_minutes":5,"wait_seconds":1,"allow_import":true}))?;
+    setup.enable_import(json!({
+        "read_minutes":5,"wait_seconds":1,"allow_organize":true,"allow_notes":true
+    }))?;
     let file = import_file(&setup, "qa-local-note", "note")?;
+    let certificate = import_file(&setup, "qa-site.crt", "certificate")?;
     let root = setup.root.path().to_owned();
     let bridge = PathBuf::from(std::env::var("PROTOORIGIN_PACKAGED_BRIDGE")?).canonicalize()?;
     let fixture = Arc::new(Mutex::new(setup));
@@ -1570,24 +1609,25 @@ fn codex_approval_across_tasks() -> Result<()> {
         output.next().context("Missing second task")??,
         r#"{"phase":"reused"}"#
     );
-    writeln!(input, "{file}")?;
+    writeln!(input, "{}", json!([file, certificate]))?;
     let pending: Value = serde_json::from_str(&output.next().context("No import request")??)?;
     fixture
         .lock()
         .unwrap()
-        .decide(&pending["approval_id"], 0, "once")?;
+        .decide_import(&pending, &[0, 1], &[0])?;
     writeln!(input, "approved")?;
     let receipt: Value = serde_json::from_str(&output.next().context("No import receipt")??)?;
+    assert!(child.wait()?.success());
+    let setup = fixture.lock().unwrap();
+    let note = setup.vault.item(receipt[0]["item_ref"].as_str().unwrap())?;
+    let cert = setup.vault.item(receipt[1]["item_ref"].as_str().unwrap())?;
     assert_eq!(
-        fixture
-            .lock()
-            .unwrap()
-            .vault
-            .field(receipt["item_ref"].as_str().unwrap(), "body")?
-            .as_deref(),
+        setup.vault.field(&note.id, "body")?.as_deref(),
         Some("synthetic-body-qa-local-note\n")
     );
-    assert!(child.wait()?.success());
+    assert!(note.notes.is_none());
+    assert_eq!(cert.template_id(), "certificate");
+    assert_eq!(cert.notes.as_deref(), Some("fixture-use"));
     assert!(
         peers.lock().unwrap().len() >= 2,
         "expected distinct MCP processes"
@@ -2931,31 +2971,170 @@ fn desktop_snapshot_includes_structured_details_without_changing_relay_view() ->
 fn approve_import(s: &mut Setup, mut args: Value) -> Result<Value> {
     let request = s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone())?;
     assert_eq!(request["status"], "pending");
-    s.decide(&request["approval_id"], 0, "once")?;
+    let selected: Vec<_> = (0..args["files"].as_array().unwrap().len()).collect();
+    s.decide_import(&request, &selected, &[])?;
     args["approval_id"] = request["approval_id"].clone();
     Ok(args)
 }
 
-fn review_import(s: &mut Setup, request: &Value, selected: Value) -> Result<()> {
-    let id = &request["approval_id"];
-    let snapshot = s.session.snapshot();
-    let details = &snapshot["pending"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["id"] == *id)
-        .unwrap()["details"];
-    s.session.decide(&s.vault,&json!({"id":id,"approved":true,"minutes":0,"selected":selected,"revision":details["revision"]}),"desktop",s.now)
-}
+const TEST_CERTIFICATE: &str = include_str!("../../certs/development-ca.pem");
 
 fn import_file(s: &Setup, name: &str, kind: &str) -> Result<Value> {
-    #[cfg(unix)]
-    let root = s.root.path().canonicalize()?;
-    #[cfg(windows)]
-    let root = s.root.path();
-    let path = root.join(name);
-    std::fs::write(&path, format!("synthetic-body-{name}\n"))?;
+    let path = s.import_root()?.join(name);
+    if kind == "certificate" {
+        std::fs::write(&path, TEST_CERTIFICATE)?;
+    } else {
+        std::fs::write(&path, format!("synthetic-body-{name}\n"))?;
+    }
     Ok(json!({"path":path,"kind":kind,"name":name,"purpose":"fixture-use"}))
+}
+
+#[test]
+fn import_roots_gate_the_whole_request_before_preview_and_on_replay() -> Result<()> {
+    let mut s = Setup::new()?;
+    let root = s.import_root()?;
+    let allowed = root.join("allowed");
+    let other = root.join("allowed-copy");
+    std::fs::create_dir_all(allowed.join("nested"))?;
+    std::fs::create_dir(&other)?;
+    let first = allowed.join("nested").join("first");
+    let last = other.join("last");
+    std::fs::write(&first, "fixture-first")?;
+    std::fs::write(&last, "fixture-last")?;
+    let inside = json!({"path":first,"name":"first","kind":"note"});
+    let outside = json!({"path":last,"name":"last","kind":"note"});
+    let request = json!({"files":[inside]});
+    // 旧库仅有导入开关，不能隐式获得全盘权限。
+    s.enable(json!({"allow_import":true}))?;
+    assert_eq!(
+        s.call(CODEX, "", IMPORT_LOCAL_FILES, request.clone())
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    for invalid in [
+        json!(""),
+        json!("relative"),
+        json!(allowed.join("..")),
+        json!(root.ancestors().last().unwrap()),
+        json!(format!("{}\u{202e}", allowed.display())),
+    ] {
+        assert!(s
+            .enable(json!({"allow_import":true,"import_roots":[invalid]}))
+            .is_err());
+    }
+    let policy = json!({"allow_import":true,"import_roots":[allowed]});
+    s.enable(policy.clone())?;
+    assert_eq!(
+        command(&mut s.vault, "mcp_policy_get", &json!({}))?["on_demand"]["import_roots"],
+        json!([allowed])
+    );
+    assert!(!s
+        .vault
+        .meta_opt(MCP_POLICY_META_KEY)?
+        .unwrap()
+        .contains(allowed.to_str().unwrap()));
+    for bad in [
+        outside["path"].clone(),
+        json!(allowed),
+        json!(root.join("elsewhere").join("absent")),
+    ] {
+        let mut mixed = json!({"files":[inside, outside]});
+        mixed["files"][1]["path"] = bad;
+        assert_eq!(
+            s.call(CODEX, "", IMPORT_LOCAL_FILES, mixed)
+                .unwrap_err()
+                .to_string(),
+            "INACCESSIBLE"
+        );
+    }
+    assert_eq!(s.session.snapshot()["pending"], json!([]));
+    #[cfg(unix)]
+    {
+        let link = allowed.join("link");
+        std::os::unix::fs::symlink(&other, &link)?;
+        let mut redirect = request.clone();
+        redirect["files"][0]["path"] = json!(link.join("last"));
+        let pending = s.call(CODEX, "", IMPORT_LOCAL_FILES, redirect)?;
+        assert_eq!(
+            s.decide_import(&pending, &[0], &[])
+                .unwrap_err()
+                .to_string(),
+            "INACCESSIBLE"
+        );
+    }
+    let pending = s.call(CODEX, "", IMPORT_LOCAL_FILES, request.clone())?;
+    s.enable(json!({"allow_import":true,"import_roots":[other]}))?;
+    assert_eq!(
+        s.decide_import(&pending, &[0], &[])
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    s.enable(policy)?;
+    let approved = approve_import(&mut s, request.clone())?;
+    s.enable(json!({"allow_import":true,"import_roots":[]}))?;
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, approved).is_err());
+    assert_eq!(s.vault.items()?.len(), 1);
+    s.enable(json!({"allow_import":true,"import_roots":[other,allowed]}))?;
+    let approved = approve_import(&mut s, json!({"files":[inside,outside]}))?;
+    let receipt = s.call(CODEX, "", IMPORT_LOCAL_FILES, approved)?;
+    assert_eq!(receipt["results"][0]["status"], "imported");
+    assert_eq!(receipt["results"][1]["status"], "imported");
+    for output in [receipt, command(&mut s.vault, "audit", &json!({}))?] {
+        assert!(!output.to_string().contains("fixture-first"));
+        assert!(!output.to_string().contains("allowed"));
+    }
+    Ok(())
+}
+
+#[test]
+fn removing_import_roots_cancels_both_scan_and_claimed_read() -> Result<()> {
+    let mut s = Setup::new()?;
+    let files = json!({"files":[import_file(&s, "fixture-revoked", "note")?]});
+    s.enable_import(json!({}))?;
+    let mut engine = crate::Engine::new(s.root.path().to_owned())?;
+    engine.activate(s.vault)?;
+    let allowed = engine.command("mcp_policy_get", &json!({}))?;
+    let revoked = json!({"on_demand":{"enabled":true,"allow_import":true,"import_roots":[]}});
+    let AccessPlan::Ready(request) =
+        engine.prepare_client_access(CODEX, "", IMPORT_LOCAL_FILES, &files)?
+    else {
+        panic!("expected pending import")
+    };
+    let id = request["approval_id"].as_str().unwrap();
+    let mut decision = json!({"id":id,"approved":true,"minutes":0,"selected":[0]});
+    let scan = engine
+        .approvals
+        .begin_decision(engine.vault.as_ref().unwrap(), &decision, "desktop", s.now)?
+        .unwrap();
+    assert!(engine.approvals.import_active(id));
+    engine.command("mcp_policy_save", &revoked)?;
+    assert!(scan.read(&|id| engine.approvals.import_active(id)).is_err());
+    engine.command("mcp_policy_save", &allowed)?;
+    assert!(!engine.approvals.import_active(id));
+
+    let AccessPlan::Ready(request) =
+        engine.prepare_client_access(CODEX, "", IMPORT_LOCAL_FILES, &files)?
+    else {
+        panic!("expected pending import")
+    };
+    let mut retry = files;
+    retry["approval_id"] = request["approval_id"].clone();
+    decision["id"] = request["approval_id"].clone();
+    engine.command("mcp_decide", &decision)?;
+    let AccessPlan::Import(job) =
+        engine.prepare_client_access(CODEX, "", IMPORT_LOCAL_FILES, &retry)?
+    else {
+        panic!("expected claimed import")
+    };
+    engine.command("mcp_policy_save", &revoked)?;
+    let bodies = job.read(&|id| engine.approvals.import_active(id));
+    assert!(bodies.is_err());
+    let vault = engine.vault.as_mut().unwrap();
+    assert!(job.finish(&engine.approvals, vault, bodies, s.now).is_err());
+    assert_eq!(vault.items()?.len(), 1);
+    Ok(())
 }
 
 #[test]
@@ -2967,7 +3146,7 @@ fn import_requires_desktop_once_and_binds_the_whole_batch() -> Result<()> {
     assert!(serde_json::to_value(load_policy(&s.vault)?.on_demand)?
         .get("allow_import")
         .is_none());
-    s.enable(json!({"allow_import":true,"phone":{"id":"phone","box_pk":"x","sign_pk":"y"}}))?;
+    s.enable_import(json!({"phone":{"id":"phone","box_pk":"x","sign_pk":"y"}}))?;
     s.session.mobile_peers.insert("phone".into());
     assert!(s
         .call(Source::Unknown(11), "", IMPORT_LOCAL_FILES, args.clone())
@@ -2975,7 +3154,15 @@ fn import_requires_desktop_once_and_binds_the_whole_batch() -> Result<()> {
     assert!(s
         .call(CODEX, "po_fixture", IMPORT_LOCAL_FILES, args.clone())
         .is_err());
-    for key in ["value", "notes", "item_ref", "body", "category_name"] {
+    for key in [
+        "value",
+        "notes",
+        "notes_editable",
+        "import_roots",
+        "item_ref",
+        "body",
+        "category_name",
+    ] {
         let mut bad = args.clone();
         bad["files"][0][key] = json!("not-allowed");
         assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, bad).is_err());
@@ -3031,7 +3218,8 @@ fn import_requires_desktop_once_and_binds_the_whole_batch() -> Result<()> {
         )
         .is_err());
     assert!(s.decide(id, 1, "once").is_err());
-    s.decide(id, 0, "once")?;
+    assert!(s.decide(id, 0, "once").is_err());
+    s.decide_import(&response, &[0], &[])?;
     args["approval_id"] = id.clone();
     assert!(s.call(OTHER, "", IMPORT_LOCAL_FILES, args.clone()).is_err());
     for key in ["path", "name", "purpose"] {
@@ -3051,7 +3239,7 @@ fn import_requires_desktop_once_and_binds_the_whole_batch() -> Result<()> {
 #[test]
 fn import_encrypts_only_new_items_and_never_echoes_paths_or_secrets() -> Result<()> {
     let mut s = Setup::new()?;
-    s.enable(json!({"allow_import":true}))?;
+    s.enable_import(json!({}))?;
     let category = s
         .vault
         .command("category_save", &json!({"name":"Fixture category"}))?["id"]
@@ -3071,8 +3259,8 @@ fn import_encrypts_only_new_items_and_never_echoes_paths_or_secrets() -> Result<
     assert_eq!(checks[4]["problem"], "duplicate");
     assert_eq!(checks[5]["problem"], "name");
     assert!(!review.to_string().contains("synthetic-body"));
-    assert!(review_import(&mut s, &approved, json!([4])).is_err());
-    review_import(&mut s, &approved, json!([0, 1, 2, 3]))?;
+    assert!(s.decide_import(&approved, &[4], &[]).is_err());
+    s.decide_import(&approved, &[0, 1, 2, 3], &[])?;
     let reply = s.call(CODEX, "", IMPORT_LOCAL_FILES, approved.clone())?;
     for (i, key) in ["private_key", "body", "codes", "token"].iter().enumerate() {
         let row = &reply["results"][i];
@@ -3113,15 +3301,14 @@ fn import_rechecks_file_identity_and_live_grants_before_writing() -> Result<()> 
     let a = import_file(&s, "fixture-first", "note")?;
     let b = import_file(&s, "fixture-last", "token")?;
     let args = json!({"files":[a,b]});
-    for mut policy in [
+    for policy in [
         json!({"exclude_types":["token"]}),
         json!({"exclude_categories":["uncategorized"]}),
     ] {
-        policy["allow_import"] = json!(true);
-        s.enable(policy)?;
+        s.enable_import(policy)?;
         assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone()).is_err());
     }
-    s.enable(json!({"allow_import":true}))?;
+    s.enable_import(json!({}))?;
     let retry = approve_import(&mut s, args.clone())?;
     let last = Path::new(b["path"].as_str().unwrap());
     std::fs::rename(last, last.with_extension("old"))?;
@@ -3138,7 +3325,7 @@ fn import_rechecks_file_identity_and_live_grants_before_writing() -> Result<()> 
         s.session.snapshot()["pending"][0]["details"]["checks"][1]["problem"],
         "text"
     );
-    assert!(review_import(&mut s, &retry, json!([0, 1])).is_err());
+    assert!(s.decide_import(&retry, &[0, 1], &[]).is_err());
     assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, retry).is_err());
     s.session.clear_access();
     std::fs::write(last, "synthetic-body")?;
@@ -3155,7 +3342,7 @@ fn import_rechecks_file_identity_and_live_grants_before_writing() -> Result<()> 
     let row = &snapshot["pending"][0]["details"]["checks"][1];
     assert_eq!(row["problem"], "grants");
     assert_eq!(row["grants"][0]["status"], "paused");
-    assert!(review_import(&mut s, &retry, json!([0, 1])).is_err());
+    assert!(s.decide_import(&retry, &[0, 1], &[]).is_err());
     assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, retry).is_err());
     s.session.clear_access();
     command(&mut s.vault, "mcp_revoke", &json!({"id":issued["id"]}))?;
@@ -3176,7 +3363,7 @@ fn import_rechecks_file_identity_and_live_grants_before_writing() -> Result<()> 
 #[test]
 fn import_refuses_unsafe_paths_and_does_not_probe_before_approval() -> Result<()> {
     let mut s = Setup::new()?;
-    s.enable(json!({"allow_import":true}))?;
+    s.enable_import(json!({}))?;
     let mut file = import_file(&s, "fixture-path", "note")?;
     let path = PathBuf::from(file["path"].as_str().unwrap());
     for bad in [
@@ -3189,10 +3376,9 @@ fn import_refuses_unsafe_paths_and_does_not_probe_before_approval() -> Result<()
             .call(CODEX, "", IMPORT_LOCAL_FILES, json!({"files":[file]}))
             .is_err());
     }
-    let mut unsafe_paths = vec![
-        path.with_extension("missing"),
-        path.parent().unwrap().to_owned(),
-    ];
+    let dir = path.with_extension("folder");
+    std::fs::create_dir(&dir)?;
+    let mut unsafe_paths = vec![path.with_extension("missing"), dir];
     #[cfg(unix)]
     {
         let link = path.with_extension("link");
@@ -3212,10 +3398,12 @@ fn import_refuses_unsafe_paths_and_does_not_probe_before_approval() -> Result<()
     unsafe_paths.push(large);
     for bad in unsafe_paths {
         file["path"] = json!(bad);
-        let id =
-            s.call(CODEX, "", IMPORT_LOCAL_FILES, json!({"files":[file]}))?["approval_id"].clone();
+        let pending = s.call(CODEX, "", IMPORT_LOCAL_FILES, json!({"files":[file]}))?;
+        let id = &pending["approval_id"];
         assert_eq!(
-            s.decide(&id, 0, "once").unwrap_err().to_string(),
+            s.decide_import(&pending, &[0], &[])
+                .unwrap_err()
+                .to_string(),
             "INACCESSIBLE"
         );
         assert!(!s.session.waiting(id.as_str().unwrap()));
@@ -3233,7 +3421,7 @@ fn import_refuses_unsafe_paths_and_does_not_probe_before_approval() -> Result<()
 #[test]
 fn import_rejects_non_text_without_blocking_the_sync_queue() -> Result<()> {
     let mut s = Setup::new()?;
-    s.enable(json!({"allow_import":true}))?;
+    s.enable_import(json!({}))?;
     s.vault
         .set_meta_value("relay_url", "https://fixture.invalid")?;
     let first = import_file(&s, "fixture-text", "note")?;
@@ -3247,7 +3435,7 @@ fn import_rejects_non_text_without_blocking_the_sync_queue() -> Result<()> {
         s.session.snapshot()["pending"][0]["details"]["checks"][1]["problem"],
         "text"
     );
-    assert!(review_import(&mut s, &args, json!([0, 1])).is_err());
+    assert!(s.decide_import(&args, &[0, 1], &[]).is_err());
     let result = s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone());
     assert_eq!(s.vault.summary()?["sync_pending"], 0);
     assert_eq!(result.unwrap_err().to_string(), "INVALID_REQUEST");
@@ -3279,7 +3467,7 @@ fn import_rejects_non_text_without_blocking_the_sync_queue() -> Result<()> {
 #[test]
 fn import_requires_the_reviewed_category_and_order() -> Result<()> {
     let mut s = Setup::new()?;
-    s.enable(json!({"allow_import":true}))?;
+    s.enable_import(json!({}))?;
     let category = s
         .vault
         .command("category_save", &json!({"name":"Original"}))?["id"]
@@ -3306,7 +3494,7 @@ fn import_requires_the_reviewed_category_and_order() -> Result<()> {
 #[test]
 fn import_respects_ssh_key_labels_and_stable_ids() -> Result<()> {
     let mut s = Setup::new()?;
-    s.enable(json!({"allow_import":true}))?;
+    s.enable_import(json!({}))?;
     let key = s.vault.command(
         "save",
         &json!({"item":{
@@ -3325,9 +3513,7 @@ fn import_respects_ssh_key_labels_and_stable_ids() -> Result<()> {
         "ssh_reference"
     );
     assert_eq!(
-        review_import(&mut s, &args, json!([0]))
-            .unwrap_err()
-            .to_string(),
+        s.decide_import(&args, &[0], &[]).unwrap_err().to_string(),
         "INACCESSIBLE"
     );
     assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, args).is_err());
@@ -3384,29 +3570,26 @@ fn notes_require_local_opt_in_and_never_change_hidden_fields_or_secrets() -> Res
         );
     }
     s.enable(policy)?;
-    for notes in [
-        json!(null),
-        json!(""),
-        json!("  "),
-        json!(true),
-        json!("a\nb"),
-        json!("x".repeat(301)),
+    for mut invalid in [
+        json!({}),
+        json!({"name":null}),
+        json!({"alias":false}),
+        json!({"category":0}),
+        json!({"notes":""}),
+        json!({"notes":"  "}),
+        json!({"notes":true}),
+        json!({"notes":"a\rb"}),
+        json!({"notes":"a\tb"}),
+        json!({"notes":"a\n\u{202e}b"}),
+        json!({"notes":"x".repeat(import_spec::MAX_PURPOSE_CHARS + 1)}),
+        json!({"notes":"qa","notes_editable":true}),
     ] {
+        invalid["item_ref"] = json!(s.id);
         assert_eq!(
-            s.call(CODEX, "", tool, json!({"item_ref":s.id,"notes":notes}))
-                .unwrap_err()
-                .to_string(),
+            s.call(CODEX, "", tool, invalid).unwrap_err().to_string(),
             "INVALID_REQUEST"
         );
     }
-    assert!(s
-        .call(
-            CODEX,
-            "",
-            tool,
-            json!({"item_ref":s.id,"notes":"qa","notes_editable":true})
-        )
-        .is_err());
     assert_eq!(
         s.call(CODEX, "", tool, change.clone())?,
         json!({"ok":true,"item_ref":s.id})
@@ -3437,11 +3620,31 @@ fn notes_require_local_opt_in_and_never_change_hidden_fields_or_secrets() -> Res
     assert!(!command(&mut s.vault, "audit", &json!({}))?
         .to_string()
         .contains("fixture purpose"));
+    let prefix = "设备\n";
+    let text = format!(
+        "{prefix}{}",
+        "用".repeat(import_spec::MAX_PURPOSE_CHARS - prefix.chars().count())
+    );
+    s.call(CODEX, "", tool, json!({"item_ref":s.id,"notes":text}))?;
+    s.call(CODEX, "", tool, json!({"item_ref":s.id,"alias":"updated"}))?;
+    assert_eq!(s.vault.item(&s.id)?.notes.as_deref(), Some(text.as_str()));
+    let clear = json!({"item_ref":s.id,"notes":null});
+    assert_eq!(
+        s.call(CODEX, "", tool, clear.clone())?,
+        json!({"ok":true,"item_ref":s.id})
+    );
+    s.call(CODEX, "", tool, clear.clone())?;
+    let cleared = s.vault.item(&s.id)?;
+    assert!(cleared.notes.is_none());
+    assert!(s.vault.notes_editable(&cleared)?);
+    assert_eq!(cleared.fields, before.0.fields);
+    assert_eq!(s.vault.summary()?["sync_pending"], 4);
     let mut draft = s.vault.command("detail", &json!({"id":s.id,"edit":true}))?;
     assert_eq!(draft["notes_editable"], true);
     draft["notes_editable"] = json!(false);
     s.vault.command("save", &json!({"item":draft}))?;
-    assert_eq!(s.vault.summary()?["sync_pending"], 1);
+    assert_eq!(s.vault.summary()?["sync_pending"], 4);
+    assert!(s.call(CODEX, "", tool, clear).is_err());
     assert!(s
         .call(
             CODEX,
@@ -3450,6 +3653,55 @@ fn notes_require_local_opt_in_and_never_change_hidden_fields_or_secrets() -> Res
             json!({"item_ref":s.id,"notes":"no longer allowed"})
         )
         .is_err());
+    Ok(())
+}
+
+#[test]
+fn import_notes_permission_requires_a_separate_desktop_choice_per_selected_file() -> Result<()> {
+    let mut s = Setup::new()?;
+    s.enable_import(json!({"allow_organize":true,"allow_notes":true}))?;
+    let mut first = import_file(&s, "marked", "note")?;
+    first["purpose"] = json!("设备 A\r\n用途说明\n\n保留原件");
+    let second = import_file(&s, "unmarked", "token")?;
+    let skipped = json!({"path":s.import_root()?.join("absent"),"name":"skipped","kind":"note"});
+    let mut args = json!({"files":[first, skipped, second]});
+    let mut bad = args.clone();
+    bad["notes_editable"] = json!([0]);
+    assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, bad).is_err());
+    let req = s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone())?;
+    let id = &req["approval_id"];
+    for invalid in [json!([1]), json!([3]), json!(true), json!(null)] {
+        let bad =
+            json!({"id":id,"approved":true,"minutes":0,"selected":[0],"notes_editable":invalid});
+        assert!(s.session.decide(&s.vault, &bad, "desktop", s.now).is_err());
+    }
+    // 桌面选择顺序不影响回执顺序和备注许可对应的原始文件。
+    s.decide_import(&req, &[2, 0], &[0])?;
+    args["approval_id"] = id.clone();
+    let result = s.call(CODEX, "", IMPORT_LOCAL_FILES, args)?;
+    assert!(!result.to_string().contains("notes"));
+    assert!(!result.to_string().contains("设备"));
+    let refs = &result["results"];
+    let a = s.vault.item(refs[0]["item_ref"].as_str().unwrap())?;
+    assert_eq!(refs[1], json!({"status":"skipped"}));
+    let b = s.vault.item(refs[2]["item_ref"].as_str().unwrap())?;
+    assert_eq!(a.notes.as_deref(), first["purpose"].as_str());
+    assert!(s.vault.notes_editable(&a)?);
+    assert!(!s.vault.notes_editable(&b)?);
+    let tool = "update_item_metadata";
+    s.call(
+        CODEX,
+        "",
+        tool,
+        json!({"item_ref":a.id, "notes":"设备 B\n更新用途"}),
+    )?;
+    assert_eq!(s.vault.item(&a.id)?.fields, a.fields);
+    assert!(s
+        .call(CODEX, "", tool, json!({"item_ref":b.id,"notes":null}))
+        .is_err());
+    assert_eq!(s.vault.item(&b.id)?, b);
+    let audit = command(&mut s.vault, "audit", &json!({}))?;
+    assert!(!audit.to_string().contains("设备"));
     Ok(())
 }
 
@@ -3507,7 +3759,7 @@ fn note_permission_is_local_and_remote_edits_invalidate_stale_consent() -> Resul
 #[test]
 fn import_review_can_fix_a_conflict_and_skip_granted_and_duplicate_content() -> Result<()> {
     let mut s = Setup::new()?;
-    s.enable(json!({"allow_import":true}))?;
+    s.enable_import(json!({}))?;
     s.vault
         .set_meta_value("relay_url", "https://fixture.invalid")?;
     let grant = command(
@@ -3527,8 +3779,10 @@ fn import_review_can_fix_a_conflict_and_skip_granted_and_duplicate_content() -> 
         first["path"].as_str().unwrap(),
         duplicate["path"].as_str().unwrap(),
     )?;
-    let args = json!({"files":[first,second,third,duplicate]});
-    let request = approve_import(&mut s, args)?;
+    let mut request = json!({"files":[first,second,third,duplicate]});
+    let pending = s.call(CODEX, "", IMPORT_LOCAL_FILES, request.clone())?;
+    s.decide_import(&pending, &[0, 1, 2, 3], &[0])?;
+    request["approval_id"] = pending["approval_id"].clone();
     let id = &request["approval_id"];
     let pending = s.call(CODEX, "", "get_approval_status", json!({"approval_id":id}))?;
     assert_eq!(pending["status"], "pending");
@@ -3536,6 +3790,7 @@ fn import_review_can_fix_a_conflict_and_skip_granted_and_duplicate_content() -> 
     let snapshot = s.session.snapshot();
     let review = &snapshot["pending"][0]["details"];
     assert_eq!(review["synced"], true);
+    assert_eq!(review["notes_editable"], json!([0]));
     assert_eq!(review["checks"][1]["problem"], "name");
     assert_eq!(review["checks"][2]["grants"][0]["label"], "Inventory");
     assert_eq!(
@@ -3562,9 +3817,14 @@ fn import_review_can_fix_a_conflict_and_skip_granted_and_duplicate_content() -> 
     edit["files"][1]["name"] = json!("resolved");
     let result = s.session.revise_import(&s.vault, &edit)?;
     assert_eq!(result["checks"][1]["problem"], Value::Null);
-    assert!(s.session.decide(&s.vault,&json!({"id":id,"approved":true,"minutes":0,"selected":[0,1],"revision":review["revision"]}),"desktop",s.now).is_err());
-    assert!(review_import(&mut s, &request, json!([0, 1, 2])).is_err());
-    review_import(&mut s, &request, json!([0, 1]))?;
+    let stale =
+        json!({"id":id,"approved":true,"minutes":0,"selected":[0,1],"revision":review["revision"]});
+    assert!(s
+        .session
+        .decide(&s.vault, &stale, "desktop", s.now)
+        .is_err());
+    assert!(s.decide_import(&request, &[0, 1, 2], &[]).is_err());
+    s.decide_import(&request, &[0, 1], &[1])?;
     let receipt = s.call(CODEX, "", IMPORT_LOCAL_FILES, request)?;
     assert_eq!(receipt["results"][2], json!({"status":"skipped"}));
     assert_eq!(receipt["results"][3], json!({"status":"skipped"}));
@@ -3573,6 +3833,11 @@ fn import_review_can_fix_a_conflict_and_skip_granted_and_duplicate_content() -> 
         .vault
         .item(receipt["results"][1]["item_ref"].as_str().unwrap())?;
     assert_eq!(result.name, "resolved");
+    assert!(s.vault.notes_editable(&result)?);
+    let first = s
+        .vault
+        .item(receipt["results"][0]["item_ref"].as_str().unwrap())?;
+    assert!(!s.vault.notes_editable(&first)?);
     assert_eq!(s.vault.summary()?["sync_pending"], 2);
     Ok(())
 }
@@ -3580,7 +3845,7 @@ fn import_review_can_fix_a_conflict_and_skip_granted_and_duplicate_content() -> 
 #[test]
 fn import_consent_limits_reading_and_lock_invalidates_inflight_work() -> Result<()> {
     let mut s = Setup::new()?;
-    s.enable(json!({"allow_import":true}))?;
+    s.enable_import(json!({}))?;
     let a = import_file(&s, "include", "note")?;
     let mut b = import_file(&s, "skip", "token")?;
     b["path"] = json!(Path::new(b["path"].as_str().unwrap()).with_extension("absent"));
@@ -3591,7 +3856,7 @@ fn import_consent_limits_reading_and_lock_invalidates_inflight_work() -> Result<
         .session
         .begin_decision(&s.vault, &decision, "desktop", s.now)?
         .unwrap();
-    let checked = scan.read(&|| true)?;
+    let checked = scan.read(&|id| s.session.import_active(id))?;
     s.session.lock(false);
     assert!(s.session.finish_scan(&s.vault, checked, s.now).is_err());
     for lock in [true, false] {
@@ -3619,7 +3884,7 @@ fn import_consent_limits_reading_and_lock_invalidates_inflight_work() -> Result<
         else {
             panic!()
         };
-        let values = job.read(&|| true);
+        let values = job.read(&|id| s.session.import_active(id));
         if lock {
             s.session.lock(false);
             assert!(job.finish(&s.session, &mut s.vault, values, s.now).is_err());
@@ -3640,15 +3905,15 @@ fn import_ssh_public_key_uses_rsa_policy_and_rejects_private_contents() -> Resul
     let mut s = Setup::new()?;
     let public = import_file(&s, "public-key", "ssh_public_key")?;
     let args = json!({"files":[public]});
-    s.enable(json!({"allow_import":true,"exclude_types":["rsa"]}))?;
+    s.enable_import(json!({"exclude_types":["rsa"]}))?;
     assert!(s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone()).is_err());
-    s.enable(json!({"allow_import":true}))?;
+    s.enable_import(json!({}))?;
     let retry = approve_import(&mut s, args.clone())?;
     assert_eq!(
         s.session.snapshot()["pending"][0]["details"]["checks"][0]["problem"],
         "public_key"
     );
-    assert!(review_import(&mut s, &retry, json!([0])).is_err());
+    assert!(s.decide_import(&retry, &[0], &[]).is_err());
     s.session.clear_access();
     let key = ssh_key::PublicKey::new(ssh_key::public::Ed25519PublicKey([42; 32]).into(), "")
         .to_openssh()
@@ -3676,10 +3941,56 @@ fn import_ssh_public_key_uses_rsa_policy_and_rejects_private_contents() -> Resul
 }
 
 #[test]
+fn import_certificate_respects_exclusions_grants_and_receipt_privacy() -> Result<()> {
+    let mut s = Setup::new()?;
+    let entry = import_file(&s, "certificate.pem", "certificate")?;
+    let args = json!({"files":[entry]});
+    s.enable_import(json!({"exclude_types":["certificate"]}))?;
+    assert_eq!(
+        s.call(CODEX, "", IMPORT_LOCAL_FILES, args.clone())
+            .unwrap_err()
+            .to_string(),
+        "INACCESSIBLE"
+    );
+    s.enable_import(json!({}))?;
+    let grant = command(
+        &mut s.vault,
+        "mcp_issue",
+        &json!({"type_scope":{"certificate":["certificate"]},"minutes":0}),
+    )?;
+    let blocked = approve_import(&mut s, args.clone())?;
+    assert_eq!(
+        s.session.snapshot()["pending"][0]["details"]["checks"][0]["problem"],
+        "grants"
+    );
+    assert!(s.decide_import(&blocked, &[0], &[]).is_err());
+    s.session.clear_access();
+    command(&mut s.vault, "mcp_revoke", &json!({"id":grant["id"]}))?;
+    let approved = approve_import(&mut s, args)?;
+    let receipt = s.call(CODEX, "", IMPORT_LOCAL_FILES, approved)?;
+    let item = s
+        .vault
+        .item(receipt["results"][0]["item_ref"].as_str().unwrap())?;
+    assert_eq!(item.template_id(), "certificate");
+    assert_eq!(
+        item.find_field_by_key("certificate")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some(TEST_CERTIFICATE)
+    );
+    for output in [receipt, command(&mut s.vault, "audit", &json!({}))?] {
+        assert!(!output.to_string().contains("BEGIN CERTIFICATE"));
+        assert!(!output.to_string().contains("certificate.pem"));
+    }
+    Ok(())
+}
+
+#[test]
 fn imported_item_enters_a_paired_vault_without_extending_its_existing_code() -> Result<()> {
     use crate::vault::RemoteRecord;
     let mut sender = Setup::new()?;
-    sender.enable(json!({"allow_import":true}))?;
+    sender.enable_import(json!({}))?;
     let mut receiver = Vault::join(
         &sender.root.path().join("receiver-import"),
         sender.vault.pair_material()?,

@@ -10,7 +10,8 @@ const SIZE_OFFSET: usize = 2 * std::mem::size_of::<u64>();
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_CHECK_INTERVAL: Duration = Duration::from_millis(20);
 
-pub(super) fn parse(path: &str) -> Option<(&str, String)> {
+// 路径和目录匹配只借用 UNC 路径，真正读取时再转换成 Linux 绝对路径。
+pub(super) fn parse(path: &str) -> Option<(&str, &str)> {
     let (server, relative) = path.strip_prefix(r"\\")?.split_once('\\')?;
     if !server.eq_ignore_ascii_case("wsl$") && !server.eq_ignore_ascii_case("wsl.localhost") {
         return None;
@@ -28,13 +29,13 @@ pub(super) fn parse(path: &str) -> Option<(&str, String)> {
     {
         return None;
     }
-    Some((distribution, format!("/{}", files.replace('\\', "/"))))
+    Some((distribution, files))
 }
 
 #[cfg(windows)]
 pub(super) fn read(
     distribution: &str,
-    path: &str,
+    relative: &str,
     expected: Option<&Stamp>,
     active: &dyn Fn() -> bool,
 ) -> std::result::Result<(Stamp, Zeroizing<String>), ReadError> {
@@ -53,7 +54,8 @@ pub(super) fn read(
             "--exec",
             "/usr/bin/python3",
         ]);
-    run(command, distribution, path, expected, active).map_err(|_| {
+    let path = format!("/{}", relative.replace('\\', "/"));
+    run(command, distribution, &path, expected, active).map_err(|_| {
         if active() {
             ReadError::Wsl
         } else {
@@ -135,11 +137,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn roots_match_only_descendants_in_the_same_distribution() {
+        let roots = std::collections::BTreeSet::from([r"\\wsl$\Ubuntu\home\qa".to_owned()]);
+        assert!(within_roots(
+            r"\\wsl.localhost\ubuntu\home\qa\keys\one",
+            &roots
+        ));
+        for path in [
+            r"\\wsl$\Debian\home\qa\one",
+            r"\\wsl$\Ubuntu\home\qa",
+            r"\\wsl$\Ubuntu\home\QA\one",
+            r"\\wsl$\Ubuntu\home\qa2\one",
+            r"\\wsl$\Ubuntu\home\qa\..\one",
+        ] {
+            assert!(!within_roots(path, &roots));
+        }
+    }
+
+    #[test]
     fn only_explicit_distro_paths_are_accepted() {
         for host in ["wsl$", "WSL.localhost"] {
             assert_eq!(
                 parse(&format!(r"\\{host}\Ubuntu-24.04\home\qa\my key.pub")),
-                Some(("Ubuntu-24.04", "/home/qa/my key.pub".into()))
+                Some(("Ubuntu-24.04", r"home\qa\my key.pub"))
             );
         }
         for path in [

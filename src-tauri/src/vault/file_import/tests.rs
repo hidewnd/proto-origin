@@ -1,8 +1,8 @@
 use super::*;
 
 fn preview(v: &mut Vault, paths: &[&Path]) -> Result<Value> {
-    let entries = picked(paths.iter().map(|p| p.to_path_buf()).collect())?;
-    let inspection = Inspection::read(&entries, &(0..entries.len()).collect::<Vec<_>>(), &|| true)?;
+    let (entries, inspection) =
+        inspect_picked(paths.iter().map(|p| p.to_path_buf()).collect(), &|| true)?;
     v.preview_files(entries, inspection)
 }
 
@@ -86,10 +86,20 @@ fn desktop_batch_rolls_back_categories_items_and_queue_on_failure() -> Result<()
         "CREATE TRIGGER reject_last BEFORE INSERT ON pending
         WHEN (SELECT count(*) FROM pending)=2 BEGIN SELECT RAISE(ABORT,'fixture'); END;",
     )?;
-    assert!(commit(&mut v, &updated, &[0, 1]).is_err());
+    let batch = v.take_file_import(&json!({
+        "revision":updated["revision"], "selected":[0,1], "notes_editable":[0,1]
+    }))?;
+    let bodies = batch.read_selected(&|| true)?;
+    assert!(batch.commit(&mut v, bodies, now()).is_err());
     assert!(v.items()?.is_empty());
     assert!(v.categories()?.is_empty());
     assert_eq!(v.summary()?["sync_pending"], 0);
+    let count: i64 = v.conn.query_row(
+        "SELECT count(*) FROM meta WHERE key GLOB ?1",
+        [format!("{NOTES_PERMISSION_PREFIX}*")],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 0);
     Ok(())
 }
 
@@ -179,6 +189,68 @@ fn public_key_requires_a_valid_single_key_and_drops_comments() -> Result<()> {
 }
 
 #[test]
+fn desktop_tls_import_accepts_only_complete_pem_chains_in_the_public_slot() -> Result<()> {
+    let (_root, mut v, first, second) = fixtures()?;
+    let path = first.with_extension("crt");
+    let cert = include_str!("../../../certs/development-ca.pem");
+    let invalid_der = "-----BEGIN CERTIFICATE-----\nAAEC\n-----END CERTIFICATE-----\n";
+    let key = "-----BEGIN PRIVATE KEY-----\nfixture-private\n-----END PRIVATE KEY-----";
+    for invalid in [
+        key.to_owned(),
+        invalid_der.to_owned(),
+        format!("{cert}\n{key}"),
+        format!("{key}\n{cert}"),
+        format!("{cert}\n{invalid_der}"),
+        format!("fixture-private\n{cert}"),
+        format!("{cert}\nfixture-private"),
+        cert.replace("-----END CERTIFICATE-----", ""),
+        cert.replace("-----END CERTIFICATE-----", "-----END PRIVATE KEY-----"),
+    ] {
+        fs::write(&path, invalid)?;
+        let view = preview(&mut v, &[&path])?;
+        assert_eq!(view["files"][0]["kind"], "certificate");
+        assert_eq!(view["checks"][0]["problem"], "certificate");
+        assert!(!view.to_string().contains("fixture-private"));
+        assert!(commit(&mut v, &view, &[0]).is_err());
+    }
+    assert!(v.items()?.is_empty());
+    let chain = format!("{cert}\n{cert}")
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    fs::write(&path, &chain)?;
+    let view = preview(&mut v, &[&path])?;
+    assert_eq!(view["checks"][0]["problem"], Value::Null);
+    let result = commit(&mut v, &view, &[0])?;
+    let id = result["results"][0]["item_ref"].as_str().unwrap();
+    let item = v.item(id)?;
+    assert_eq!(item.template_id(), "certificate");
+    assert_eq!(
+        item.find_field_by_key("certificate")
+            .unwrap()
+            .value
+            .as_deref(),
+        Some(chain.as_str())
+    );
+    for key in ["private_key", "passphrase"] {
+        let field = item.find_field_by_key(key).unwrap();
+        assert_eq!(field.mode, "secret");
+        assert!(item.projected_value(field).is_none());
+    }
+    assert_eq!(fs::read_to_string(&path)?, chain);
+    let pem = first.with_extension("pem");
+    fs::write(&pem, key)?;
+    assert_eq!(preview(&mut v, &[&pem])?["files"][0]["kind"], "note");
+    fs::write(&pem, cert)?;
+    assert_eq!(preview(&mut v, &[&pem])?["files"][0]["kind"], "certificate");
+    fs::write(&second, &chain)?;
+    let mut view = preview(&mut v, &[&second])?;
+    view["files"][0]["kind"] = json!("certificate");
+    let revised = v.command("file_import_review", &view)?;
+    assert_eq!(revised["checks"][0]["similar"], true);
+    Ok(())
+}
+
+#[test]
 fn identity_is_checked_before_decoding_replacements_and_locks_stop_the_batch() -> Result<()> {
     let (_root, _vault, first, second) = fixtures()?;
     let file = first.to_str().unwrap();
@@ -187,9 +259,8 @@ fn identity_is_checked_before_decoding_replacements_and_locks_stop_the_batch() -
     fs::write(&first, [0xff, 0xff])?;
     let error = source::read(file, Some(&stamp), &|| true).err().unwrap();
     assert_eq!(error.to_string(), "IMPORT_CHANGED");
-    let paths = picked(vec![first, second])?;
     let checks = std::cell::Cell::new(0);
-    let read = Inspection::read(&paths, &[0, 1], &|| {
+    let read = inspect_picked(vec![first, second], &|| {
         checks.set(checks.get() + 1);
         checks.get() == 1
     });

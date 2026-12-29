@@ -2,9 +2,10 @@
 use super::import_spec::*;
 use super::*;
 use anyhow::ensure;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod source;
+pub(crate) use source::{valid_path, within_roots};
 use source::{ReadError, Stamp};
 
 const PENDING_NEW_CATEGORY: &str = "__new_category__";
@@ -44,10 +45,7 @@ pub(crate) struct Entry {
 impl Entry {
     fn valid_metadata(&self) -> bool {
         visible(&self.name, MAX_NAME_CHARS)
-            && self
-                .purpose
-                .as_deref()
-                .is_none_or(|s| visible(s, MAX_PURPOSE_CHARS))
+            && self.purpose.as_deref().is_none_or(valid_purpose)
             && self
                 .new_category
                 .as_deref()
@@ -75,18 +73,25 @@ impl Entry {
     }
 }
 
-pub(crate) fn visible(s: &str, limit: usize) -> bool {
+fn visible_char(c: char) -> bool {
     // 拒绝不可见分隔符和双向控制符，避免审批时看到的路径与实际打开的路径不一致。
+    !c.is_control()
+        && !matches!(c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+}
+
+fn visible(s: &str, limit: usize) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= limit && s.chars().all(visible_char)
+}
+
+pub(crate) fn valid_purpose(s: &str) -> bool {
+    // lines 只拆分 LF 和 CRLF，单独的回车和其他控制字符仍会被拒绝。
     !s.is_empty()
         && s.trim() == s
-        && s.chars().count() <= limit
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(c,
-                    '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                )
-        })
+        && s.chars().count() <= MAX_PURPOSE_CHARS
+        && s.lines().all(|line| line.chars().all(visible_char))
 }
 
 // 公钥字段是非密文字段。只接受单个受支持的 OpenSSH 公钥，丢弃可能含私人信息的注释。
@@ -107,12 +112,43 @@ fn public_key(text: &str) -> Option<String> {
     key.to_openssh().ok()
 }
 
+// 证书字段不遮盖。必须检查整个输入，拒绝证书间夹带的私钥、注释和伪装成证书的任意数据。
+// 这里只解析 X.509 结构，导入不会建立信任，也不要求证书仍在有效期内。
+fn valid_certificate_chain(text: &str) -> bool {
+    use rustls::{pki_types::CertificateDer, server::ParsedCertificate};
+    let mut lines = text.lines().filter(|line| !line.is_empty());
+    let mut found = false;
+    while let Some(header) = lines.next() {
+        if header != "-----BEGIN CERTIFICATE-----" {
+            return false;
+        }
+        let mut encoded = Zeroizing::new(String::new());
+        loop {
+            match lines.next() {
+                Some("-----END CERTIFICATE-----") => break,
+                Some(line) => encoded.push_str(line),
+                None => return false,
+            }
+        }
+        let Ok(bytes) = B64.decode(encoded.as_bytes()) else {
+            return false;
+        };
+        let der = Zeroizing::new(bytes);
+        if ParsedCertificate::try_from(&CertificateDer::from(der.as_slice())).is_err() {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
 type DigestBytes = [u8; 32];
 
 struct Sample {
     stamp: Stamp,
     digest: DigestBytes,
-    public_digest: Option<DigestBytes>,
+    ssh_public_digest: Option<DigestBytes>,
+    is_certificate: bool,
 }
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
@@ -124,6 +160,7 @@ enum Problem {
     Text,
     Wsl,
     PublicKey,
+    Certificate,
     Metadata,
     Category,
     CategoryExists,
@@ -138,21 +175,21 @@ pub(crate) struct Inspection(Vec<Result<Sample, Problem>>);
 
 impl Inspection {
     pub(crate) fn read(
-        files: &[Entry],
-        selected: &[usize],
+        paths: &[String],
+        selected: impl IntoIterator<Item = usize>,
         active: &dyn Fn() -> bool,
     ) -> Result<Self> {
-        let mut samples = Vec::with_capacity(files.len());
-        for (index, file) in files.iter().enumerate() {
-            if !selected.contains(&index) {
-                samples.push(Err(Problem::Skipped));
-                continue;
-            }
-            let sample = match source::read(&file.path, None, active) {
+        // 桌面直接传全部下标，MCP 只传已校验并排序的选择。未选项保留原位置。
+        let mut samples = Vec::with_capacity(paths.len());
+        samples.resize_with(paths.len(), || Err(Problem::Skipped));
+        for index in selected {
+            samples[index] = match source::read(&paths[index], None, active) {
                 Ok((stamp, text)) => Ok(Sample {
                     stamp,
                     digest: Sha256::digest(text.as_bytes()).into(),
-                    public_digest: public_key(&text).map(|s| Sha256::digest(s.as_bytes()).into()),
+                    ssh_public_digest: public_key(&text)
+                        .map(|s| Sha256::digest(s.as_bytes()).into()),
+                    is_certificate: valid_certificate_chain(&text),
                 }),
                 Err(ReadError::Locked) => return Err(ReadError::Locked.into()),
                 Err(ReadError::Size) => Err(Problem::Size),
@@ -160,19 +197,19 @@ impl Inspection {
                 Err(ReadError::Wsl) => Err(Problem::Wsl),
                 Err(ReadError::Changed | ReadError::Unreadable) => Err(Problem::Unreadable),
             };
-            samples.push(sample);
         }
         Ok(Self(samples))
     }
 
-    pub(crate) fn require_readable(&self) -> Result<()> {
-        if self.0.iter().any(Result::is_ok) {
-            return Ok(());
-        }
-        if self.0.iter().any(|s| matches!(s, Err(Problem::Wsl))) {
-            bail!("IMPORT_WSL");
-        }
-        bail!("INACCESSIBLE")
+    // 复核时可能改选模板。只对符合公开字段格式的文件返回查重依据，公钥按去注释后的内容比对。
+    fn identity(&self, index: usize, kind: Kind) -> Result<(&Stamp, DigestBytes), Problem> {
+        let sample = self.0[index].as_ref().map_err(|&problem| problem)?;
+        let digest = match kind {
+            Kind::SshPublicKey => sample.ssh_public_digest.ok_or(Problem::PublicKey)?,
+            Kind::Certificate if !sample.is_certificate => return Err(Problem::Certificate),
+            _ => sample.digest,
+        };
+        Ok((&sample.stamp, digest))
     }
 }
 
@@ -195,7 +232,7 @@ pub(crate) struct Batch {
     pub(crate) inspection: Option<Inspection>,
     checks: Vec<Check>,
     revision: String,
-    pub selected: Vec<usize>,
+    pub selection: Selection,
     synced: bool,
 }
 
@@ -215,6 +252,16 @@ impl Batch {
         now: i64,
         policy: Option<&crate::grants::demand::Policy>,
     ) -> Result<Value> {
+        // 锁外扫描后复核当前策略。MCP 没有可读文件时结束申请，手动导入仍展示逐项错误。
+        if let Some(p) = policy {
+            p.check_import(&self.files)?;
+            if inspection.0.iter().all(Result::is_err) {
+                if inspection.0.iter().any(|s| matches!(s, Err(Problem::Wsl))) {
+                    bail!("IMPORT_WSL");
+                }
+                bail!("INACCESSIBLE");
+            }
+        }
         ensure!(inspection.0.len() == self.files.len(), "INVALID_REQUEST");
         self.inspection = Some(inspection);
         let review = self.check(v, &self.files, now)?;
@@ -243,11 +290,12 @@ impl Batch {
             .collect::<Vec<_>>();
         json!({"kind":"import","files":self.files,"checks":self.checks,"synced":self.synced,
                "revision":self.revision,"kinds":KINDS,"limit":MAX_FILE_KIB,
+               "purpose_limit":MAX_PURPOSE_CHARS,"notes_editable":self.selection.notes_editable,
                "categories":categories,"uncategorized":allowed(UNCATEGORIZED_ID)})
     }
 
     fn check(&self, v: &Vault, files: &[Entry], now: i64) -> Result<Review> {
-        let samples = &self.inspection.as_ref().context("IMPORT_EXPIRED")?.0;
+        let inspection = self.inspection.as_ref().context("IMPORT_EXPIRED")?;
         let mut categories = BTreeMap::new();
         let mut existing = HashSet::new();
         let mut ids = HashSet::new();
@@ -268,7 +316,10 @@ impl Batch {
                 let Some(value) = field.value.as_deref().filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                if crate::grants::secret_field(&item, field) {
+                if crate::grants::secret_field(&item, field)
+                    || (kind == "certificate"
+                        && item.canonical_field_key(field) == Some("certificate"))
+                {
                     existing.insert(DigestBytes::from(Sha256::digest(value.as_bytes())));
                 } else if kind == "rsa" && item.canonical_field_key(field) == Some("public_key") {
                     if let Some(key) = public_key(value) {
@@ -296,7 +347,7 @@ impl Batch {
         let impacts = crate::grants::import_impacts(v, &drafts, now)?;
         let mut seen = HashSet::new();
         let mut checks = Vec::with_capacity(files.len());
-        for ((entry, sample), grants) in files.iter().zip(samples).zip(impacts) {
+        for (index, (entry, grants)) in files.iter().zip(impacts).enumerate() {
             let kind = entry.kind.destination().0;
             let category_name = entry
                 .category
@@ -310,23 +361,13 @@ impl Batch {
                 category_name,
                 grants,
             };
-            let sample = match sample {
-                Ok(sample) => sample,
+            let (stamp, digest) = match inspection.identity(index, entry.kind) {
+                Ok(identity) => identity,
                 Err(reason) => {
-                    check.problem = Some(*reason);
+                    check.problem = Some(reason);
                     checks.push(check);
                     continue;
                 }
-            };
-            let digest = if entry.kind == Kind::SshPublicKey {
-                sample.public_digest
-            } else {
-                Some(sample.digest)
-            };
-            let Some(digest) = digest else {
-                check.problem = Some(Problem::PublicKey);
-                checks.push(check);
-                continue;
             };
             check.similar = existing.contains(&digest);
             check.problem = if !entry.valid_metadata() {
@@ -339,7 +380,7 @@ impl Batch {
                 .is_some_and(|s| categories.values().any(|name| name == s))
             {
                 Some(Problem::CategoryExists)
-            } else if seen.contains(&sample.stamp) {
+            } else if seen.contains(stamp) {
                 Some(Problem::Duplicate)
             } else if names.contains(&(kind, entry.name.clone())) {
                 Some(Problem::Name)
@@ -352,7 +393,7 @@ impl Batch {
                 None
             };
             if check.problem.is_none() {
-                seen.insert(&sample.stamp);
+                seen.insert(stamp);
                 names.insert((kind, entry.name.clone()));
                 existing.insert(digest);
             }
@@ -377,17 +418,17 @@ impl Batch {
         for (old, entry) in self.files.iter().zip(&files) {
             // 用户只能修改已选定路径的元数据。MCP 路径和目标字段绑定原申请，不能升级为公开字段。
             ensure!(entry.path == old.path, "INACCESSIBLE");
-            if let Some(p) = policy {
+            if policy.is_some() {
                 ensure!(
                     entry.kind == old.kind
                         && entry.new_category.is_none()
-                        && entry.purpose == old.purpose
-                        && !p
-                            .exclude_categories
-                            .contains(entry.category.as_deref().unwrap_or(UNCATEGORIZED_ID)),
+                        && entry.purpose == old.purpose,
                     "INACCESSIBLE"
                 );
             }
+        }
+        if let Some(p) = policy {
+            p.check_import(&files)?;
         }
         let review = self.check(v, &files, now())?;
         self.synced = v.is_sync_bound()?;
@@ -400,19 +441,22 @@ impl Batch {
             self.inspection.is_some() && args["revision"] == self.revision,
             "IMPORT_EXPIRED"
         );
-        let selected = selection(args, self.files.len())?;
+        let selection = Selection::from_args(args, self.files.len())?;
         ensure!(
-            selected.iter().all(|&i| self.checks[i].problem.is_none()),
+            selection
+                .indices
+                .iter()
+                .all(|&i| self.checks[i].problem.is_none()),
             "INACCESSIBLE"
         );
-        self.selected = selected;
+        self.selection = selection;
         Ok(())
     }
 
     pub(crate) fn read_selected(&self, active: &dyn Fn() -> bool) -> Result<Bodies> {
         let samples = &self.inspection.as_ref().context("IMPORT_EXPIRED")?.0;
-        let mut values = Vec::with_capacity(self.selected.len());
-        for &index in &self.selected {
+        let mut values = Vec::with_capacity(self.selection.indices.len());
+        for &index in &self.selection.indices {
             let entry = &self.files[index];
             let sample = samples[index]
                 .as_ref()
@@ -438,8 +482,9 @@ impl Batch {
     }
 
     pub(crate) fn commit(self, v: &mut Vault, bodies: Bodies, now: i64) -> Result<Value> {
+        let selected = &self.selection.indices;
         ensure!(
-            !self.selected.is_empty() && self.selected.len() == bodies.0.len(),
+            !selected.is_empty() && selected.len() == bodies.0.len(),
             "INVALID_REQUEST"
         );
         // 文件读取在库锁外进行。重新核对条目、分类、绑定状态与现有授权，避免预览后扩大权限。
@@ -447,7 +492,7 @@ impl Batch {
         ensure!(self.synced == v.is_sync_bound()?, "IMPORT_CHANGED");
         let current = self.check(v, &self.files, now)?.checks;
         ensure!(
-            self.selected
+            selected
                 .iter()
                 .all(|&i| current[i] == self.checks[i] && current[i].problem.is_none()),
             "IMPORT_CHANGED"
@@ -466,7 +511,7 @@ impl Batch {
             })
             .collect::<Vec<_>>();
         let mut categories: HashMap<&str, String> = HashMap::new();
-        for (&index, mut value) in self.selected.iter().zip(bodies.0) {
+        for (&index, mut value) in selected.iter().zip(bodies.0) {
             let entry = &self.files[index];
             let category = if let Some(name) = &entry.new_category {
                 let id = match categories.get(name.as_str()) {
@@ -491,6 +536,9 @@ impl Batch {
             item.fields[slot].value = Some(std::mem::take(&mut *value));
             validate_item(&item)?;
             let id = item.id.clone();
+            if self.selection.notes_editable.contains(&index) {
+                grant_notes_permission(&tx, &v.key, &v.id, &item)?;
+            }
             write_record(&tx, &v.key, &v.id, &id, &Record::Item(item))?;
             results[index] = json!({"status":"imported","item_ref":id});
         }
@@ -502,47 +550,75 @@ impl Batch {
 
 pub(crate) struct Bodies(Vec<Zeroizing<String>>);
 
-pub(crate) fn selection(args: &Value, count: usize) -> Result<Vec<usize>> {
-    let mut selected =
-        Vec::<usize>::deserialize(&args["selected"]).map_err(|_| anyhow!("INVALID_REQUEST"))?;
-    selected.sort_unstable();
-    ensure!(
-        !selected.is_empty()
-            && selected.last().is_some_and(|&i| i < count)
-            && !selected.windows(2).any(|pair| pair[0] == pair[1]),
-        "INVALID_REQUEST"
-    );
-    Ok(selected)
+// 备注许可只从桌面最终勾选结果中获取，不属于客户端可提交的文件元数据。
+#[derive(Default, Deserialize)]
+pub(crate) struct Selection {
+    #[serde(rename = "selected")]
+    pub indices: Vec<usize>,
+    #[serde(default)]
+    notes_editable: BTreeSet<usize>,
 }
 
-pub(crate) fn picked(paths: Vec<PathBuf>) -> Result<Vec<Entry>> {
-    ensure!((1..=MAX_FILES).contains(&paths.len()), "IMPORT_LIMIT");
-    paths
-        .into_iter()
-        .map(|path| {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context("IMPORT_PATH")?;
-            let kind = match name {
-                "id_rsa" | "id_ed25519" | "id_ecdsa" => Kind::Rsa,
-                _ if name.ends_with(".pub") => Kind::SshPublicKey,
-                _ => Kind::Note,
-            };
-            let path = path
-                .to_str()
-                .filter(|s| source::valid_path(s))
-                .context("IMPORT_PATH")?;
-            Ok(Entry {
-                path: path.into(),
-                kind,
-                name: name.to_owned(),
-                category: None,
-                new_category: None,
-                purpose: None,
-            })
-        })
-        .collect()
+impl Selection {
+    pub(crate) fn from_args(args: &Value, count: usize) -> Result<Self> {
+        let mut selection = Self::deserialize(args).map_err(|_| anyhow!("INVALID_REQUEST"))?;
+        let Self {
+            indices,
+            notes_editable,
+        } = &mut selection;
+        indices.sort_unstable();
+        ensure!(
+            indices.last().is_some_and(|&i| i < count)
+                && !indices.windows(2).any(|pair| pair[0] == pair[1])
+                && notes_editable.iter().all(|i| indices.contains(i)),
+            "INVALID_REQUEST"
+        );
+        Ok(selection)
+    }
+}
+
+// 系统选择框返回的文件已由用户逐一选定。整批路径校验通过后，才在库锁外读取。
+pub(crate) fn inspect_picked(
+    picked: Vec<PathBuf>,
+    active: &dyn Fn() -> bool,
+) -> Result<(Vec<Entry>, Inspection)> {
+    ensure!((1..=MAX_FILES).contains(&picked.len()), "IMPORT_LIMIT");
+    let mut paths = Vec::with_capacity(picked.len());
+    for path in picked {
+        let path = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow!("IMPORT_PATH"))?;
+        ensure!(valid_path(&path), "IMPORT_PATH");
+        paths.push(path);
+    }
+    let inspection = Inspection::read(&paths, 0..paths.len(), active)?;
+    let mut files = Vec::with_capacity(paths.len());
+    for (path, sample) in paths.into_iter().zip(&inspection.0) {
+        let name = Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("IMPORT_PATH")?;
+        let kind = match name {
+            "id_rsa" | "id_ed25519" | "id_ecdsa" => Kind::Rsa,
+            _ if name.ends_with(".pub") => Kind::SshPublicKey,
+            _ if name.ends_with(".crt") || name.ends_with(".cer") => Kind::Certificate,
+            // .pem 也可能是私钥，只有确认为纯证书才默认选中公开字段。
+            _ if name.ends_with(".pem") && sample.as_ref().is_ok_and(|s| s.is_certificate) => {
+                Kind::Certificate
+            }
+            _ => Kind::Note,
+        };
+        files.push(Entry {
+            name: name.to_owned(),
+            path,
+            kind,
+            category: None,
+            new_category: None,
+            purpose: None,
+        });
+    }
+    Ok((files, inspection))
 }
 
 impl Vault {

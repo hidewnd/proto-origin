@@ -163,7 +163,7 @@ fn tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": import_spec::TOOL,
-            "description": format!("仅限受信任客户端在开启按需授权与文件导入且协议库已解锁时调用。只传本机绝对路径与非敏感元数据，严禁读取或传入文件内容、密码或授权码。每批须经桌面确认（冲突由用户逐项处理），仅新增不超过 {} KiB 的 UTF-8 文本并保留原件。按顺序返回 imported/item_ref、duplicate 或 skipped；pending 时查询 get_approval_status，获批后携原参数与 approval_id 重提一次。", import_spec::MAX_FILE_KIB),
+            "description": format!("仅限受信任客户端在开启按需授权与文件导入且协议库已解锁时调用。只传桌面已授权目录下的本机绝对路径与非敏感元数据，严禁读取或传入文件内容、密码或授权码。未配置目录或任一路径越界时整批拒绝。每批须经桌面确认，仅新增不超过 {} KiB 的 UTF-8 文本并保留原件。按顺序返回 imported/item_ref、duplicate 或 skipped。pending 时查询 get_approval_status，获批后携原参数与 approval_id 重提一次。", import_spec::MAX_FILE_KIB),
             "inputSchema": {
                 "type":"object", "required":["files"], "additionalProperties":false,
                 "properties":{
@@ -171,11 +171,11 @@ fn tools_schema() -> Vec<Value> {
                     "files":{"type":"array","minItems":1,"maxItems":import_spec::MAX_FILES,"items":{
                         "type":"object","required":["path","kind","name"],"additionalProperties":false,
                         "properties":{
-                            "path":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PATH_CHARS,"description":"桌面端本机绝对路径（不支持符号链接）；Windows 支持本地盘符及 wsl$/wsl.localhost 发行版路径。"},
-                            "kind":{"type":"string","enum":import_spec::KINDS,"description":"rsa 私钥、ssh_public_key OpenSSH 公钥（自动去除注释）、token、note 或 recovery。"},
+                            "path":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PATH_CHARS,"description":"已授权目录或其子目录内的文件绝对路径，不支持链接。Windows 支持本地盘符及 wsl$/wsl.localhost 发行版路径。"},
+                            "kind":{"type":"string","enum":import_spec::KINDS,"description":"rsa 私钥、token、note、recovery、ssh_public_key 单个 OpenSSH 公钥（自动去除注释）或 certificate 纯 PEM 格式的 TLS 证书或证书链。公钥和证书写入非密文字段，禁止包含私钥。"},
                             "name":{"type":"string","minLength":1,"maxLength":import_spec::MAX_NAME_CHARS},
                             "category":{"type":["string","null"],"description":"已有分类 ID；省略或 null 表示未分类。"},
-                            "purpose":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PURPOSE_CHARS,"description":"新条目的非敏感用途说明。"}
+                            "purpose":{"type":"string","minLength":1,"maxLength":import_spec::MAX_PURPOSE_CHARS,"description":"非敏感用途说明，支持多行。后续编辑权限只能由用户在桌面逐条勾选。"}
                         }
                     }}
                 }
@@ -204,7 +204,7 @@ fn tools_schema() -> Vec<Value> {
                     "name": {"type": "string", "minLength": 1, "description": "可选：新的条目标题（去除首尾空白后非空）。"},
                     "alias": {"type": ["string", "null"], "description": "可选：新的别名；传 null 或空字符串表示清空。"},
                     "category": {"type": ["string", "null"], "description": "可选：目标分类 ID；传 null 或空字符串表示移至未分类。"},
-                    "notes": {"type": "string", "minLength": 1, "maxLength": import_spec::MAX_PURPOSE_CHARS, "description": "仅用于已标记条目的非敏感单行用途说明，不可清空；严禁写入凭据正文。"}
+                    "notes": {"type": ["string", "null"], "minLength": 1, "maxLength": import_spec::MAX_PURPOSE_CHARS, "description": "仅限已明确标记的非敏感备注。传多行文本可整体替换，传 null 清空，省略则不修改。空白文本无效，严禁写入凭据正文。"}
                 },
                 "required": ["item_ref"],
                 "additionalProperties": false
@@ -413,7 +413,7 @@ fn run() -> anyhow::Result<()> {
                                 "APPROVAL_DENIED" | "APPROVAL_COOLDOWN" => "User declined. Do not retry automatically.",
                                 "APPROVAL_USED" | "APPROVAL_EXPIRED" | "APPROVAL_CANCELLED" => "Approval ended. Do not replay the operation.",
                                 "AUTH_INVALID" | "INACCESSIBLE" if name == import_spec::TOOL => {
-                                    "Local file import requires a trusted client without a grant code. Check desktop import settings, file access and existing grants. Do not retry automatically."
+                                    "Local file import requires a trusted client without a grant code. Check allowed import folders on the desktop, file access and existing grants. Do not retry automatically."
                                 }
                                 "INVALID_REQUEST" if name == import_spec::TOOL => {
                                     "Check the file list, absolute paths and metadata. Never send file contents."

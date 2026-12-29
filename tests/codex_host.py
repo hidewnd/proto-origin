@@ -18,7 +18,7 @@ def main():
         demand = os.environ.get("PROTOORIGIN_QA_DEMAND") == "1"
         enabled_tools = ['list_authorized_items', 'read_fields', 'get_approval_status']
         if demand:
-            enabled_tools.append('import_local_files')
+            enabled_tools.extend(['import_local_files', 'update_item_metadata'])
         configuration = (
             '[analytics]\nenabled = false\n'
             '[mcp_servers.protoorigin_qa]\n'
@@ -100,7 +100,11 @@ def main():
                     assert not call.get("isError") and reused["fields"]["service"]["value"] == "synthetic-api"
                     print('{"phase":"reused"}', flush=True)
                     # 其他工具的限时授权不能代替导入清单的单次桌面批准。
-                    batch = {"files": [json.loads(sys.stdin.readline())]}
+                    batch = {"files": json.loads(sys.stdin.readline())}
+                    outside = {**batch["files"][0], "path": str(workspace / 'outside.txt')}
+                    call, error = tool("import_local_files", {"files": [outside]})
+                    assert call["isError"] and error["error"] == "INACCESSIBLE"
+                    assert outside["path"] not in json.dumps(error)
                     call, pending = tool("import_local_files", batch)
                     assert not call.get("isError") and pending["status"] == "pending"
                     approval = {"approval_id": pending["approval_id"]}
@@ -108,9 +112,14 @@ def main():
                     assert sys.stdin.readline().strip() == "approved"
                     call, receipt = tool("import_local_files", {**batch, **approval})
                     assert not call.get("isError")
-                    item = receipt["results"][0]
-                    assert receipt == {"results": [{"status": "imported", "item_ref": item["item_ref"]}]}
-                    print(json.dumps(item), flush=True)
+                    note, cert = receipt["results"]
+                    assert receipt == {"results": [{"status": "imported", "item_ref": item["item_ref"]} for item in (note, cert)]}
+                    for text in ["设备 A\n保留原件", None]:
+                        call, updated = tool("update_item_metadata", {"item_ref": note["item_ref"], "notes": text})
+                        assert not call.get("isError") and updated == {"ok": True, "item_ref": note["item_ref"]}
+                    call, error = tool("update_item_metadata", {"item_ref": cert["item_ref"], "notes": None})
+                    assert call["isError"] and error["error"] == "INACCESSIBLE"
+                    print(json.dumps(receipt["results"]), flush=True)
                     return
                 assert inventory['items'][0]['field_ids'] == ['token']
                 assert 'name' not in inventory['items'][0]

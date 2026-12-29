@@ -6,7 +6,7 @@ use std::{fs::File, io::Read};
 #[path = "wsl.rs"]
 mod wsl;
 
-pub(super) fn valid_path(path: &str) -> bool {
+pub(crate) fn valid_path(path: &str) -> bool {
     if !visible(path, MAX_PATH_CHARS) || !Path::new(path).is_absolute() {
         return false;
     }
@@ -26,6 +26,29 @@ pub(super) fn valid_path(path: &str) -> bool {
         path[3..].split('\\')
     };
     parts.all(|p| !matches!(p, "" | "." | "..") && !p.ends_with([' ', '.']))
+}
+
+// 路径与授权目录都已按平台校验。审批前仅按完整目录分量比较，不探测文件是否存在。
+pub(crate) fn within_roots(path: &str, roots: &BTreeSet<String>) -> bool {
+    #[cfg(any(windows, test))]
+    if path.starts_with(r"\\") {
+        let Some((distro, relative)) = wsl::parse(path) else {
+            return false;
+        };
+        // 两种 WSL 主机名指向相同发行版，Linux 目录名仍区分大小写。
+        return roots
+            .iter()
+            .filter_map(|root| wsl::parse(root))
+            .any(|(name, root)| {
+                name.eq_ignore_ascii_case(distro)
+                    && relative
+                        .strip_prefix(root)
+                        .is_some_and(|rest| rest.starts_with('\\'))
+            });
+    }
+    Path::new(path)
+        .parent()
+        .is_some_and(|parent| roots.iter().any(|root| parent.starts_with(root)))
 }
 
 pub(super) const MAX_BYTES: u64 = MAX_FILE_KIB * 1024;
@@ -229,8 +252,8 @@ pub(super) fn read(
         return Err(ReadError::Locked);
     }
     #[cfg(windows)]
-    let result = if let Some((distribution, linux_path)) = wsl::parse(path) {
-        wsl::read(distribution, &linux_path, expected, active)
+    let result = if let Some((distribution, relative)) = wsl::parse(path) {
+        wsl::read(distribution, relative, expected, active)
     } else {
         read_local(path, expected)
     };

@@ -1593,8 +1593,8 @@ function editor(el) {
           ${input(t("到期时间（本机时区）", "Expiration (local time)"), "expires", "datetime-local", localDate(item.expires))}
           <label class="wide">${t("备注", "Notes")}<textarea name="notes" rows="3">\n${esc(item.notes || "")}</textarea></label>
           <label class="wide note-permission"><input type="checkbox" name="notes_editable" ${item.notes_editable ? "checked" : ""}>
-            <span>${t("允许本机受信任客户端维护此备注（仅限非敏感用途）", "Allow trusted local clients to update this note (non-sensitive purpose only)")}
-              <small>${t("需开启 MCP「备注整理」策略；仅本机生效、不开放读取，备注变更后需重新勾选。", "Requires MCP note editing policy. Local only, grants no read access, and resets when notes change.")}</small>
+            <span>${t("允许本机受信任客户端编辑或清空这条非敏感备注", "Allow trusted local clients to edit or clear this non-sensitive note")}
+              <small>${t("需开启 MCP 元数据和备注整理，不授予读取权限。手动修改或同步变更后需重新勾选。", "Requires MCP metadata and note editing. Grants no read access. Opt in again after manual or synced changes.")}</small>
             </span></label></div>
       </details><p id="edit-error" class="error" role="alert"></p>
     </form></div></div>
