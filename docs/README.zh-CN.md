@@ -4,7 +4,7 @@
 
 <p align="center"><strong>面向 macOS、Windows、iOS 与 Android 的离线优先个人密钥管理器 —— 支持端到端加密同步与面向 AI 客户端的 MCP 安全授权。</strong></p>
 
-<p align="center"><a href="#安装与部署"><img src="https://img.shields.io/badge/version-v0.3.6-blue.svg" alt="版本" /></a> <a href="#安装与部署"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey.svg" alt="平台" /></a> <a href="#从源码构建"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="技术栈" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="许可证" /></a></p>
+<p align="center"><a href="#安装与部署"><img src="https://img.shields.io/badge/version-v0.3.7-blue.svg" alt="版本" /></a> <a href="#安装与部署"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey.svg" alt="平台" /></a> <a href="#从源码构建"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="技术栈" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="许可证" /></a></p>
 
 <p align="center"><a href="../README.md">English</a> | <strong>简体中文</strong> · <a href="../CONTRIBUTING.md">贡献指南</a> · <a href="../SECURITY.md">报告安全漏洞</a></p>
 
@@ -58,16 +58,17 @@
 
 ## 安装与部署
 
-### macOS（通用构建）
+### macOS 12 及以上
 
-- 打开 `dist/ProtoOrigin-0.3.6-macOS-Universal.dmg`，将 **ProtoOrigin** 拖入“应用程序”，也可以直接打开 `dist/ProtoOrigin.app`。
-- 通用构建支持 Apple Silicon 和 Intel，最低系统版本为 `macOS 12`，采用本机 ad hoc 签名。
+- **M 系列专用版**　搭载 Apple M 系列芯片的 Mac 可下载 `ProtoOrigin-0.3.7-macOS-arm64.dmg`。
+- **通用版**　使用 Intel Mac，或需要在两种架构上安装时，请下载 `ProtoOrigin-0.3.7-macOS-Universal.dmg`。
+- 打开 DMG，将 **ProtoOrigin** 拖入“应用程序”。两个版本均采用本机 ad hoc 签名，未经 Apple 公证。
 - 个人库及设备设置存放在 `~/Library/Application Support/com.protoorigin.desktop/`。
 
 ### Windows x64
 
-- **安装版**　运行 `ProtoOrigin-0.3.6-Windows-x64-Setup.exe`，为当前用户安装。
-- **便携版**　将 `ProtoOrigin-0.3.6-Windows-x64.zip` 解压到可写目录，保持两个 EXE 同级，双击 `protoorigin.exe` 启动。
+- **安装版**　运行 `ProtoOrigin-0.3.7-Windows-x64-Setup.exe`，为当前用户安装。
+- **便携版**　将 `ProtoOrigin-0.3.7-Windows-x64.zip` 解压到可写目录，保持两个 EXE 同级，双击 `protoorigin.exe` 启动。
 - 两个版本都将密钥库、设备设置、本机凭据和 WebView2 数据保存在 EXE 同级的 `data\` 目录中。
 - **升级**　已有便携版请使用应用内更新，或退出程序并在原目录替换两个 EXE。安装到其他目录后，程序无法自动找到原便携版的 `data\`。首次启动可从早期版本的 `%LOCALAPPDATA%\com.protoorigin.desktop` 目录迁移数据，保留原文件。
 - **迁移**：移动安装位置时请一并移动两个 EXE 和 `data\`；跨机器恢复请使用加密备份与恢复密钥。
@@ -75,7 +76,7 @@
 
 ### Android 10 及以上
 
-`ProtoOrigin-0.3.6-Android-Debug.apk` **仅供测试**，沿用 v0.3.5 的调试证书。请使用独立测试库，勿存放真实凭据。
+`ProtoOrigin-0.3.7-Android-Debug.apk` **仅供测试**，沿用 v0.3.6 的调试证书。请使用独立测试库，勿存放真实凭据。
 
 ### 程序更新
 

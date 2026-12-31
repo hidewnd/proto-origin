@@ -4,7 +4,7 @@
 
 <p align="center"><strong>Offline-first personal secret manager for macOS, Windows, iOS, and Android — with end-to-end encrypted relay sync and secure MCP access for AI clients.</strong></p>
 
-<p align="center"><a href="#installation"><img src="https://img.shields.io/badge/version-v0.3.6-blue.svg" alt="Version" /></a> <a href="#installation"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey.svg" alt="Platform" /></a> <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="Stack" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License" /></a></p>
+<p align="center"><a href="#installation"><img src="https://img.shields.io/badge/version-v0.3.7-blue.svg" alt="Version" /></a> <a href="#installation"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-lightgrey.svg" alt="Platform" /></a> <a href="#build-from-source"><img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust-orange.svg" alt="Stack" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License" /></a></p>
 
 <p align="center"><strong>English</strong> | <a href="docs/README.zh-CN.md">简体中文</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="SECURITY.md">Report a vulnerability</a></p>
 
@@ -58,16 +58,17 @@
 
 ## Installation
 
-### macOS (Universal)
+### macOS 12+
 
-- Open `dist/ProtoOrigin-0.3.6-macOS-Universal.dmg` and drag **ProtoOrigin** into **Applications**, or launch `dist/ProtoOrigin.app` directly.
-- Universal binary supporting Apple Silicon and Intel (`macOS 12+`), ad-hoc signed locally.
+- **Apple Silicon** — Choose `ProtoOrigin-0.3.7-macOS-arm64.dmg` for Macs with an M-series chip.
+- **Universal** — Choose `ProtoOrigin-0.3.7-macOS-Universal.dmg` for Intel Macs or for use on both architectures.
+- Open the DMG and drag **ProtoOrigin** into **Applications**. Both builds are ad hoc signed and have not been notarized by Apple.
 - Local vaults and device settings are stored in `~/Library/Application Support/com.protoorigin.desktop/`.
 
 ### Windows x64
 
-- **Installer** — Run `ProtoOrigin-0.3.6-Windows-x64-Setup.exe` to install for the current user.
-- **Portable** — Extract `ProtoOrigin-0.3.6-Windows-x64.zip` into a writable directory. Keep both executables together and run `protoorigin.exe`.
+- **Installer** — Run `ProtoOrigin-0.3.7-Windows-x64-Setup.exe` to install for the current user.
+- **Portable** — Extract `ProtoOrigin-0.3.7-Windows-x64.zip` into a writable directory. Keep both executables together and run `protoorigin.exe`.
 - Vaults, device settings, local credentials, and WebView2 data are stored in a `data\` folder next to the executables.
 - **Upgrading** — For an existing portable copy, use the in-app updater or quit the app and replace both executables in the same folder. A new installation in a different folder will not pick up that copy's `data\`. First launch can migrate legacy data from `%LOCALAPPDATA%\com.protoorigin.desktop` and preserves the original files.
 - **Relocating**: Move both `.exe` files together with `data\`. To migrate across machines, use an encrypted backup and recovery key.
@@ -75,7 +76,7 @@
 
 ### Android 10+
 
-`ProtoOrigin-0.3.6-Android-Debug.apk` is **for testing only**. It uses the same debug certificate as v0.3.5. Use a separate test vault and keep real credentials out of it.
+`ProtoOrigin-0.3.7-Android-Debug.apk` is **for testing only**. It uses the same debug certificate as v0.3.6. Use a separate test vault and keep real credentials out of it.
 
 ### App updates
 
